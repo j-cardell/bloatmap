@@ -20,6 +20,7 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Restore from trash.** Items in the trash can be put back where they came from.
 - **Open in your file manager or terminal.** Works with most file managers and a long list of terminals (ghostty, kitty, alacritty, foot, wezterm, GNOME Terminal, Konsole, and others). Set `$TERMINAL` if yours isn't picked up.
 - **Follows your system theme.** Dark or light from the desktop, plus colors from KDE, GTK (Adwaita, matugen, pywal and similar) or Kvantum. It updates live if your theme changes.
+- **Preferences.** Theme (follow the system, dark or light), interface size, GB or GiB, whether it opens your home folder or the last one, folder names on the map, zoom animation, and whether to ask before trashing. Saved in `~/.config/bloatmap/settings.conf`.
 - **Rescan as root.** If you want to see the whole system, it can relaunch itself as root through your desktop's password prompt. It warns you first and the top bar turns red so you always know.
 
 ![Filtering to games](docs/filter.png)
@@ -66,6 +67,9 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | Ctrl+Z | Undo |
 | Ctrl+L | Go to a folder |
 | Esc | Clear the filter |
+| F5 | Rescan |
+| Ctrl+, | Preferences |
+| Ctrl+Q | Quit |
 
 ## Safety
 

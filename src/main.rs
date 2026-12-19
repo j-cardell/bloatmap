@@ -7,6 +7,7 @@ mod layout;
 mod ops;
 mod render;
 mod scan;
+mod settings;
 mod theme;
 mod trash;
 mod tree;
@@ -15,7 +16,9 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
-    let root = arg.or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
+    let last = settings::load();
+    let last = last.last_folder.filter(|p| last.reopen_last && p.is_dir());
+    let root = arg.or(last).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
     let root = std::fs::canonicalize(&root).unwrap_or(root);
 
     // Headless timing: `bloatmap --bench PATH` scans and prints, no window.
