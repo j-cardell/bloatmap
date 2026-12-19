@@ -1,0 +1,21 @@
+name: Feature request
+description: An idea for something bloatmap should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The problem first, then the solution. "I can't tell which old kernels are safe to remove" helps more than "add a kernel button".
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like
+      description: How you picture it working. Mockups and screenshots of other tools are welcome.
+  - type: textarea
+    id: now
+    attributes:
+      label: What you do now instead
+      description: Workarounds, other tools, or "nothing, I just live with it".

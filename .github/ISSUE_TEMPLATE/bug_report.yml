@@ -1,0 +1,70 @@
+name: Bug report
+description: Something broke, crashed, or did the wrong thing
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please check the open issues first in case it's already reported.
+
+        Screenshots and paths can show your file and folder names. Blur or rename anything you don't want public.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ~/Downloads
+        2. Right-click a folder, Move to...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: bloatmap version
+      description: Help > About bloatmap
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you installed it
+      options:
+        - AppImage
+        - Tarball
+        - Built from source
+        - Other (say below)
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro and desktop
+      placeholder: "Fedora 45, GNOME, Wayland"
+    validations:
+      required: true
+  - type: input
+    id: fs
+    attributes:
+      label: Filesystem of the folder you scanned
+      description: Shown in the panel on the right, for example "btrfs" or "ext4". Matters for trash, move and copy bugs.
+  - type: textarea
+    id: log
+    attributes:
+      label: Terminal output
+      description: If it crashed or misbehaved, start it from a terminal, do the same thing again, and paste what it printed.
+      render: text
+  - type: checkboxes
+    id: root
+    attributes:
+      label: Root mode
+      options:
+        - label: This happened in a "Rescan as root" window
