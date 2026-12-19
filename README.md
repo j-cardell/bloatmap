@@ -75,6 +75,23 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 
 bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, btrfs subvolumes or snapshots. Permanent delete always asks first, and the trash is the default. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
+## Files it keeps, and removing it
+
+bloatmap keeps one file of its own: your preferences, in `~/.config/bloatmap/settings.conf` (or `$XDG_CONFIG_HOME/bloatmap/` if you've set that). There's no cache, database, log or scan history.
+
+If you ever used "Rescan as root", the root window keeps its own copy in `/root/.config/bloatmap/`.
+
+To remove it completely:
+
+```sh
+rm -rf ~/.config/bloatmap
+sudo rm -rf /root/.config/bloatmap   # only if you used root mode
+```
+
+Then delete the folder you built it in, or wherever you copied the binary.
+
+Things you moved to the trash with bloatmap go to the normal desktop trash, the same one your file manager uses (`~/.local/share/Trash`, or a `.Trash-1000` style folder at the top of other drives). They belong to you, not to the app, so removing bloatmap leaves them alone. Empty the trash as usual if you want them gone.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
