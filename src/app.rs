@@ -3,6 +3,7 @@ use crate::scan::{self, Progress};
 use crate::tree::*;
 use crate::collections::{self, Collection};
 use crate::{actions, layout, ops};
+use crate::settings::{Settings, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect};
 use eframe::egui_wgpu;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,10 @@ pub struct App {
     op: Option<Op>,
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
     ask: Option<Ask>,
+    settings: Settings,
+    saved: Settings, // what's on disk; saved again when `settings` differs
+    windows: [bool; 3], // Preferences, Keyboard shortcuts, About
+    focus_goto: bool,
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
 }
 
@@ -109,15 +114,20 @@ type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>), 
 struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// A dialog waiting for the user before an operation.
-enum Ask { Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
+enum Ask { Trash { path: PathBuf }, Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
 
 fn disp(p: &Path) -> String { p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) }
 fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } else { s + "/" } }
 
+/// Preferences ▸ sizes in GiB (1024) instead of GB (1000). Global because sizes are printed everywhere.
+static BINARY_UNITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn human(b: u64) -> String {
-    let u = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let i = (((b.max(1) as f64).log10() / 3.0) as usize).min(5);
-    if i == 0 { format!("{b} B") } else { format!("{:.1} {}", b as f64 / 1000f64.powi(i as i32), u[i]) }
+    let binary = BINARY_UNITS.load(Relaxed);
+    let (base, u) = if binary { (1024f64, ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]) } else { (1000f64, ["B", "KB", "MB", "GB", "TB", "PB"]) };
+    let i = ((b.max(1) as f64).ln() / base.ln()) as usize;
+    let i = i.min(5);
+    if i == 0 { format!("{b} B") } else { format!("{:.1} {}", b as f64 / base.powi(i as i32), u[i]) }
 }
 
 fn color(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8) }
@@ -207,14 +217,16 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None,
+            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false,
         };
+        app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
         app
     }
 
     fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
         if target.is_none() {
+            self.settings.last_folder = Some(path.clone());
             self.fs_line = match scan::fs_info(&path) {
                 Some((fstype, dev, opts)) if opts.is_empty() => format!("{fstype} · {dev}"),
                 Some((fstype, dev, opts)) => format!("{fstype} · {dev} · {opts}"),
@@ -331,6 +343,137 @@ impl App {
         }
     }
 
+    /// Push settings into everything that reads them. Cheap; called when they change.
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let t = match self.settings.theme {
+            ThemeMode::System => self.theme.clone(),
+            ThemeMode::Dark => crate::theme::Theme { dark: true, ..Default::default() },
+            ThemeMode::Light => crate::theme::Theme { dark: false, ..Default::default() },
+        };
+        crate::theme::apply(ctx, &t);
+        ctx.set_zoom_factor(self.settings.scale);
+        BINARY_UNITS.store(self.settings.binary_units, Relaxed);
+    }
+
+    /// The File/Edit/View/Tools/Help menus; called inside the top bar's `MenuBar` row.
+    fn menus(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        {
+            ui.menu_button("File", |ui| {
+                if ui.add(egui::Button::new("Open folder…").shortcut_text("Ctrl+L")).clicked() { self.focus_goto = true; ui.close(); }
+                if ui.add_enabled(!self.busy(), egui::Button::new("Rescan").shortcut_text("F5")).clicked() { self.start_scan(self.root.clone(), None); ui.close(); }
+                if !self.is_root && ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() { self.confirm_root = true; ui.close(); }
+                ui.separator();
+                if ui.add(egui::Button::new("Quit").shortcut_text("Ctrl+Q")).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            });
+            ui.menu_button("Edit", |ui| {
+                let undo = self.undo.last().map(|(l, _)| format!("Undo: {l}"));
+                if ui.add_enabled(undo.is_some() && !self.busy(), egui::Button::new(undo.unwrap_or("Undo".into())).shortcut_text("Ctrl+Z")).clicked() { self.undo_last(); ui.close(); }
+                ui.separator();
+                if ui.add(egui::Button::new("Preferences…").shortcut_text("Ctrl+,")).clicked() { self.windows[0] = true; ui.close(); }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.add_enabled(!self.filter.is_all(), egui::Button::new("Show everything").shortcut_text("Esc")).clicked() { self.focus = 0; self.show(Filter::default()); ui.close(); }
+                let ready = self.layout_version == self.tree_version && !self.rects.is_empty();
+                if ui.add_enabled(ready && self.focus != 0, egui::Button::new("Up one level").shortcut_text("Backspace")).clicked() {
+                    self.zoom_to(self.tree.nodes[self.focus].parent as usize); ui.close();
+                }
+                if ui.add_enabled(ready, egui::Button::new("Back to the top").shortcut_text("Home")).clicked() { self.zoom_to(0); ui.close(); }
+                ui.separator();
+                ui.checkbox(&mut self.settings.show_folders, "Folders panel");
+                ui.checkbox(&mut self.settings.show_details, "Details panel");
+                ui.checkbox(&mut self.settings.labels, "Folder names on the map");
+            });
+            ui.menu_button("Tools", |ui| {
+                let searching = self.dupes.as_ref().is_some_and(|d| !d.done);
+                if ui.add_enabled(!searching && !self.tree.nodes.is_empty(), egui::Button::new("Find duplicates")).clicked() { self.find_dupes(); ui.close(); }
+                let trash = self.collections.iter().position(|c| c.name == "Trash" && c.size > 0);
+                if ui.add_enabled(trash.is_some(), egui::Button::new("Show the trash")).on_disabled_hover_text("Nothing in the trash here").clicked() {
+                    self.focus = 0;
+                    self.show(Filter { colls: 1 << trash.unwrap(), kinds: 0 });
+                    ui.close();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Keyboard shortcuts").clicked() { self.windows[1] = true; ui.close(); }
+                if ui.button("Report a problem…").clicked() {
+                    if let Err(e) = actions::open(Path::new("https://github.com/j-cardell/bloatmap/issues")) { self.toast(format!("Couldn't open the browser: {e}")); }
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("About bloatmap").clicked() { self.windows[2] = true; ui.close(); }
+            });
+        }
+    }
+
+    fn windows(&mut self, ctx: &egui::Context) {
+        let mut open = self.windows[0];
+        egui::Window::new("Preferences").open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).collapsible(false).resizable(false).show(ctx, |ui| {
+            let s = &mut self.settings;
+            egui::Grid::new("prefs").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
+                ui.label("Theme");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s.theme, ThemeMode::System, "Follow the system");
+                    ui.selectable_value(&mut s.theme, ThemeMode::Dark, "Dark");
+                    ui.selectable_value(&mut s.theme, ThemeMode::Light, "Light");
+                });
+                ui.end_row();
+                ui.label("Interface size");
+                ui.add(egui::Slider::new(&mut s.scale, 0.75..=1.75).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                ui.end_row();
+                ui.label("Sizes");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s.binary_units, false, "1 GB = 1000 MB");
+                    ui.selectable_value(&mut s.binary_units, true, "1 GiB = 1024 MiB");
+                });
+                ui.end_row();
+                ui.label("When it opens");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s.reopen_last, false, "Scan my home folder");
+                    ui.selectable_value(&mut s.reopen_last, true, "Scan the last folder");
+                });
+                ui.end_row();
+                ui.label("Map");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut s.labels, "Show folder names");
+                    ui.checkbox(&mut s.animate, "Animate zooming");
+                });
+                ui.end_row();
+                ui.label("Trash");
+                ui.checkbox(&mut s.confirm_trash, "Ask before moving things to the trash");
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("Saved in {}", tilde(&crate::settings::path()))).weak().size(11.5));
+        });
+        self.windows[0] = open;
+
+        let mut open = self.windows[1];
+        egui::Window::new("Keyboard shortcuts").open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
+                for (k, what) in [("Scroll", "Zoom"), ("Drag", "Pan"), ("Double-click", "Go into a folder"), ("Backspace or mouse back", "Up one level"),
+                    ("Home", "Back to the top"), ("Right-click", "Actions"), ("Del", "Move the item under the pointer to the trash"),
+                    ("Shift+Del", "Delete permanently (asks first)"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
+                    ("Esc", "Show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
+                    ui.label(egui::RichText::new(k).strong());
+                    ui.label(what);
+                    ui.end_row();
+                }
+            });
+        });
+        self.windows[1] = open;
+
+        let mut open = self.windows[2];
+        egui::Window::new("About bloatmap").open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.heading(format!("bloatmap {}", env!("CARGO_PKG_VERSION")));
+            ui.label("See where your disk space went.");
+            ui.add_space(6.0);
+            ui.hyperlink_to("github.com/j-cardell/bloatmap", "https://github.com/j-cardell/bloatmap");
+            ui.label(egui::RichText::new("MIT license. Bundles the Inter font (SIL Open Font License).").weak());
+        });
+        self.windows[2] = open;
+    }
+
     fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
 
     /// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders.
@@ -401,7 +544,8 @@ impl App {
     fn trash_item(&mut self, i: usize) {
         if !self.editable(i) { return; }
         let path = self.tree.path(i);
-        if crate::trash::item(&path).is_none() { self.trash_path(path); }
+        if crate::trash::item(&path).is_some() { return; }
+        if self.settings.confirm_trash { if !self.busy() { self.ask = Some(Ask::Trash { path }); } } else { self.trash_path(path); }
     }
 
     fn ask_rename(&mut self, i: usize) {
@@ -417,6 +561,7 @@ impl App {
 
     fn confirm(&mut self, ask: Ask) {
         match ask {
+            Ask::Trash { path } => self.trash_path(path),
             Ask::Rename { path, name } => {
                 let n = disp(&path);
                 self.run_op(format!("Renamed “{n}” to “{name}”"), format!("Couldn't rename “{n}”"), vec![path.clone()],
@@ -454,6 +599,16 @@ impl App {
             ui.set_width(460.0);
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             match &mut ask {
+                Ask::Trash { path } => {
+                    ui.heading(format!("Move “{}” to the trash?", disp(path)));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false; }
+                        if ui.button("Move to trash").clicked() || enter { go = true; }
+                    });
+                }
                 Ask::Rename { path, name } => {
                     ui.heading(format!("Rename “{}”", disp(path)));
                     ui.add_space(6.0);
@@ -635,7 +790,7 @@ impl App {
         });
         let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0);
         let resp = ui.add(edit);
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
             if self.goto.is_empty() { self.goto = tilde(&self.tree.path(self.focus)); }
         }
@@ -878,10 +1033,25 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        while let Ok(t) = self.theme_rx.try_recv() { crate::theme::apply(&ctx, &t); self.theme = t; }
+        while let Ok(t) = self.theme_rx.try_recv() { self.theme = t; self.apply_settings(&ctx); }
         self.dupes_window(&ctx);
         self.poll_op(&ctx);
         self.ask_dialog(&ctx);
+        self.windows(&ctx);
+        if !ctx.egui_wants_keyboard_input() && self.ask.is_none() {
+            let (quit, prefs, rescan) = ctx.input_mut(|i| (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q)),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma)),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F5)));
+            if quit { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            if prefs { self.windows[0] = true; }
+            if rescan && !self.busy() { self.start_scan(self.root.clone(), None); }
+        }
+        if self.settings != self.saved {
+            self.apply_settings(&ctx);
+            if let Err(e) = crate::settings::save(&self.settings) { self.toast(format!("Couldn't save preferences: {e}")); }
+            self.saved = self.settings.clone();
+        }
         if self.ask.is_none() && !ctx.egui_wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
 
@@ -912,7 +1082,7 @@ impl eframe::App for App {
         let ready = self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len() && !self.rects.is_empty();
 
         if let Some((a, b, t)) = self.anim {
-            let k = (t.elapsed().as_secs_f32() / ANIM).min(1.0);
+            let k = if self.settings.animate { (t.elapsed().as_secs_f32() / ANIM).min(1.0) } else { 1.0 };
             self.view = ease(a, b, k);
             if k >= 1.0 { self.anim = None } else { ctx.request_repaint() }
         }
@@ -959,7 +1129,9 @@ impl eframe::App for App {
         let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            egui::MenuBar::new().ui(ui, |ui| { // the bar takes the whole row, so the path and Go to box live inside it
+                self.menus(ui);
+                ui.separator();
                 if self.is_root { ui.label(egui::RichText::new("ROOT").strong().color(Color32::WHITE)); ui.separator(); }
                 // While filtered, say so loudly, with a one-click way back.
                 let active = (!self.filter.is_all()).then(|| self.filter_label());
@@ -990,7 +1162,7 @@ impl eframe::App for App {
         });
         if clear_filter { self.focus = 0; self.show(Filter::default()); }
 
-        egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
+        if self.settings.show_details { egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             let files = self.file_count; // counted once per view change, never per frame
             ui.label(egui::RichText::new(format!("{} · {files} files · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), self.scan_secs)).weak());
@@ -999,7 +1171,11 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
             }
             ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
-            ui.label(egui::RichText::new(format!("Theme: {} · {}", if self.theme.source.is_empty() { "default" } else { self.theme.source }, if self.theme.dark { "dark" } else { "light" })).weak().size(11.5))
+            ui.label(egui::RichText::new(match self.settings.theme {
+                ThemeMode::System => format!("Theme: {} · {}", if self.theme.source.is_empty() { "default" } else { self.theme.source }, if self.theme.dark { "dark" } else { "light" }),
+                ThemeMode::Dark => "Theme: dark (Preferences)".into(),
+                ThemeMode::Light => "Theme: light (Preferences)".into(),
+            }).weak().size(11.5))
                 .on_hover_text("Follows your desktop: the settings portal for dark/light, then KDE, GTK (Adwaita, matugen…) or Kvantum colors. Updates live.");
             if self.is_root {
                 ui.colored_label(Color32::from_rgb(242, 120, 92), egui::RichText::new("⚠ Running as root: every action works on every file").strong());
@@ -1066,7 +1242,7 @@ impl eframe::App for App {
             }
             if let Some(k) = pick { self.focus = 0; self.show(k); }
             ui.separator();
-            ui.label(egui::RichText::new("Scroll: zoom · Drag: pan · Double-click: into folder\nBackspace / mouse back: up · Home: top\nRight-click: actions · Del: trash · F2: rename · Ctrl+Z: undo").weak().size(11.5));
+            ui.label(egui::RichText::new("Scroll to zoom · right-click for actions\nAll keys: Help > Keyboard shortcuts").weak().size(11.5));
             if let Some(op) = &self.op {
                 ui.separator();
                 ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", op.done)); });
@@ -1080,13 +1256,13 @@ impl eframe::App for App {
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
             }
-        }));
+        })); }
 
-        egui::Panel::left("folders").default_size(300.0).min_size(220.0).resizable(true).show(ui, |ui| {
+        if self.settings.show_folders { egui::Panel::left("folders").default_size(300.0).min_size(220.0).resizable(true).show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("FOLDERS").weak().size(11.0));
             self.folders_panel(ui);
-        });
+        }); }
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
             // Re-check: a click in the side or top panel this frame may have swapped the tree under the layout.
@@ -1156,7 +1332,7 @@ impl eframe::App for App {
             // Folder labels on folders big enough to read; only walk what's on screen.
             // Breadth-first so bigger (outer) folders claim label space first; a label that would
             // overlap one already drawn is skipped, and long names are cut with "…" to fit the block.
-            let mut queue = std::collections::VecDeque::from([0usize]);
+            let mut queue = if self.settings.labels { std::collections::VecDeque::from([0usize]) } else { Default::default() };
             let mut taken: Vec<Rect> = vec![];
             while let Some(i) = queue.pop_front() {
                 let r = to_screen(self.rects[i]);
