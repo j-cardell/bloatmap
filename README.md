@@ -100,7 +100,17 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 
 ## Safety
 
-bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS and NFS, as root and as a normal user. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default.
+
+Backups get extra care, since they're what you reach for on your worst day. bloatmap checks the real location of everything it's about to change, through symlinks and bind mounts and every folder above it:
+
+- btrfs snapshots (confirmed by the kernel), ZFS snapshots, Snapper snapshots, Borg, restic and Kopia repositories and Windows restore points are never changed. There's no override. You can still look around and copy things out.
+- Timeshift (rsync mode), Back In Time and rsnapshot backups are plain folders, so they're read-only by default. If you really need to change one, you can unlock it after a few warnings, for 10 minutes. The top bar stays red while it's unlocked.
+- A folder that only has a backup-sounding name gets a note, and nothing else.
+
+A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.
+
+The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS and NFS, as root and as a normal user. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## Files it keeps, and removing it
 

@@ -57,7 +57,7 @@ fn open_dir(dirfd: impl AsFd, name: &[u8]) -> rustix::io::Result<OwnedFd> {
 
 /// btrfs: a subvolume whose parent_uuid is set is a snapshot. Unprivileged since Linux 4.18.
 /// If we can't tell, say "snapshot": skipping is safer than double counting or touching it.
-fn is_snapshot(fd: &OwnedFd) -> bool {
+pub(crate) fn is_snapshot(fd: &OwnedFd) -> bool {
     // struct btrfs_ioctl_get_subvol_info_args: 504 bytes, parent_uuid at offset 312.
     const SIZE: u64 = 504;
     const IOC: u64 = (2 << 30) | (SIZE << 16) | (0x94 << 8) | 60; // _IOR(0x94, 60, args)

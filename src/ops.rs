@@ -37,6 +37,9 @@ fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
     Ok((s.stx_dev_major, s.stx_dev_minor, if s.stx_mask & StatxFlags::MNT_ID.bits() != 0 { s.stx_mnt_id } else { 0 }))
 }
 
+/// Snapshots and backups are never changed (see backups.rs); copying out of them is fine.
+fn not_backup(p: &Path) -> Result<()> { crate::backups::check(p).map_err(fail) }
+
 /// Mount points and btrfs subvolumes/snapshots are never moved or deleted.
 fn guard(path: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(path)?;
@@ -202,6 +205,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
 }
 
 pub fn delete(path: &Path) -> Result<Change> {
+    not_backup(path)?;
     guard(path)?;
     no_mounts_inside(path)?;
     remove(path).map_err(|e| partial(e.to_string()))?;
@@ -213,18 +217,22 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
         return Err(fail("names can't be empty or contain /"));
     }
     let to = path.with_file_name(new_name);
+    not_backup(path)?;
     move_path(path, &to)?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
+    not_backup(path)?;
+    not_backup(&to)?;
     move_path(path, &to)?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
     let to = dir.join(name_of(path)?);
+    not_backup(&to)?; // copying out of a backup is how people restore files: allowed
     if real(&to).starts_with(real(path)) { return Err(fail("can't copy a folder into itself")); }
     copy_new(path, &to)?;
     Ok(Change { removed: vec![], added: vec![to] })
@@ -233,10 +241,11 @@ pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
 pub fn undo(u: Undo) -> Result<Change> {
     match u {
         Undo::Restore { item, info } => {
+            not_backup(&trash::original(&info)?)?;
             let dest = trash::restore(&item, &info)?;
             Ok(Change { removed: vec![item], added: vec![dest] })
         }
-        Undo::MoveBack { now, was } => { move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
+        Undo::MoveBack { now, was } => { not_backup(&now)?; not_backup(&was)?; move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
     }
 }
 
@@ -246,6 +255,7 @@ pub fn trash(path: &Path) -> Result<(Change, Undo)> {
 }
 
 fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
+    not_backup(path)?;
     guard(path)?;
     let path = &std::path::absolute(path)?;
     let dev = std::fs::symlink_metadata(path)?.dev();

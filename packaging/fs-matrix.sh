@@ -49,6 +49,19 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             then echo "  ok      snapshots and subvolumes"; else echo "  BROKEN  snapshots and subvolumes"; fails=$((fails+1)); fi
             grep -E '^    |assert' <<<"$out" | sed 's/^ */            /'
         fi
+        if [ $fs = btrfs ]; then # snapshots in every form, and a rolled-back system running from one
+            b=$m/bk; mkdir -p $b; btrfs -q subvolume create $b/vol; echo data > $b/vol/data
+            btrfs -q subvolume snapshot $b/vol $b/snapw; btrfs -q subvolume snapshot -r $b/vol $b/snapr
+            btrfs -q subvolume snapshot $b/vol $b/live
+            dev=$(findmnt -no SOURCE $m | sed "s/\[.*//"); mkdir -p /live /rofstab /bind
+            printf '%s /live btrfs subvol=bk/live 0 0\n%s /rofstab btrfs subvol=bk/snapr 0 0\n' $dev $dev >> /etc/fstab
+            mount -o subvol=bk/live $dev /live; mount -o subvol=bk/snapr $dev /rofstab; mount --bind $b/snapw /bind
+            if out=$(cd / && BM_TESTDIR=$m/snapout BM_SNAPW=$b/snapw BM_SNAPR=$b/snapr BM_LIVE=/live BM_ROFSTAB=/rofstab BM_BIND=/bind \
+                    timeout 300 /t --ignored --exact ops::attack::btrfs_snapshots_are_locked --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      snapshots are locked, a rolled-back system isn't"; else echo "  BROKEN  snapshot locking"; fails=$((fails+1)); fi
+            grep -E '^    |assert|panicked' <<<"$out" | sed 's/^ */            /' || true
+            umount /live /rofstab /bind; sed -i '\#^'"$dev"' /\(live\|rofstab\) #d' /etc/fstab
+        fi
         for u in root alice; do
             d=$m/$u-area; runuser -u $u -- mkdir -p $d
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_DIR=$d BM_OTHER=/tmp/other-$u-$fs HOME=$(eval echo ~$u) \
@@ -69,7 +82,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         if DATA_IMG=/var/tmp/a-$fs.img unshare -m --propagation private bash /attack.sh inside > /tmp/a-$fs.log 2>&1; then
             echo "  ok      $(tail -1 /tmp/a-$fs.log)"
         else
-            echo "  BROKEN  $(tail -1 /tmp/a-$fs.log)"; grep -A3 BROKEN /tmp/a-$fs.log | sed 's/^ */            /'; fails=$((fails+1))
+            echo "  BROKEN  $(tail -1 /tmp/a-$fs.log)"; grep -A8 BROKEN /tmp/a-$fs.log | sed 's/^ */            /'; fails=$((fails+1))
         fi
     done
     echo "$fails broken"

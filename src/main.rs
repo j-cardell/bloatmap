@@ -1,5 +1,6 @@
 mod actions;
 mod app;
+mod backups;
 mod collections;
 mod dupes;
 mod frees;
