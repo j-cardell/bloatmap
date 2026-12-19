@@ -101,6 +101,7 @@ pub struct App {
     op: Option<Op>,
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
     ask: Option<Ask>,
+    del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
 }
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
@@ -206,7 +207,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None,
+            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None,
         };
         app.start_scan(root, None);
         app
@@ -810,7 +811,7 @@ impl App {
     }
 
     /// The right-click actions for one node. Read-only for now: nothing here modifies files.
-    fn actions_menu(&mut self, ui: &mut egui::Ui, i: usize) {
+    fn actions_menu(&mut self, ui: &mut egui::Ui, i: usize, keys: bool) {
         let path = self.tree.path(i);
         let is_dir = self.tree.is_dir(i);
         let dir = if is_dir { path.clone() } else { path.parent().unwrap_or(&path).to_path_buf() };
@@ -823,12 +824,12 @@ impl App {
             ui.separator();
             let en = !self.busy();
             let parent = dir_text(path.parent().unwrap_or(&path));
-            if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text("F2")).clicked() { self.ask_rename(i); ui.close(); }
+            if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).clicked() { self.ask_rename(i); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent.clone(), copy: false }); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent, copy: true }); ui.close(); }
-            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_item(i); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_item(i); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
-            let del = ui.add_enabled(en && !foreign, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del"))
+            let del = ui.add_enabled(en && !foreign, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
                 .on_disabled_hover_text(if foreign { "Something in here belongs to another user. Changing other users' files needs a password, which bloatmap can't ask for yet." } else { "Wait for the current operation to finish." });
             if del.clicked() { self.ask_delete(i); ui.close(); }
         }
@@ -1231,14 +1232,14 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new(format!("{}  ·  {}", t.name(target), human(t.nodes[target].size))).strong());
                     self.frees_line(ui, target);
                     ui.separator();
-                    self.actions_menu(ui, target);
+                    self.actions_menu(ui, target, true);
                     if target != 0 {
                         ui.separator();
                         ui.menu_button(format!("Folder “{}”", if parent == 0 { self.rel_path(0) } else { t.name(parent) }), |ui| {
                             ui.label(egui::RichText::new(format!("{}  ·  {}", if parent == 0 { self.rel_path(0) } else { t.name(parent).to_string() }, human(t.nodes[parent].size))).strong());
                             self.frees_line(ui, parent);
                             ui.separator();
-                            self.actions_menu(ui, parent);
+                            self.actions_menu(ui, parent, false); // keys act on the item under the pointer, not this folder
                         });
                     }
                 });
@@ -1249,7 +1250,12 @@ impl eframe::App for App {
             if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
             if !typing && self.ask.is_none() && let Some(h) = hovered {
                 let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
-                if del && shift { self.ask_delete(h); } else if del { self.trash_item(h); }
+                // After a trash the next item slides under the pointer; a second Del waits until the pointer moves.
+                let pos = resp.hover_pos();
+                if let (Some(l), Some(p)) = (self.del_lock, pos) && l.distance(p) > 4.0 { self.del_lock = None; }
+                if del && shift { self.ask_delete(h); }
+                else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
+                else if del { self.trash_item(h); self.del_lock = pos; }
                 if f2 { self.ask_rename(h); }
             }
             if home { self.zoom_to(0); }
