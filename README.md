@@ -100,7 +100,7 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 
 ## Safety
 
-bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, btrfs subvolumes or snapshots. Permanent delete always asks first, and the trash is the default. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## Files it keeps, and removing it
 

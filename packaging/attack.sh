@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Tries to make the file operations do something they shouldn't, inside a throwaway container with
+# extra drives, mounts and users. Rootless podman: "root" in there is still you outside.
+#   packaging/attack.sh
+set -euo pipefail
+if [ "${1:-}" = inside ]; then
+    command -v runuser >/dev/null || dnf -y -q install util-linux >/dev/null
+    useradd -u 1000 alice; useradd -u 1001 mallory
+    mkdir -p /data /mnt/small /mnt/shared
+    mount -t tmpfs -o size=64M tmpfs /data
+    mount -t tmpfs -o size=2M tmpfs /mnt/small                 # a small second drive
+    mount -t tmpfs -o mode=1777 tmpfs /mnt/shared             # a shared drive, like /tmp
+    for v in victim victim2; do                               # folders with another drive mounted inside
+        mkdir -p /data/$v/mnt; mount -t tmpfs tmpfs /data/$v/mnt; printf precious > /data/$v/mnt/precious
+    done
+    for n in "" 2; do                                         # bind mounts on the same drive
+        mkdir -p /data/src$n /data/bindview$n; printf precious > /data/src$n/precious; mount --bind /data/src$n /data/bindview$n
+    done
+    mkdir /data/big; head -c 3M /dev/urandom > /data/big/blob
+    mkdir -p /data/alice/docs /data/rootdest; cp /usr/bin/true /data/alice/tool; echo hi > /data/alice/docs/f
+    chown -R alice: /data/alice; chmod 4755 /data/alice/tool
+    runuser -u mallory -- mkdir -m 777 /mnt/shared/.Trash-1000
+    runuser -u mallory -- ln -s /etc /mnt/shared/.Trash-0
+    echo secret > /mnt/shared/alice-secret; chown alice: /mnt/shared/alice-secret; chmod 600 /mnt/shared/alice-secret
+    echo x > /mnt/shared/rootfile
+    mkdir -p /data/download/files /data/download/info          # a downloaded folder laid out like a trash
+    echo '* * * * * root echo pwned' > /data/download/files/innocent.txt
+    printf '[Trash Info]\nPath=/data/rootdest/cron-evil\n' > /data/download/info/innocent.txt.trashinfo
+    echo evil > /data/download/files/notes.txt
+    printf '[Trash Info]\nPath=../data/rootdest/notes-evil\n' > /data/download/info/notes.txt.trashinfo
+    mkdir -p -m 700 /data/.Trash-0/files /data/.Trash-0/info; echo evil > /data/.Trash-0/files/y  # a drive trash
+    printf '[Trash Info]\nPath=sub/../../data/rootdest/y-evil\n' > /data/.Trash-0/info/y.trashinfo
+    echo ordinary > /root/ordinary; echo ordinary > /mnt/small/ordinary; mkdir /mnt/small/sub
+    mkdir -p /data/loop/a/sub; echo x > /data/loop/a/f; ln -s /data/loop/a/sub /data/loopdest
+    echo plain > /data/plain
+    fails=0
+    run() { # user test
+        if out=$(cd / && timeout 60 runuser -u "$1" -- /t --ignored --exact "ops::attack::$2" --nocapture --test-threads=1 2>&1) && grep -q '1 passed' <<<"$out"; then
+            echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
+        echo "$out" | grep -E "op result|copy:|owners|offered|moved to|assertion|panicked" | sed "s/^ */        /" | grep -v '^$' | head -4 || true
+    }
+    for t in delete_folder_with_a_drive_mounted_inside delete_bind_mount_on_the_same_drive trash_bind_mount_on_the_same_drive \
+             delete_a_mount_point_directly move_folder_with_a_drive_mounted_inside_to_another_drive move_to_a_drive_that_fills_up \
+             root_copy_of_a_users_setuid_program root_move_to_another_drive_keeps_the_owner root_trash_through_a_symlinked_trash_folder \
+             restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \
+             copy_a_folder_into_itself_through_a_symlink rename_with_sneaky_names normal_trash_and_restore_still_work; do run root $t; done
+    run alice trash_into_a_trash_folder_another_user_made
+    echo "$fails broken"
+    exit $((fails > 0))
+fi
+cd "$(dirname "$0")/.."
+bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
+podman run --rm --privileged -v "$bin":/t:ro -v "$PWD/packaging/attack.sh":/attack.sh:ro \
+    docker.io/library/fedora:latest bash /attack.sh inside

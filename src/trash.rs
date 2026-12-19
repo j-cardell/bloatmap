@@ -6,12 +6,28 @@ use std::io::{Error, ErrorKind, Result};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+/// The home trash: `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash`.
+pub fn home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
+        .join("Trash")
+}
+
+/// A drive's trash: `<top>/.Trash-<uid>` or `<top>/.Trash/<uid>`.
+fn is_drive_trash(t: &Path) -> bool {
+    t.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Trash-"))
+        || t.parent().and_then(Path::file_name).is_some_and(|n| n == ".Trash")
+}
+
 /// If `path` is in a trash, the trashed top-level item that contains it and that item's .trashinfo file.
-pub fn item(path: &Path) -> Option<(PathBuf, PathBuf)> {
+/// Only real trash locations count: a downloaded folder laid out like one must not offer "Restore".
+pub fn item(path: &Path) -> Option<(PathBuf, PathBuf)> { item_in(path, &home()) }
+
+fn item_in(path: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut a = path;
     while let Some(files) = a.parent() {
         let trash = files.parent()?;
-        if files.file_name()? == "files" {
+        if files.file_name()? == "files" && (trash == home || is_drive_trash(trash)) {
             let info = trash.join("info").join(format!("{}.trashinfo", a.file_name()?.to_string_lossy()));
             if info.is_file() { return Some((a.to_path_buf(), info)); }
         }
@@ -26,11 +42,15 @@ pub fn original(info: &Path) -> Result<PathBuf> {
     let raw = text.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"Path="))
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no Path= in .trashinfo"))?;
     let p = PathBuf::from(std::ffi::OsString::from_vec(percent_decode(raw.trim_ascii_end())));
-    if p.is_absolute() { return Ok(p); }
-    // Relative paths are relative to the top of the drive the trash lives on.
-    let trash = info.parent().and_then(Path::parent).ok_or_else(|| Error::new(ErrorKind::InvalidData, "bad trash layout"))?;
+    let bad = |why: &str| Error::new(ErrorKind::InvalidData, format!("won't restore to {}: {why}", p.display()));
+    if p.components().any(|c| c == std::path::Component::ParentDir) { return Err(bad("the path contains ..")); }
+    let trash = info.parent().and_then(Path::parent).ok_or_else(|| bad("bad trash layout"))?;
+    if !is_drive_trash(trash) { return if p.is_absolute() { Ok(p) } else { Err(bad("not an absolute path")) }; }
+    // A drive's trash only restores onto that drive: paths are relative to its top, or absolute inside it.
     let top = if trash.parent().and_then(Path::file_name).is_some_and(|n| n == ".Trash") { trash.parent().and_then(Path::parent) } else { trash.parent() };
-    Ok(top.ok_or_else(|| Error::new(ErrorKind::InvalidData, "bad trash layout"))?.join(p))
+    let top = top.ok_or_else(|| bad("bad trash layout"))?;
+    let p = top.join(&p);
+    if p.starts_with(top) { Ok(p) } else { Err(bad("outside the drive this trash belongs to")) }
 }
 
 /// Move a trashed item back to where it was deleted from. Never overwrites: if something is already
@@ -72,7 +92,7 @@ fn restores_home_and_drive_trash_without_overwriting() {
     let enc = dest.display().to_string().replace(' ', "%20");
     std::fs::write(trash.join("info/my dir.trashinfo"), format!("[Trash Info]\nPath={enc}\nDeletionDate=2026-12-19T10:00:00\n")).unwrap();
     // Anything inside a trashed folder resolves to the trashed folder itself.
-    let (it, info) = item(&trash.join("files/my dir/ü.txt")).unwrap();
+    let (it, info) = item_in(&trash.join("files/my dir/ü.txt"), &trash).unwrap();
     assert_eq!(it, trash.join("files/my dir"));
     assert_eq!(original(&info).unwrap(), dest);
     assert_eq!(restore(&it, &info).unwrap(), dest);
@@ -87,7 +107,7 @@ fn restores_home_and_drive_trash_without_overwriting() {
     std::fs::write(trash.join("info/a.txt.trashinfo"), "[Trash Info]\nPath=docs/a.txt\n").unwrap();
     std::fs::create_dir_all(t.join("docs")).unwrap();
     std::fs::write(t.join("docs/a.txt"), "keep me").unwrap();
-    let (it, info) = item(&trash.join("files/a.txt")).unwrap();
+    let (it, info) = item_in(&trash.join("files/a.txt"), Path::new("/nonexistent")).unwrap();
     assert_eq!(original(&info).unwrap(), t.join("docs/a.txt"));
     assert_eq!(restore(&it, &info).unwrap_err().kind(), ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read_to_string(t.join("docs/a.txt")).unwrap(), "keep me");

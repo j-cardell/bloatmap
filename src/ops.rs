@@ -27,14 +27,49 @@ fn fail(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: false
 fn partial(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: true } }
 pub type Result<T> = std::result::Result<T, Fail>;
 
-/// Mount points and btrfs subvolumes/snapshots (both show up as a device change) are never moved or deleted.
+/// Device and mount id. A btrfs subvolume changes the device; a bind mount on the same drive only
+/// changes the mount id (kernels before 5.8 report 0 for it, so only the device counts there).
+fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
+    use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
+    let s = statx(CWD, p, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)?;
+    Ok((s.stx_dev_major, s.stx_dev_minor, if s.stx_mask & StatxFlags::MNT_ID.bits() != 0 { s.stx_mnt_id } else { 0 }))
+}
+
+/// Mount points and btrfs subvolumes/snapshots are never moved or deleted.
 fn guard(path: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| fail("that's the top of the filesystem"))?;
-    if md.is_dir() && std::fs::metadata(parent)?.dev() != md.dev() {
+    if md.is_dir() && where_(parent)? != where_(path)? {
         return Err(fail("that's a separate mount or btrfs subvolume; bloatmap won't move or delete those"));
     }
     Ok(())
+}
+
+/// Removing a folder recursively would also empty any drive mounted somewhere inside it.
+fn no_mounts_inside(dir: &Path) -> Result<()> {
+    fn walk(d: &Path, at: (u32, u32, u64)) -> std::io::Result<Option<PathBuf>> {
+        for e in std::fs::read_dir(d)? {
+            let e = e?;
+            if !e.file_type()?.is_dir() { continue; } // file_type doesn't follow symlinks
+            let p = e.path();
+            if where_(&p)? != at { return Ok(Some(p)); }
+            if let Some(m) = walk(&p, at)? { return Ok(Some(m)); }
+        }
+        Ok(None)
+    }
+    if !std::fs::symlink_metadata(dir)?.is_dir() { return Ok(()); }
+    match walk(dir, where_(dir)?)? {
+        Some(m) => Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", m.display()))),
+        None => Ok(()),
+    }
+}
+
+/// `p` with its parent folder's symlinks resolved, so "is this inside that" checks can't be fooled.
+fn real(p: &Path) -> PathBuf {
+    match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
+        (Some(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
+    }
 }
 
 fn name_of(path: &Path) -> Result<OsString> { Ok(path.file_name().ok_or_else(|| fail("no file name"))?.to_os_string()) }
@@ -51,9 +86,10 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// is untouched.
 fn move_path(from: &Path, to: &Path) -> Result<()> {
     guard(from)?;
-    if to.starts_with(from) { return Err(fail("can't move a folder into itself")); }
+    if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
     match rename_noreplace(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            no_mounts_inside(from)?;
             copy_new(from, to)?;
             remove(from).map_err(|e| partial(format!("copied to {}, but couldn't remove all of the original: {e}", to.display())))
         }
@@ -83,15 +119,21 @@ fn copy_new(from: &Path, to: &Path) -> Result<()> {
 fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     let md = std::fs::symlink_metadata(from)?;
     let ft = md.file_type();
+    // As root, copies keep their owner: otherwise a user's setuid program would become a root-owned
+    // setuid copy, and a user's files moved across drives would end up belonging to root.
+    let own = |p: &Path| if rustix::process::geteuid().is_root() { std::os::unix::fs::lchown(p, Some(md.uid()), Some(md.gid())) } else { Ok(()) };
     if ft.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+        own(to)
     } else if ft.is_dir() {
         std::fs::DirBuilder::new().mode(0o700).create(to)?; // opened up to the original's mode once filled
         for e in std::fs::read_dir(from)? { let e = e?; copy_all(&e.path(), &to.join(e.file_name()))?; }
+        own(to)?; // before the mode: chown clears setuid/setgid
         std::fs::set_permissions(to, std::fs::Permissions::from_mode(md.mode() & 0o7777))
     } else if ft.is_file() {
-        let mut src = std::fs::File::open(from)?;
+        let mut src = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
         let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        own(to)?;
         // Reflink when the filesystem can (btrfs, XFS, bcachefs on one drive): instant, no extra space.
         use std::os::fd::AsRawFd;
         const FICLONE: libc::c_ulong = 0x40049409;
@@ -105,6 +147,7 @@ fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub fn delete(path: &Path) -> Result<Change> {
     guard(path)?;
+    no_mounts_inside(path)?;
     remove(path).map_err(|e| partial(e.to_string()))?;
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
@@ -126,7 +169,7 @@ pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
 
 pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
     let to = dir.join(name_of(path)?);
-    if dir.starts_with(path) { return Err(fail("can't copy a folder into itself")); }
+    if real(&to).starts_with(real(path)) { return Err(fail("can't copy a folder into itself")); }
     copy_new(path, &to)?;
     Ok(Change { removed: vec![], added: vec![to] })
 }
@@ -143,9 +186,7 @@ pub fn undo(u: Undo) -> Result<Change> {
 
 /// Move to the desktop trash (freedesktop.org spec), the same one file managers use.
 pub fn trash(path: &Path) -> Result<(Change, Undo)> {
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    trash_with(path, &data.join("Trash"))
+    trash_with(path, &trash::home())
 }
 
 fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
@@ -169,6 +210,13 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
         (dir, Some(top.to_path_buf()))
     };
     for d in ["files", "info"] { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(d))?; }
+    // Someone else could have made the folder first (or a symlink in its place) on a shared drive.
+    for d in [dir.clone(), dir.join("files"), dir.join("info")] {
+        let m = std::fs::symlink_metadata(&d)?;
+        if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
+            return Err(fail(format!("{} isn't a trash folder that only you control; delete permanently instead", d.display())));
+        }
+    }
     let rel = match &top { Some(t) => path.strip_prefix(t).unwrap_or(path), None => path };
     let encoded = &crate::actions::file_uri(rel)["file://".len()..];
     let content = format!("[Trash Info]\nPath={encoded}\nDeletionDate={}\n", local_time());
@@ -266,3 +314,7 @@ fn trash_rename_move_copy_and_undo() {
     delete(&t).unwrap();
     assert!(!t.exists());
 }
+
+#[cfg(test)]
+#[path = "attack_tests.rs"]
+mod attack;
