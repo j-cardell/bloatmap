@@ -19,7 +19,7 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build on AlmaLinux 8 (glibc 2.28)
         run: docker run --rm -v "$PWD":/src -w /src almalinux:8 packaging/build.sh
       - name: Smoke test
@@ -34,7 +34,7 @@ jobs:
           cd "$RUNNER_TEMP" && for f in "$GITHUB_WORKSPACE"/dist/*.AppImage; do "$f" --appimage-extract >/dev/null; done
           strings -n 6 squashfs-root/usr/bin/bloatmap > strings.txt
           ./gitleaks dir --redact squashfs-root && ./gitleaks dir --redact bloatmap-* && ./gitleaks dir --redact strings.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.runner }}
           path: |
@@ -46,7 +46,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
