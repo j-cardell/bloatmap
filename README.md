@@ -48,7 +48,7 @@ cargo build --release
 
 Runs on Wayland and X11.
 
-Tests run with `cargo test`. A couple of them create reflinked copies and merge files, so they expect the repo to be on a copy-on-write filesystem like btrfs or XFS.
+Tests run with `cargo test`. The reflink and merge checks only run when the repo sits on btrfs or XFS, and are skipped elsewhere.
 
 ## Controls
 
