@@ -2,6 +2,10 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
+
+/// The .AppImage file this copy was started from, if any (set once in main).
+pub static APPIMAGE: OnceLock<std::ffi::OsString> = OnceLock::new();
 
 /// When bloatmap runs as root (started by "Rescan as root"), open apps as the real user, never as root.
 fn as_user(cmd: Command) -> Command {
@@ -113,13 +117,18 @@ fn uri_escapes_spaces_and_unicode() {
 /// pkexec clears the environment, so pass what a Wayland app needs to reach this session.
 /// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
 pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
-    let exe = std::env::current_exe()?;
+    // From an AppImage, run the .AppImage file itself: its private mount is unreadable to root.
+    let (exe, appimage) = match APPIMAGE.get() {
+        Some(a) => (a.into(), true),
+        None => (std::env::current_exe()?, false),
+    };
     let user = std::env::var("USER").unwrap_or_default();
     let mut c = Command::new("pkexec");
     c.arg("env");
     for k in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "TERMINAL"] {
         if let Ok(v) = std::env::var(k) { c.arg(format!("{k}={v}")); }
     }
+    if appimage { c.arg("APPIMAGE_EXTRACT_AND_RUN=1"); } // root unpacks it to /tmp instead of mounting
     c.arg(format!("BLOATMAP_REAL_USER={user}")).arg(exe).arg(path);
     // 126/127: the password dialog was dismissed or authentication failed.
     Ok(!matches!(c.status()?.code(), Some(126 | 127)))

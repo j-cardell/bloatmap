@@ -1,0 +1,51 @@
+name: Release
+
+# A version tag (v0.1.0) builds both CPUs and publishes a GitHub release.
+# Pull requests that touch packaging only build, to check it still works.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['packaging/**', 'assets/**', '.github/workflows/release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build on AlmaLinux 8 (glibc 2.28)
+        run: docker run --rm -v "$PWD":/src -w /src almalinux:8 packaging/build.sh
+      - name: Smoke test
+        run: |
+          for f in dist/*.AppImage; do APPIMAGE_EXTRACT_AND_RUN=1 "$f" --bench "$PWD/src"; done
+          tar -xzf dist/*-linux.tar.gz -C "$RUNNER_TEMP" && "$RUNNER_TEMP"/bloatmap-*/bloatmap --bench "$PWD/src"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.runner }}
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
