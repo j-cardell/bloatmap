@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn scans_sizes_hardlinks_and_rescan_splice() {
-        let dir = std::env::temp_dir().join(format!("bloatmap-test-{}", std::process::id()));
+        let dir = crate::test_dir("scan-test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("a/b")).unwrap();
         fs::write(dir.join("a/big.bin"), vec![1u8; 1 << 20]).unwrap();

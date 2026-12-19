@@ -58,10 +58,7 @@ pub fn original(info: &Path) -> Result<PathBuf> {
 pub fn restore(item: &Path, info: &Path) -> Result<PathBuf> {
     let dest = original(info)?;
     if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, item, CWD, &dest, RenameFlags::NOREPLACE).map_err(|e| {
-        if e == rustix::io::Errno::EXIST { Error::new(ErrorKind::AlreadyExists, format!("{} already exists", dest.display())) } else { e.into() }
-    })?;
+    crate::ops::rename_noreplace(item, &dest)?;
     std::fs::remove_file(info)?; // the item is back; a leftover .trashinfo would only show a ghost entry
     Ok(dest)
 }

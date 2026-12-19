@@ -195,3 +195,108 @@ fn copy_while_the_destination_is_swapped_for_a_symlink() {
     let n = std::fs::read_dir("/data/target").unwrap().count();
     assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
 }
+
+/// Everyday use on whatever drive BM_DIR is on, with BM_OTHER on a different drive. Run per
+/// filesystem by packaging/fs-matrix.sh, as root and as a normal user.
+#[test] #[ignore]
+fn everyday_operations_on_this_drive() {
+    let dir = PathBuf::from(std::env::var("BM_DIR").expect("BM_DIR"));
+    let other = PathBuf::from(std::env::var("BM_OTHER").expect("BM_OTHER"));
+    let (a, bx) = (dir.join("a.txt"), dir.join("box"));
+    std::fs::create_dir_all(bx.join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join("copies")).unwrap();
+    std::fs::create_dir_all(other.join("m")).unwrap();
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(bx.join("sub/big"), vec![7u8; 1 << 20]).unwrap();
+    let links = std::os::unix::fs::symlink("sub/big", bx.join("link")).is_ok();
+    println!("    symlinks on this drive: {links}");
+    let mut failed = vec![];
+    let mut step = |name: &str, r: Result<()>| match r {
+        Ok(()) => println!("    ok      {name}"),
+        Err(e) => { println!("    FAILED  {name}: {}", e.msg); failed.push(name.to_string()); }
+    };
+    let undo2 = |u| undo(u).map(|_| ());
+    step("rename, then undo", rename(&a, "b ü.txt").and_then(|(_, u)| undo2(u)));
+    step("move into a folder on the same drive, then undo", move_into(&a, &bx).and_then(|(_, u)| undo2(u)));
+    step("copy a folder on the same drive", copy_into(&bx, &dir.join("copies")).map(|_| ()));
+    step("copy a folder to another drive", copy_into(&bx, &other).map(|_| ()));
+    step("move a folder to another drive, then undo (moves it back)", move_into(&bx, &other.join("m")).and_then(|(_, u)| undo2(u)));
+    // Root on NFS is mapped to "nobody", so there's no trash folder root controls: refusing is right.
+    let squashed = rustix::process::geteuid().is_root() && rustix::fs::statfs(&dir).is_ok_and(|s| s.f_type as i64 == 0x6969);
+    if squashed {
+        let r = trash(&a); println!("    root on NFS, trash: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok".into()));
+        if let Ok((_, u)) = r { let _ = undo(u); }
+    } else {
+        step("trash a file, then restore it", trash(&a).and_then(|(_, u)| undo2(u)));
+        step("trash a folder, then restore it", trash(&bx).and_then(|(_, u)| undo2(u)));
+    }
+    step("delete a folder permanently", delete(&dir.join("copies/box")).map(|_| ()));
+    if !links {
+        // Copying symlinks onto a drive that can't hold them must fail cleanly, leaving nothing behind.
+        let src = other.join("withlink");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f"), "f").unwrap();
+        let _ = std::os::unix::fs::symlink("f", src.join("l"));
+        let r = copy_into(&src, &dir);
+        println!("    copying a symlink onto this drive: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok?".into()));
+        if r.is_ok() || exists(dir.join("withlink").to_str().unwrap()) { failed.push("symlink copy left a mess".into()); }
+    }
+    // Every byte where it should be.
+    assert_eq!(std::fs::read_to_string(&a).unwrap_or_default(), "a", "a.txt lost");
+    for p in [bx.join("sub/big"), other.join("box/sub/big")] {
+        assert_eq!(std::fs::read(&p).unwrap_or_default(), vec![7u8; 1 << 20], "{} wrong", p.display());
+    }
+    if links { assert_eq!(std::fs::read_link(bx.join("link")).unwrap(), Path::new("sub/big")); }
+    assert!(!dir.join("copies/box").exists() && !other.join("m/box").exists(), "leftovers");
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// btrfs only, as root (fs-matrix.sh): a subvolume with a snapshot of it. The snapshot isn't scanned or
+/// touched, the subvolume's data counts as shared rather than freed, and neither can be deleted or trashed.
+#[test] #[ignore]
+fn btrfs_subvolumes_and_snapshots() {
+    use crate::tree::SNAPSHOT;
+    let t = crate::test_dir("snap");
+    std::fs::create_dir_all(&t).unwrap();
+    let (vol, snap) = (t.join("vol"), t.join("snap"));
+    let btrfs = |args: &[&std::ffi::OsStr]| assert!(std::process::Command::new("btrfs").args(args).status().unwrap().success());
+    btrfs(&["subvolume".as_ref(), "create".as_ref(), vol.as_os_str()]);
+    std::fs::write(vol.join("data"), vec![9u8; 4 << 20]).unwrap();
+    std::fs::File::open(vol.join("data")).unwrap().sync_all().unwrap();
+    btrfs(&["subvolume".as_ref(), "snapshot".as_ref(), vol.as_os_str(), snap.as_os_str()]);
+
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    let (v, s) = (tree.find(&vol).unwrap(), tree.find(&snap).unwrap());
+    println!("    vol: {} bytes, flags {:#x}; snap: {} bytes, flags {:#x}", tree.nodes[v].size, tree.nodes[v].flags, tree.nodes[s].size, tree.nodes[s].flags);
+    assert!(tree.nodes[s].flags & SNAPSHOT != 0 && tree.nodes[s].size == 0, "snapshot was scanned");
+    assert!(tree.nodes[v].flags & SNAPSHOT == 0 && tree.nodes[v].size >= 4 << 20, "subvolume wasn't scanned");
+    let f = crate::frees::compute(&tree, v, &Default::default()).unwrap();
+    println!("    frees if the subvolume is deleted: {f:?}");
+    assert!(f.shared >= 4 << 20 && f.frees < 1 << 20, "data shared with the snapshot counted as freed");
+    for p in [&vol, &snap] {
+        let r = delete(p); show(&r); assert!(r.is_err());
+        let r = trash(p); show(&r); assert!(r.is_err());
+    }
+}
+
+/// Any filesystem (fs-matrix.sh): where a feature can't work, it must say so rather than give wrong
+/// numbers or touch files. Duplicates are found; merging either works or refuses, and contents never
+/// change; "frees if deleted" never claims more than the folder holds.
+#[test] #[ignore]
+fn features_degrade_honestly() {
+    let t = crate::test_dir("honest");
+    std::fs::create_dir_all(&t).unwrap();
+    let data: Vec<u8> = (0..2u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8).collect();
+    for n in ["one", "two"] { std::fs::write(t.join(n), &data).unwrap(); std::fs::File::open(t.join(n)).unwrap().sync_all().unwrap(); }
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    println!("    scanned size: {} (files hold {})", tree.nodes[0].size, 2 * data.len());
+    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    assert_eq!(g.len(), 1, "two identical files are one group: {g:?}");
+    let m = crate::dupes::merge(&g[0]);
+    println!("    merge: {}", m.as_ref().map_or_else(|e| format!("refused: {e}"), |n| format!("merged, {n} bytes back")));
+    for n in ["one", "two"] { assert_eq!(std::fs::read(t.join(n)).unwrap(), data, "{n} changed"); }
+    let f = crate::frees::compute(&tree, 0, &Default::default()).unwrap();
+    println!("    frees: {f:?}");
+    assert!(f.frees + f.shared + f.linked + f.unchecked <= tree.nodes[0].size.max(2 * data.len() as u64), "claims more than exists: {f:?}");
+    std::fs::remove_dir_all(&t).unwrap();
+}

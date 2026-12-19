@@ -5,9 +5,10 @@
 set -euo pipefail
 if [ "${1:-}" = inside ]; then
     command -v runuser >/dev/null || dnf -y -q install util-linux >/dev/null
-    useradd -u 1000 alice; useradd -u 1001 mallory
+    id alice >/dev/null 2>&1 || useradd -u 1000 alice; id mallory >/dev/null 2>&1 || useradd -u 1001 mallory
     mkdir -p /data /mnt/small /mnt/shared
-    mount -t tmpfs -o size=64M tmpfs /data
+    if [ -n "${DATA_IMG:-}" ]; then mount -o loop "$DATA_IMG" /data   # a real filesystem (fs-matrix.sh)
+    else mount -t tmpfs -o size=64M tmpfs /data; fi
     mount -t tmpfs -o size=2M tmpfs /mnt/small                 # a small second drive
     mount -t tmpfs -o mode=1777 tmpfs /mnt/shared             # a shared drive, like /tmp
     for v in victim victim2; do                               # folders with another drive mounted inside
