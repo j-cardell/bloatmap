@@ -1,0 +1,1054 @@
+use crate::render::{Draw, Instance};
+use crate::scan::{self, Progress};
+use crate::tree::*;
+use crate::collections::{self, Collection};
+use crate::{actions, layout};
+use eframe::egui::{self, Color32, Pos2, Rect};
+use eframe::egui_wgpu;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+const ANIM: f32 = 0.15;
+
+/// What's on screen. Selected collections are OR'd, selected file types are OR'd, and the two are AND'd:
+/// "Images in Games", "Images + Video in Games + Caches". An empty set means no restriction.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Filter { colls: u32, kinds: u32 }
+
+impl Filter {
+    fn is_all(self) -> bool { self.colls == 0 && self.kinds == 0 }
+}
+
+/// Bytes per file type over the files reachable from the root.
+fn kind_totals(t: &Tree) -> [u64; KINDS.len()] {
+    let mut out = [0; KINDS.len()];
+    let mut stack = vec![0usize];
+    while let Some(i) = stack.pop() {
+        let n = &t.nodes[i];
+        if n.flags & DIR == 0 { out[n.kind as usize] += n.size; }
+        if n.flags & SKIPPED == 0 { stack.extend(t.children(i)); }
+    }
+    out
+}
+
+/// "Frees if deleted" for the node the menu is open on, computed in the background.
+struct FreesCheck { key: (u64, usize), job: Arc<crate::frees::Job>, rx: Receiver<Option<crate::frees::Frees>>, result: Option<crate::frees::Frees> }
+
+/// Duplicate finder: a background search over the current view, then a results window with merges.
+struct Dupes {
+    title: String,
+    job: Arc<crate::dupes::Job>,
+    rx: Receiver<Option<Vec<crate::dupes::Group>>>,
+    groups: Vec<(crate::dupes::Group, MergeState)>,
+    done: bool,
+    open: bool,
+    merging: Option<Receiver<(usize, std::io::Result<u64>)>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum MergeState { Pending, Merging, Merged(u64), Failed(String) }
+
+struct Scan { progress: Arc<Progress>, rx: Receiver<std::io::Result<Tree>>, started: Instant, target: Option<usize> }
+
+pub struct App {
+    root: PathBuf,
+    scan: Option<Scan>,
+    full: Arc<Tree>,             // everything scanned
+    tree: Arc<Tree>,             // what's on screen: `full`, or one collection of it
+    collections: Vec<Collection>,
+    filter: Filter,
+    full_kinds: [u64; KINDS.len()], // file-type totals of the whole scan
+    view_kinds: [u64; KINDS.len()], // file-type totals inside the selected collections (the clickable list)
+    tree_version: u64,
+    scan_secs: f32,
+    // Layout lives on a worker thread; the UI only ever reads finished results.
+    layout_tx: Sender<(u64, u64, layout::Layout)>,
+    layout_rx: Receiver<(u64, u64, layout::Layout)>,
+    layout_version: u64, // tree version the current rects belong to
+    layout_seq: u64,     // newest layout request; older results are dropped
+    layout_applied: u64,
+    layout_view: [f32; 4], // view the current layout was detailed for
+    last_view_change: Instant,
+    screen: [f32; 2],
+    rects: Vec<[f32; 4]>,
+    world: [f32; 2],
+    upload: Option<Arc<Vec<Instance>>>,
+    resize_since: Option<(f32, Instant)>,
+    focus: usize,
+    view: [f32; 4],
+    anim: Option<([f32; 4], [f32; 4], Instant)>,
+    menu_target: Option<(usize, u64)>, // node and the tree_version it belongs to: an index from another view is meaningless
+    toast: Option<(String, Instant, bool)>,
+    frees: Vec<FreesCheck>,
+    dupes: Option<Dupes>,
+    theme: crate::theme::Theme,
+    theme_rx: Receiver<crate::theme::Theme>,
+    pending_zoom: Option<usize>,          // zoom here once the layout has drawn it (it may be too small right now)
+    expanded: std::collections::HashSet<usize>, // folders open in the Folders panel (indices of `tree`)
+    panel_focus: usize,                   // focus the Folders panel last synced to
+    goto: String,                         // the Go to folder box
+    goto_list: (String, Vec<String>),     // suggestions for the text they were computed from // the menu's item and its folder; cancelled when the menu closes // message, when, is it good news
+    kind_totals: [u64; KINDS.len()],
+    skipped: [usize; 3],
+    file_count: usize,
+    fs_line: String,
+    is_root: bool,
+    confirm_root: bool,
+    relaunch: Option<Receiver<std::io::Result<bool>>>,
+}
+
+fn human(b: u64) -> String {
+    let u = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let i = (((b.max(1) as f64).log10() / 3.0) as usize).min(5);
+    if i == 0 { format!("{b} B") } else { format!("{:.1} {}", b as f64 / 1000f64.powi(i as i32), u[i]) }
+}
+
+fn color(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8) }
+
+/// Home, the desktop's standard folders (from user-dirs.dirs, so any language), the whole system,
+/// and mounted drives.
+fn places() -> Vec<(String, PathBuf)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let mut out = vec![("Home".to_string(), home.clone())];
+    let conf = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    for line in std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default().lines() {
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let Some(kind) = key.trim().strip_prefix("XDG_").and_then(|k| k.strip_suffix("_DIR")) else { continue };
+        let p = PathBuf::from(val.trim().trim_matches('"').replace("$HOME", &home.to_string_lossy()));
+        if p != home && p.is_dir() && kind != "TEMPLATES" && kind != "PUBLICSHARE" {
+            let label = p.file_name().map_or_else(|| kind.to_string(), |n| n.to_string_lossy().into_owned());
+            out.push((label, p));
+        }
+    }
+    out.push(("Whole system  /".into(), "/".into()));
+    for line in std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
+        let Some(m) = line.split(' ').nth(1) else { continue };
+        let m = m.replace("\\040", " ");
+        if ["/run/media/", "/media/", "/mnt/"].iter().any(|p| m.starts_with(p)) {
+            out.push((format!("Drive  {}", Path::new(&m).file_name().unwrap_or_default().to_string_lossy()), m.into()));
+        }
+    }
+    out
+}
+
+fn tilde(p: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap().display()).trim_end_matches('/').to_string(),
+        _ => p.display().to_string(),
+    }
+}
+
+fn untilde(s: &str) -> PathBuf {
+    match (s.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(h)) => PathBuf::from(h).join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(s),
+    }
+}
+
+/// Up to 8 subfolders completing what was typed ("~/Dow" -> "~/Downloads/").
+fn suggest(typed: &str) -> Vec<String> {
+    let (dir, prefix) = match typed.rfind('/') { Some(k) => (&typed[..=k], &typed[k + 1..]), None => return vec![] };
+    let Ok(rd) = std::fs::read_dir(untilde(dir)) else { return vec![] };
+    let mut out: Vec<String> = rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_lowercase().starts_with(&prefix.to_lowercase()) && (prefix.starts_with('.') || !n.starts_with('.')))
+        .map(|n| format!("{dir}{n}/")).collect();
+    out.sort();
+    out.truncate(8);
+    out
+}
+
+const MERGE_HELP: &str = "Makes the copies share one set of disk blocks. Every file stays where it is with the same contents; nothing is deleted. Needs btrfs, XFS or bcachefs.";
+
+/// Selected rows in the side panel get a tinted, outlined background in their own color.
+fn row_frame(selected: bool, col: u32) -> egui::Frame {
+    let f = egui::Frame::NONE.corner_radius(5).inner_margin(egui::Margin::symmetric(4, 1));
+    if selected { f.fill(color(col).gamma_multiply(0.22)).stroke(egui::Stroke::new(1.0, color(col).gamma_multiply(0.8))) } else { f }
+}
+
+fn ease(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let e = 1.0 - (1.0 - t).powi(3);
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * e)
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, root: PathBuf) -> Self {
+        // Inter is bundled (SIL OFL, assets/Inter-OFL.txt) so the app looks the same on every distro.
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("inter".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/InterVariable.ttf"))));
+        fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "inter".into());
+        cc.egui_ctx.set_fonts(fonts);
+        let theme = crate::theme::detect();
+        crate::theme::apply(&cc.egui_ctx, &theme);
+        let theme_rx = crate::theme::watch(cc.egui_ctx.clone(), theme.clone()); // live: matugen, theme switches
+        crate::render::init(cc.wgpu_render_state.as_ref().expect("wgpu backend"));
+        let (layout_tx, layout_rx) = channel();
+        let mut app = App {
+            root: root.clone(), scan: None, full: Arc::default(), tree: Arc::default(), collections: vec![], filter: Filter::default(), full_kinds: [0; KINDS.len()], view_kinds: [0; KINDS.len()], tree_version: 0, scan_secs: 0.0,
+            layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
+            layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
+            upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
+            menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
+            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None,
+        };
+        app.start_scan(root, None);
+        app
+    }
+
+    fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
+        if target.is_none() {
+            self.fs_line = match scan::fs_info(&path) {
+                Some((fstype, dev, opts)) if opts.is_empty() => format!("{fstype} · {dev}"),
+                Some((fstype, dev, opts)) => format!("{fstype} · {dev} · {opts}"),
+                None => "unknown filesystem".into(),
+            };
+        }
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = channel();
+        let p = progress.clone();
+        std::thread::spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
+        self.scan = Some(Scan { progress, rx, started: Instant::now(), target });
+    }
+
+    fn finish_scan(&mut self, result: std::io::Result<Tree>, started: Instant, target: Option<usize>) {
+        let t = match result {
+            Ok(t) => t,
+            Err(e) => { self.toast(format!("Scan failed: {e}")); return; }
+        };
+        match target {
+            // `i` indexes `full` (callers map view indices to `full` first).
+            Some(i) => { Arc::make_mut(&mut self.full).splice(i, t); }
+            None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); }
+        }
+        self.collections = collections::classify(&self.full, &collections::Places::new(&self.full, &collections::homes())); // ~40 ms on 6.5M entries
+        collections::retype(Arc::make_mut(&mut self.full), &self.collections);
+        self.full_kinds = kind_totals(&self.full);
+        self.show(self.filter);
+    }
+
+    /// Put the whole tree, or one collection of it, on screen.
+    fn show(&mut self, filter: Filter) {
+        let focus_path = (self.focus < self.tree.nodes.len()).then(|| self.tree.path(self.focus));
+        self.filter = filter;
+        let base = if filter.colls == 0 { self.full.clone() } else {
+            let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
+                .flat_map(|k| self.collections[k].roots.iter().copied()).collect();
+            // Drop items nested in another selected item (a model cache inside ~/.cache): nothing counts twice.
+            let set: std::collections::HashSet<usize> = roots.iter().copied().collect();
+            let full = &self.full;
+            roots.retain(|&r| { let mut p = r; while p != 0 { p = full.nodes[p].parent as usize; if set.contains(&p) { return false; } } true });
+            roots.sort_unstable();
+            roots.dedup();
+            Arc::new(self.full.subset(&roots)) // ~35 ms for all games
+        };
+        self.view_kinds = if filter.colls == 0 { self.full_kinds } else { kind_totals(&base) };
+        self.tree = if filter.kinds == 0 { base } else { Arc::new(base.filtered(|n| filter.kinds & 1 << n.kind != 0)) }; // ~25 ms
+        self.tree_version += 1;
+        self.pending_zoom = None;
+        self.expanded.clear();
+        self.panel_focus = usize::MAX;
+        self.menu_target = None; // indices from the previous tree mean nothing in this one
+        self.focus = focus_path.and_then(|p| self.find(&p)).unwrap_or(0);
+        self.anim = None;
+        // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
+        self.kind_totals = [0; KINDS.len()];
+        self.skipped = [0; 3];
+        self.file_count = 0;
+        let t = &self.tree;
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let n = &t.nodes[i];
+            if n.flags & SKIPPED != 0 {
+                self.skipped[[SNAPSHOT, OTHER_FS, UNREADABLE].iter().position(|f| n.flags & f != 0).unwrap()] += 1;
+            } else if n.flags & DIR == 0 {
+                self.kind_totals[n.kind as usize] += n.size;
+                self.file_count += 1;
+            }
+            stack.extend(t.children(i));
+        }
+        let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
+        self.request_layout(world, [0.0, 0.0, world[0], world[1]]);
+    }
+
+    /// Node at `path`, walking names down from the root.
+    fn find(&self, path: &Path) -> Option<usize> {
+        if self.filter.colls != 0 {
+            let top = self.tree.children(0).find(|&k| path.starts_with(self.tree.path(k)))?;
+            let rel = path.strip_prefix(self.tree.path(top)).ok()?;
+            let mut i = top;
+            for c in rel.components() {
+                let name = std::os::unix::ffi::OsStrExt::as_bytes(c.as_os_str());
+                i = self.tree.children(i).find(|&k| self.tree.name_bytes(k) == name)?;
+            }
+            return Some(i);
+        }
+        self.tree.find(path)
+    }
+
+    fn request_layout(&mut self, world: [f32; 2], view: [f32; 4]) {
+        let (tree, tx, v) = (self.tree.clone(), self.layout_tx.clone(), self.tree_version);
+        self.layout_seq += 1;
+        let (seq, ppu) = (self.layout_seq, [self.screen[0] / view[2], self.screen[1] / view[3]]);
+        self.layout_view = view;
+        let focus = if self.focus < tree.nodes.len() { self.focus } else { 0 };
+        std::thread::spawn(move || { let _ = tx.send((seq, v, layout::compute(&tree, world, view, ppu, focus))); });
+    }
+
+    /// After moving `from` to `to` on disk, rescan the smallest scanned folder that holds both.
+    fn refresh_after_move(&mut self, from: &Path, to: &Path) {
+        let mut dir = from.parent().unwrap_or(from).to_path_buf();
+        if to.starts_with(&self.root) { while !to.starts_with(&dir) { if !dir.pop() { break; } } }
+        match self.full.find(&dir) {
+            Some(i) if i != 0 && self.full.is_dir(i) => self.start_scan(dir, Some(i)),
+            _ => self.start_scan(self.root.clone(), None),
+        }
+    }
+
+    /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
+    fn frees_line(&mut self, ui: &mut egui::Ui, i: usize) {
+        let key = (self.tree_version, i);
+        if !self.frees.iter().any(|f| f.key == key) {
+            if self.frees.len() >= 2 { let old = self.frees.remove(0); old.job.cancel.store(true, Relaxed); }
+            let job = Arc::new(crate::frees::Job::default());
+            let (tx, rx) = channel();
+            let (t, j) = (self.tree.clone(), job.clone());
+            std::thread::spawn(move || { let _ = tx.send(crate::frees::compute(&t, i, &j)); });
+            self.frees.push(FreesCheck { key, job, rx, result: None });
+        }
+        let f = self.frees.iter_mut().find(|f| f.key == key).unwrap();
+        if let Ok(r) = f.rx.try_recv() { f.result = r; }
+        let weak = |ui: &mut egui::Ui, s: String| { ui.label(egui::RichText::new(s).weak().size(12.0)); };
+        match f.result {
+            None => {
+                weak(ui, format!("Checking what deleting frees… {} files", f.job.files.load(Relaxed)));
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Some(r) => {
+                let rest = r.shared + r.linked + r.unchecked;
+                let head = if rest == 0 { format!("Deleting frees {}", human(r.frees)) }
+                    else if r.frees * 100 < r.frees + rest { "Deleting frees almost nothing".into() }
+                    else { format!("Deleting frees at least {}", human(r.frees)) };
+                let col = if rest == 0 { Color32::from_rgb(79, 191, 138) } else if r.frees * 100 < r.frees + rest { Color32::from_rgb(242, 193, 78) } else { Color32::from_rgb(150, 200, 120) };
+                ui.label(egui::RichText::new(head).color(col));
+                let mut detail = |s: String, why: &str| { ui.label(egui::RichText::new(s).weak().size(12.0)).on_hover_text(why); };
+                if r.shared > 0 { detail(format!("{} shared (snapshot or copy)", human(r.shared)), "Reflink copies and btrfs snapshots point at the same data. It's freed only when nothing else uses it."); }
+                if r.linked > 0 { detail(format!("{} hardlinked elsewhere", human(r.linked)), "Those files also exist under another name outside this folder, so deleting here frees nothing."); }
+                if r.unchecked > 0 { detail(format!("{} couldn't be checked", human(r.unchecked)), "No permission to open these files, or the filesystem can't report sharing."); }
+            }
+        }
+    }
+
+    fn find_dupes(&mut self) {
+        let job = Arc::new(crate::dupes::Job::default());
+        let (tx, rx) = channel();
+        let (t, j) = (self.tree.clone(), job.clone());
+        std::thread::spawn(move || { let _ = tx.send(crate::dupes::find(&t, 0, &j)); });
+        self.dupes = Some(Dupes { title: format!("Duplicates in {}", self.rel_path(0)), job, rx, groups: vec![], done: false, open: true, merging: None });
+    }
+
+    /// The duplicates window: progress while searching, then groups with Merge buttons.
+    fn dupes_window(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.dupes else { return };
+        if !d.done && let Ok(r) = d.rx.try_recv() {
+            d.done = true;
+            match r { Some(g) => d.groups = g.into_iter().map(|g| (g, MergeState::Pending)).collect(), None => { self.dupes = None; return; } }
+        }
+        if let Some(rx) = &d.merging {
+            while let Ok((k, r)) = rx.try_recv() {
+                d.groups[k].1 = match r { Ok(b) => MergeState::Merged(b), Err(e) => MergeState::Failed(e.to_string()) };
+            }
+            if !d.groups.iter().any(|g| g.1 == MergeState::Merging) { d.merging = None; }
+        }
+        let mut open = d.open;
+        let mut merge: Vec<usize> = vec![];
+        let mut reveal = None;
+        egui::Window::new(d.title.clone()).open(&mut open).default_size([620.0, 520.0]).show(ctx, |ui| {
+            if !d.done {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Checking {} files · read {}", d.job.files.load(Relaxed), human(d.job.hashed.load(Relaxed))));
+                    if ui.button("Cancel").clicked() { d.job.cancel.store(true, Relaxed); }
+                });
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            let pending: Vec<usize> = (0..d.groups.len()).filter(|&k| d.groups[k].1 == MergeState::Pending).collect();
+            let waste: u64 = pending.iter().map(|&k| d.groups[k].0.wasted()).sum();
+            let freed: u64 = d.groups.iter().map(|g| if let MergeState::Merged(b) = g.1 { b } else { 0 }).sum();
+            if d.groups.is_empty() { ui.label("No duplicates of 1 MB or more."); return; }
+            ui.horizontal(|ui| {
+                let head = match pending.len() {
+                    0 => "All merged".to_string(),
+                    1 => format!("1 group · merging frees up to {}", human(waste)),
+                    n => format!("{n} groups · merging frees up to {}", human(waste)),
+                };
+                ui.label(egui::RichText::new(head).strong());
+                if freed > 0 { ui.label(egui::RichText::new(format!("· merged {}", human(freed))).color(Color32::from_rgb(79, 191, 138))); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!pending.is_empty() && d.merging.is_none(), egui::Button::new("Merge all"))
+                        .on_hover_text(MERGE_HELP).clicked() { merge = pending.clone(); }
+                });
+            });
+            ui.label(egui::RichText::new("Merging keeps every file where it is. The copies just share one set of blocks on disk. The kernel checks the bytes match first.").weak().size(11.5));
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for (k, (g, st)) in d.groups.iter().enumerate().take(500) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("{} copies · {} each", g.copies.len(), human(g.size))).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match st {
+                            MergeState::Pending => { if ui.add_enabled(d.merging.is_none(), egui::Button::new(format!("Merge · frees {}", human(g.wasted())))).on_hover_text(MERGE_HELP).clicked() { merge = vec![k]; } }
+                            MergeState::Merging => { ui.spinner(); }
+                            MergeState::Merged(b) => { ui.colored_label(Color32::from_rgb(79, 191, 138), format!("Merged · freed up to {}", human(*b))); }
+                            MergeState::Failed(e) => { ui.colored_label(Color32::from_rgb(242, 120, 92), format!("Not merged: {e}")); }
+                        });
+                    });
+                    for copy in &g.copies {
+                        for (n, p) in copy.iter().enumerate() {
+                            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                            let shown = p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |r| format!("~/{}", r.display()));
+                            let text = if n == 0 { shown } else { format!("    ↳ {shown}  (already shares blocks)") };
+                            if ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).truncate().sense(egui::Sense::click()))
+                                .on_hover_text("Show in file manager").clicked() { reveal = Some(p.clone()); }
+                        }
+                    }
+                    ui.separator();
+                }
+                if d.groups.len() > 500 { ui.label(format!("…and {} more groups", d.groups.len() - 500)); }
+            });
+        });
+        d.open = open;
+        if !merge.is_empty() {
+            let (tx, rx) = channel();
+            let work: Vec<(usize, crate::dupes::Group)> = merge.iter().map(|&k| { d.groups[k].1 = MergeState::Merging; (k, d.groups[k].0.clone()) }).collect();
+            std::thread::spawn(move || for (k, g) in work { if tx.send((k, crate::dupes::merge(&g))).is_err() { break; } });
+            d.merging = Some(rx);
+        }
+        if d.merging.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        if !open && d.done && d.merging.is_none() { self.dupes = None; } else if !open { d.job.cancel.store(true, Relaxed); }
+        if let Some(p) = reveal && let Err(e) = actions::reveal(&p) { self.toast(format!("Couldn't run that: {e}")); }
+    }
+
+    /// Places menu and the Go to folder box (Ctrl+L), with folder suggestions as you type.
+    fn goto_bar(&mut self, ui: &mut egui::Ui) {
+        let mut open = None;
+        ui.menu_button("Places", |ui| {
+            for (name, p) in places() {
+                if ui.button(name).on_hover_text(p.display().to_string()).clicked() { open = Some(p); ui.close(); }
+            }
+        });
+        let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0);
+        let resp = ui.add(edit);
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+            resp.request_focus();
+            if self.goto.is_empty() { self.goto = tilde(&self.tree.path(self.focus)); }
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.goto.trim().is_empty() {
+            open = Some(untilde(self.goto.trim()));
+        }
+        if resp.has_focus() && !self.goto.is_empty() {
+            if self.goto_list.0 != self.goto { self.goto_list = (self.goto.clone(), suggest(&self.goto)); }
+            if !self.goto_list.1.is_empty() {
+                let mut pick = None;
+                egui::Area::new(resp.id.with("suggest")).order(egui::Order::Foreground).fixed_pos(resp.rect.left_bottom() + egui::vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(resp.rect.width());
+                        for s in &self.goto_list.1 { if ui.add(egui::Button::new(s).frame(false)).clicked() { pick = Some(s.clone()); } }
+                    });
+                });
+                if let Some(s) = pick { self.goto = s; resp.request_focus(); }
+            }
+        }
+        if let Some(p) = open { self.goto.clear(); self.open_path(&p); }
+    }
+
+    /// Left panel: the current view as a folder tree, biggest first. Click to zoom; follows the map's focus.
+    fn folders_panel(&mut self, ui: &mut egui::Ui) {
+        if self.tree.nodes.is_empty() || self.layout_version != self.tree_version { return; }
+        let t = self.tree.clone();
+        let follow = self.panel_focus != self.focus;
+        if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
+        self.expanded.insert(0);
+        const MAX_KIDS: usize = 200;
+        // Visible rows: (node, depth); usize::MAX marks "…N more" under the previous folder.
+        let mut rows: Vec<(usize, usize, usize)> = vec![];
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((i, d)) = stack.pop() {
+            rows.push((i, d, 0));
+            if t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0 && self.expanded.contains(&i) {
+                let kids: Vec<usize> = t.children(i).filter(|&c| t.nodes[c].size > 0).collect();
+                if kids.len() > MAX_KIDS { stack.push((usize::MAX - i, d + 1)); }
+                for &c in kids.iter().take(MAX_KIDS).rev() { stack.push((c, d + 1)); }
+            }
+        }
+        let font = egui::FontId::proportional(13.0);
+        let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
+        let (mut toggle, mut go) = (None, None);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (i, d, _) in rows {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                let x = rect.left() + 6.0 + d as f32 * 14.0;
+                if i > t.nodes.len() {
+                    let p = usize::MAX - i;
+                    let hidden: u64 = t.children(p).skip(MAX_KIDS).map(|c| t.nodes[c].size).sum();
+                    painter.text(egui::pos2(x + 14.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                        format!("… {} more · {}", t.nodes[p].count as usize - MAX_KIDS, human(hidden)), font.clone(), weak);
+                    continue;
+                }
+                let n = &t.nodes[i];
+                let col = color(KINDS[n.kind as usize].1);
+                if i == self.focus { painter.rect_filled(rect, 4.0, col.gamma_multiply(0.25)); }
+                else if resp.hovered() { painter.rect_filled(rect, 4.0, hover); }
+                // Share of the parent, as a thin bar along the bottom.
+                let parent = if i == 0 { 0 } else { n.parent as usize };
+                let frac = n.size as f32 / t.nodes[parent].size.max(1) as f32;
+                painter.rect_filled(Rect::from_min_size(egui::pos2(x, rect.bottom() - 3.0), egui::vec2((rect.right() - x - 4.0) * frac, 2.0)), 1.0, col.gamma_multiply(0.8));
+                let openable = t.is_dir(i) && n.count > 0 && n.flags & SKIPPED == 0;
+                if openable {
+                    let open = self.expanded.contains(&i);
+                    let c = egui::pos2(x + 4.0, rect.center().y);
+                    let pts = if open { vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)] }
+                        else { vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.0, 4.0)] };
+                    painter.add(egui::Shape::convex_polygon(pts, weak, egui::Stroke::NONE));
+                }
+                let size = painter.layout_no_wrap(human(n.size), font.clone(), weak);
+                let mut job = egui::text::LayoutJob::simple_singleline(if i == 0 { self.rel_path(0) } else { t.name(i).to_string() }, font.clone(),
+                    if t.is_dir(i) { text } else { weak });
+                job.wrap = egui::text::TextWrapping { max_width: (rect.right() - size.size().x - 12.0 - (x + 14.0)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let name = painter.layout_job(job);
+                painter.galley(egui::pos2(x + 14.0, rect.center().y - name.size().y / 2.0), name, text);
+                painter.galley(egui::pos2(rect.right() - 6.0 - size.size().x, rect.center().y - size.size().y / 2.0), size, text);
+                if follow && i == self.focus { resp.scroll_to_me(Some(egui::Align::Center)); }
+                if resp.clicked() {
+                    let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < x + 12.0);
+                    if openable && (on_arrow || i == self.focus) { toggle = Some(i); }
+                    if !on_arrow { go = Some(if t.is_dir(i) { i } else { parent }); }
+                }
+                if resp.double_clicked() && !t.is_dir(i) { let _ = actions::open(&t.path(i)); }
+            }
+        });
+        if let Some(i) = toggle { if !self.expanded.remove(&i) { self.expanded.insert(i); } }
+        if let Some(i) = go { if i != self.focus { self.expanded.insert(i); self.go_to(i); self.panel_focus = i; } }
+    }
+
+    fn toast(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), false)); }
+    fn done(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), true)); }
+
+    /// Zoom to any node, even one too small to be drawn right now: lay out with it as focus, then zoom.
+    fn go_to(&mut self, i: usize) {
+        if self.layout_version == self.tree_version && self.rects[i][2] * self.rects[i][3] > 0.0 { return self.zoom_to(i); }
+        self.focus = i;
+        self.pending_zoom = Some(i);
+        self.request_layout(self.world, self.view);
+    }
+
+    /// Show `path`: zoom to it if it's in the scan, otherwise scan it.
+    fn open_path(&mut self, path: &Path) {
+        let path = match std::fs::canonicalize(path) {
+            Ok(p) if p.is_dir() => p,
+            Ok(p) => { self.toast(format!("{} isn't a folder", p.display())); return; }
+            Err(e) => { self.toast(format!("Can't open {}: {e}", path.display())); return; }
+        };
+        if self.scan.is_none() && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
+            if !self.filter.is_all() { self.show(Filter::default()); } // the folder may be outside the filter
+            self.focus = i;
+            self.pending_zoom = Some(i);
+            let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
+            self.request_layout(world, [0.0, 0.0, world[0], world[1]]);
+        } else if self.scan.is_none() {
+            self.root = path.clone();
+            self.filter = Filter::default();
+            self.focus = 0;
+            self.start_scan(path, None);
+        }
+    }
+
+    fn zoom_to(&mut self, idx: usize) {
+        if self.layout_version != self.tree_version { return; }
+        self.focus = idx;
+        self.anim = Some((self.view, self.rects[idx], Instant::now()));
+    }
+
+    fn clamp_view(&self, mut v: [f32; 4]) -> [f32; 4] {
+        v[2] = v[2].clamp(self.world[0] * 1e-6, self.world[0]);
+        v[3] = v[3].clamp(self.world[1] * 1e-6, self.world[1]);
+        v[0] = v[0].clamp(0.0, self.world[0] - v[2]);
+        v[1] = v[1].clamp(0.0, self.world[1] - v[3]);
+        v
+    }
+
+    /// "Images + Video in Games + Caches", and the color of its first part.
+    fn filter_label(&self) -> (String, u32) {
+        let f = self.filter;
+        let kinds: Vec<usize> = (0..KINDS.len()).filter(|&k| f.kinds & 1 << k != 0).collect();
+        let colls: Vec<usize> = (0..self.collections.len()).filter(|&k| f.colls & 1 << k != 0).collect();
+        let join = |v: Vec<&str>| v.join(" + ");
+        let k = join(kinds.iter().map(|&k| KINDS[k].0).collect());
+        let c = join(colls.iter().map(|&k| self.collections[k].name).collect());
+        let label = match (k.is_empty(), c.is_empty()) { (false, false) => format!("{k} in {c}"), (true, _) => c, (_, true) => k };
+        let col = kinds.first().map(|&k| KINDS[k].1).or(colls.first().map(|&k| self.collections[k].color)).unwrap_or(0x8892A6);
+        (label, col)
+    }
+
+    fn full_rel_root(&self) -> String {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match home.as_deref().and_then(|h| self.full.root_path.strip_prefix(h).ok()) {
+            Some(r) if r.as_os_str().is_empty() => "~".into(),
+            Some(r) => format!("~/{}", r.display()),
+            None => self.full.root_path.display().to_string(),
+        }
+    }
+
+    fn rel_path(&self, i: usize) -> String {
+        if i == 0 && !self.filter.is_all() {
+            let (label, _) = self.filter_label();
+            return if self.filter.colls == 0 { format!("{label} in {}", self.full_rel_root()) } else { label };
+        }
+        let p = self.tree.path(i);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+            Some(r) if r.as_os_str().is_empty() => "~".into(),
+            Some(r) => format!("~/{}", r.display()),
+            None => p.display().to_string(),
+        }
+    }
+
+    /// The right-click actions for one node. Read-only for now: nothing here modifies files.
+    fn actions_menu(&mut self, ui: &mut egui::Ui, i: usize) {
+        let path = self.tree.path(i);
+        let is_dir = self.tree.is_dir(i);
+        let dir = if is_dir { path.clone() } else { path.parent().unwrap_or(&path).to_path_buf() };
+        let mut result = Ok(());
+        if ui.button(if is_dir { "Open folder" } else { "Open" }).clicked() { result = actions::open(&path); ui.close(); }
+        if ui.button("Show in file manager").clicked() { result = actions::reveal(&path); ui.close(); }
+        if ui.button("Open terminal here").clicked() { result = actions::terminal(&dir); ui.close(); }
+        if ui.button("Copy path").clicked() { ui.ctx().copy_text(path.display().to_string()); ui.close(); }
+        if let Some((item, info)) = crate::trash::item(&path) {
+            ui.separator();
+            let label = if item == path { "Restore to original location".to_string() }
+                else { format!("Restore “{}” to original location", item.file_name().unwrap_or_default().to_string_lossy()) };
+            let to = crate::trash::original(&info).map_or_else(|e| format!("Unknown: {e}"), |p| p.display().to_string());
+            if ui.add_enabled(self.scan.is_none(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).clicked() {
+                ui.close();
+                match crate::trash::restore(&item, &info) {
+                    Ok(dest) => { self.done(format!("Restored to {}", dest.display())); self.refresh_after_move(&item, &dest); }
+                    Err(e) => self.toast(format!("Couldn't restore: {e}")),
+                }
+            }
+        }
+        if is_dir {
+            ui.separator();
+            // shortcut: rescan only from the full view; in a collection view indices don't map to `full`.
+            if ui.add_enabled(self.scan.is_none() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
+                self.start_scan(path.clone(), Some(i)); ui.close();
+            }
+            if ui.button("Zoom into folder").clicked() { self.zoom_to(i); ui.close(); }
+        }
+        if let Err(e) = result { self.toast(format!("Couldn't run that: {e}")); }
+    }
+
+    fn scanning_screen(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = &self.scan else { return };
+        let (files, bytes) = (s.progress.files.load(Relaxed), s.progress.bytes.load(Relaxed));
+        let secs = s.started.elapsed().as_secs_f32();
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.38);
+                ui.add(egui::Spinner::new().size(28.0));
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new(format!("Scanning {}", self.root.display())).size(20.0).strong());
+                ui.label(egui::RichText::new(format!("{files} files · {} · {secs:.1} s", human(bytes))).size(15.0).weak());
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { s.progress.cancel.store(true, Relaxed); }
+            });
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        while let Ok(t) = self.theme_rx.try_recv() { crate::theme::apply(&ctx, &t); self.theme = t; }
+        self.dupes_window(&ctx);
+
+        if let Some(s) = &self.scan {
+            match s.rx.try_recv() {
+                Ok(r) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(r, st, tg); }
+                Err(_) if s.target.is_none() => return self.scanning_screen(ui),
+                Err(_) => ctx.request_repaint_after(Duration::from_millis(50)),
+            }
+        }
+        // Take the newest finished layout for the current tree; drop stale ones.
+        while let Ok((seq, v, l)) = self.layout_rx.try_recv() {
+            if seq == self.layout_seq && v == self.tree_version {
+                self.layout_applied = seq;
+                let refit = l.world != self.world || self.layout_version != v;
+                self.world = l.world;
+                self.rects = l.rects;
+                self.upload = Some(Arc::new(l.instances));
+                self.layout_version = v;
+                if refit { self.view = self.clamp_view(self.rects[self.focus]); self.anim = None; } // clamp: never a zero-size view
+            }
+        }
+        if let Some(p) = self.pending_zoom && self.layout_version == self.tree_version && self.layout_applied == self.layout_seq {
+            self.pending_zoom = None;
+            if self.rects[p][2] * self.rects[p][3] > 0.0 { self.zoom_to(p); }
+        }
+        if self.layout_applied != self.layout_seq { ctx.request_repaint_after(Duration::from_millis(16)); }
+        let ready = self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len() && !self.rects.is_empty();
+
+        if let Some((a, b, t)) = self.anim {
+            let k = (t.elapsed().as_secs_f32() / ANIM).min(1.0);
+            self.view = ease(a, b, k);
+            if k >= 1.0 { self.anim = None } else { ctx.request_repaint() }
+        }
+
+        // Breadcrumbs: click any folder on the way back up.
+        if let Some(rx) = &self.relaunch {
+            match rx.try_recv() {
+                Ok(Ok(true)) => self.relaunch = None,
+                Ok(Ok(false)) => { self.relaunch = None; self.toast("Root scan cancelled: not authenticated".into()); }
+                Ok(Err(e)) => { self.relaunch = None; self.toast(format!("Couldn't start pkexec: {e}")); }
+                Err(_) => ctx.request_repaint_after(Duration::from_millis(250)),
+            }
+        }
+        if self.confirm_root {
+            let resp = egui::Modal::new(egui::Id::unique("root-confirm")).show(&ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.heading("Rescan as root?");
+                ui.add_space(6.0);
+                ui.label(format!("{unread} folders are hidden from you now. A root copy of bloatmap sees everything.", unread = self.skipped[2]));
+                ui.add_space(6.0);
+                ui.colored_label(Color32::from_rgb(242, 120, 92), "As root, every action works on every file with no password asked, including system files. One wrong click can break your system.");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("It opens in a second window after your password. Apps it opens (file manager, terminal) still run as you.").weak());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() { self.confirm_root = false; }
+                    if ui.button(egui::RichText::new("Rescan as root").color(Color32::from_rgb(242, 120, 92))).clicked() {
+                        self.confirm_root = false;
+                        let (tx, rx) = channel();
+                        let path = self.full.root_path.clone();
+                        std::thread::spawn(move || { let _ = tx.send(actions::relaunch_as_root(&path)); });
+                        self.relaunch = Some(rx);
+                    }
+                });
+            });
+            if resp.should_close() { self.confirm_root = false; }
+        }
+
+        // Root mode paints the top bar red, so it's obvious at a glance which window can touch system files.
+        let mut bar = egui::Frame::side_top_panel(ui.style());
+        if self.is_root { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
+        // Shortcuts only when not typing: Esc/Backspace/Home in the Go to box belong to the box.
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if self.is_root { ui.label(egui::RichText::new("ROOT").strong().color(Color32::WHITE)); ui.separator(); }
+                // While filtered, say so loudly, with a one-click way back.
+                let active = (!self.filter.is_all()).then(|| self.filter_label());
+                if let Some((name, col)) = active {
+                    let total = self.full.nodes.first().map_or(0, |n| n.size);
+                    egui::Frame::NONE.fill(color(col).gamma_multiply(0.3)).stroke(egui::Stroke::new(1.0, color(col)))
+                        .corner_radius(11).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("Showing only {name}")).strong().color(ui.visuals().strong_text_color()));
+                            ui.label(egui::RichText::new(format!("{} of {}", human(self.tree.nodes[0].size), human(total))).weak());
+                            if ui.small_button("× Show everything").on_hover_text("Esc").clicked() { clear_filter = true; }
+                        }));
+                    ui.separator();
+                }
+                if ready {
+                    let chain = self.tree.chain(self.focus);
+                    for (k, &i) in chain.iter().enumerate() {
+                        if k > 0 { ui.label(egui::RichText::new("›").weak()); }
+                        let label = if i == 0 { self.rel_path(0) } else { self.tree.name(i) };
+                        if ui.add(egui::Button::new(label).frame(false)).clicked() { self.zoom_to(i); }
+                    }
+                    let size = egui::RichText::new(human(self.tree.nodes[self.focus].size));
+                    ui.label(if self.is_root { size.color(Color32::from_white_alpha(190)) } else { size.weak() }); // grey on red is unreadable
+                }
+                if self.scan.is_some() { ui.add(egui::Spinner::new()); ui.label(egui::RichText::new("rescanning…").weak()); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.goto_bar(ui));
+            });
+            ui.add_space(2.0);
+        });
+        if clear_filter { self.focus = 0; self.show(Filter::default()); }
+
+        egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(6.0);
+            let files = self.file_count; // counted once per view change, never per frame
+            ui.label(egui::RichText::new(format!("{} · {files} files · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), self.scan_secs)).weak());
+            let [snap, other, unread] = self.skipped;
+            if snap + other + unread > 0 {
+                ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
+            }
+            ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
+            ui.label(egui::RichText::new(format!("Theme: {} · {}", if self.theme.source.is_empty() { "default" } else { self.theme.source }, if self.theme.dark { "dark" } else { "light" })).weak().size(11.5))
+                .on_hover_text("Follows your desktop: the settings portal for dark/light, then KDE, GTK (Adwaita, matugen…) or Kvantum colors. Updates live.");
+            if self.is_root {
+                ui.colored_label(Color32::from_rgb(242, 120, 92), egui::RichText::new("⚠ Running as root: every action works on every file").strong());
+            } else if ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() {
+                self.confirm_root = true;
+            }
+            let searching = self.dupes.as_ref().is_some_and(|d| !d.done);
+            if ui.add_enabled(!searching && !self.tree.nodes.is_empty(), egui::Button::new("Find duplicates"))
+                .on_hover_text("Look for identical files (1 MB or more) in what's on screen now").clicked() {
+                self.find_dupes();
+            }
+            ui.separator();
+            // Collections: click one to show only it; click again (or "Everything") to go back.
+            ui.label(egui::RichText::new("SHOW  ·  click several to combine").weak().size(11.0));
+            let full_size = self.full.nodes.first().map_or(1, |n| n.size).max(1);
+            let mut pick = None;
+            // None = the "Everything" row (clears all filters); Some(k) toggles collection k.
+            let rows: Vec<(Option<usize>, String, u32, String, u64)> = std::iter::once((None, "Everything".to_string(), 0x8892A6, String::new(), full_size))
+                .chain(self.collections.iter().enumerate().filter(|(_, c)| c.size > 0)
+                    .map(|(k, c)| (Some(k), c.name.to_string(), c.color, format!("{} items", c.roots.len()), c.size)))
+                .collect();
+            for (k, name, col, extra, size) in rows {
+                let selected = match k { None => self.filter.is_all(), Some(k) => self.filter.colls & 1 << k != 0 };
+                let resp = row_frame(selected && k.is_some(), col).show(ui, |ui| ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, color(col));
+                    let mut label = ui.add(egui::Button::selectable(selected, egui::RichText::new(&name).strong()).frame_when_inactive(false));
+                    if !extra.is_empty() { label = label.on_hover_text(extra); } // item count on hover keeps rows from colliding
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{} · {:.1}%", human(size), 100.0 * size as f64 / full_size as f64)).weak());
+                    });
+                    label
+                }).inner).inner;
+                if resp.clicked() {
+                    pick = Some(match k { None => Filter::default(), Some(k) => Filter { colls: self.filter.colls ^ 1 << k, ..self.filter } });
+                }
+            }
+            ui.separator();
+            // File types inside the selected collections (or the whole scan); click to show only those files.
+            let header = if self.filter.colls == 0 { "FILE TYPES".to_string() } else {
+                let c: Vec<&str> = (0..self.collections.len()).filter(|&k| self.filter.colls & 1 << k != 0).map(|k| self.collections[k].name).collect();
+                format!("FILE TYPES IN {}", c.join(" + ").to_uppercase())
+            };
+            ui.label(egui::RichText::new(header).weak().size(11.0));
+            let total: u64 = self.view_kinds.iter().sum::<u64>().max(1);
+            let mut order: Vec<usize> = (0..KINDS.len()).filter(|&k| self.view_kinds[k] > 0 || self.filter.kinds & 1 << k != 0).collect();
+            order.sort_by_key(|&k| std::cmp::Reverse(self.view_kinds[k]));
+            for k in order {
+                let frac = self.view_kinds[k] as f32 / total as f32;
+                let selected = self.filter.kinds & 1 << k != 0;
+                let clicked = row_frame(selected, KINDS[k].1).show(ui, |ui| ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, color(KINDS[k].1));
+                    let b = ui.add(egui::Button::selectable(selected, KINDS[k].0).frame_when_inactive(false));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{} · {:.1}%", human(self.view_kinds[k]), frac * 100.0)).weak());
+                    });
+                    b.clicked()
+                }).inner).inner;
+                if clicked { pick = Some(Filter { kinds: self.filter.kinds ^ 1 << k, ..self.filter }); }
+                let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 1.5, ui.visuals().widgets.inactive.weak_bg_fill);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, egui::vec2(r.width() * frac, 3.0)), 1.5, color(KINDS[k].1));
+            }
+            if let Some(k) = pick { self.focus = 0; self.show(k); }
+            ui.separator();
+            ui.label(egui::RichText::new("Scroll: zoom · Drag: pan · Double-click: into folder\nBackspace / mouse back: up · Home: top\nRight-click: actions").weak().size(11.5));
+            if let Some((msg, t, good)) = &self.toast {
+                if t.elapsed() < Duration::from_secs(5) {
+                    ui.separator();
+                    ui.colored_label(if *good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) }, msg);
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+            }
+        }));
+
+        egui::Panel::left("folders").default_size(300.0).min_size(220.0).resizable(true).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("FOLDERS").weak().size(11.0));
+            self.folders_panel(ui);
+        });
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
+            // Re-check: a click in the side or top panel this frame may have swapped the tree under the layout.
+            let ready = ready && self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len();
+            let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+
+            // Re-layout (off-thread) when the panel's shape settles, so blocks are never stretched.
+            self.screen = [rect.width().max(1.0), rect.height().max(1.0)];
+            let aspect = self.screen[0] / self.screen[1];
+            let want = [1000.0 * aspect, 1000.0];
+            if (aspect - self.world[0] / self.world[1]).abs() > 0.005 && !self.tree.nodes.is_empty() && self.layout_applied == self.layout_seq {
+                match self.resize_since {
+                    Some((a, t)) if (a - aspect).abs() < 1e-3 => {
+                        if t.elapsed() > Duration::from_millis(100) { self.request_layout(want, [0.0, 0.0, want[0], want[1]]); self.resize_since = None; }
+                        else { ctx.request_repaint_after(Duration::from_millis(20)); }
+                    }
+                    _ => { self.resize_since = Some((aspect, Instant::now())); ctx.request_repaint_after(Duration::from_millis(20)); }
+                }
+            }
+
+            let v = self.view;
+            let to_world = |v: [f32; 4], p: Pos2| [v[0] + (p.x - rect.min.x) / rect.width() * v[2], v[1] + (p.y - rect.min.y) / rect.height() * v[3]];
+            if let Some(p) = resp.hover_pos() {
+                let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                let f = (-scroll * 0.003).exp() / pinch;
+                if (f - 1.0).abs() > 1e-4 {
+                    self.anim = None;
+                    let w = to_world(v, p);
+                    let (nw, nh) = (v[2] * f, v[3] * f);
+                    let (fx, fy) = ((p.x - rect.min.x) / rect.width(), (p.y - rect.min.y) / rect.height());
+                    self.view = self.clamp_view([w[0] - fx * nw, w[1] - fy * nh, nw, nh]);
+                }
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                self.anim = None;
+                let d = resp.drag_delta();
+                self.view[0] -= d.x / rect.width() * self.view[2];
+                self.view[1] -= d.y / rect.height() * self.view[3];
+                self.view = self.clamp_view(self.view);
+            }
+            if self.view != v { self.last_view_change = Instant::now(); }
+            // Zoomed or panned away from what the current layout was detailed for: refine once the view settles.
+            let lv = self.layout_view;
+            let v = self.view;
+            let zoom = lv[2] / v[2];
+            let outside = v[0] < lv[0] - lv[2] || v[1] < lv[1] - lv[3] || v[0] + v[2] > lv[0] + 2.0 * lv[2] || v[1] + v[3] > lv[1] + 2.0 * lv[3];
+            if ready && self.layout_applied == self.layout_seq && self.anim.is_none() && (zoom > 1.5 || zoom < 0.6 || outside) {
+                if self.last_view_change.elapsed() > Duration::from_millis(60) { self.request_layout(self.world, v); }
+                else { ctx.request_repaint_after(Duration::from_millis(30)); }
+            }
+            let to_screen = |r: [f32; 4]| Rect::from_min_size(
+                egui::pos2(rect.min.x + (r[0] - v[0]) / v[2] * rect.width(), rect.min.y + (r[1] - v[1]) / v[3] * rect.height()),
+                egui::vec2(r[2] / v[2] * rect.width(), r[3] / v[3] * rect.height()));
+
+            let menu_open = resp.context_menu_opened();
+            let hovered = if ready && !resp.dragged() { resp.hover_pos().map(|p| layout::hit(&self.tree, &self.rects, to_world(v, p))) } else { None };
+            // While the menu is open, keep highlighting what it acts on.
+            let menu_target = self.menu_target.filter(|&(_, v)| v == self.tree_version).map(|(i, _)| i);
+            let shown = if menu_open { menu_target.filter(|_| ready) } else { hovered };
+            let hover_dir = shown.map(|l| if l == 0 { 0 } else { self.tree.nodes[l].parent as usize });
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw {
+                view: v, hover: hover_dir.filter(|_| ready).map_or([0.0; 4], |d| self.rects[d]), upload: self.upload.take() }));
+            if !ready { return; }
+
+            let painter = ui.painter_at(rect);
+            let t = self.tree.clone();
+            // Folder labels on folders big enough to read; only walk what's on screen.
+            // Breadth-first so bigger (outer) folders claim label space first; a label that would
+            // overlap one already drawn is skipped, and long names are cut with "…" to fit the block.
+            let mut queue = std::collections::VecDeque::from([0usize]);
+            let mut taken: Vec<Rect> = vec![];
+            while let Some(i) = queue.pop_front() {
+                let r = to_screen(self.rects[i]);
+                let n = &t.nodes[i];
+                if n.count == 0 || n.flags & SKIPPED != 0 || !r.intersects(rect) || r.width() < 70.0 || r.height() < 30.0 || taken.len() > 400 { continue; }
+                if i != 0 {
+                    // Nested folders that share a corner stack their labels downward (indented one step per
+                    // level), so the innermost folder you're looking at is still named, not just its ancestor.
+                    let mut pos = r.min.max(rect.min) + egui::vec2(7.0, 5.0);
+                    let size = if r.width() > 260.0 { 13.0 } else { 11.5 };
+                    let label = |pos: Pos2| {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&t.name(i), 0.0, egui::TextFormat::simple(egui::FontId::proportional(size), Color32::from_white_alpha(235)));
+                        job.append(&format!("  {}", human(n.size)), 0.0, egui::TextFormat::simple(egui::FontId::proportional(size), Color32::from_white_alpha(150)));
+                        job.wrap = egui::text::TextWrapping { max_width: (r.max.x.min(rect.max.x) - pos.x - 6.0).max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        painter.layout_job(job)
+                    };
+                    for _ in 0..8 {
+                        let galley = label(pos);
+                        let lr = Rect::from_min_size(pos, galley.size()).expand(2.0);
+                        if lr.max.y > r.max.y.min(rect.max.y) - 2.0 || galley.size().x < 24.0 { break; }
+                        match taken.iter().filter(|o| o.intersects(lr)).map(|o| o.max.y).reduce(f32::max) {
+                            Some(below) => pos = egui::pos2(pos.x + 8.0, below + 3.0), // +3 clears the 2 px padding on both rects
+                            None => {
+                                taken.push(lr);
+                                painter.galley_with_override_text_color(pos + egui::vec2(0.0, 1.0), galley.clone(), Color32::from_black_alpha(220));
+                                painter.galley(pos, galley, Color32::WHITE);
+                                break;
+                            }
+                        }
+                    }
+                }
+                queue.extend(t.children(i));
+            }
+
+            if let (Some(leaf), Some(dir)) = (shown, hover_dir) {
+                painter.rect_stroke(to_screen(self.rects[dir]), 2.0, egui::Stroke::new(1.5, Color32::from_white_alpha(140)), egui::StrokeKind::Inside);
+                painter.rect_stroke(to_screen(self.rects[leaf]), 1.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+            if let (Some(leaf), Some(dir), Some(p), false) = (hovered, hover_dir, resp.hover_pos(), menu_open) {
+                let n = &t.nodes[leaf];
+                let mut card = format!("{}\n{}  ·  {}\n{:.1}% of folder  ·  {:.2}% of total", self.rel_path(leaf), human(n.size),
+                    if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
+                    100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
+                if n.flags & FOREIGN != 0 { card += "\n🔒 owned by another user — changes will ask for a password"; }
+                let galley = painter.layout_no_wrap(card, egui::FontId::proportional(13.0), Color32::WHITE);
+                // On top of everything and kept inside the window, so long paths can spill over the side panels.
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, resp.id.with("card")));
+                let screen = ui.ctx().content_rect();
+                let mut at = p + egui::vec2(16.0, 16.0);
+                at.x = at.x.min(screen.max.x - galley.size().x - 20.0).max(screen.min.x + 12.0);
+                at.y = at.y.min(screen.max.y - galley.size().y - 20.0);
+                let bg = Rect::from_min_size(at, galley.size()).expand(9.0);
+                painter.rect_filled(bg.translate(egui::vec2(0.0, 3.0)), 9.0, Color32::from_black_alpha(90));
+                painter.rect_filled(bg, 9.0, Color32::from_rgba_unmultiplied(24, 26, 32, 240));
+                painter.rect_filled(Rect::from_min_size(bg.min, egui::vec2(4.0, bg.height())), egui::CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 }, color(KINDS[n.kind as usize].1));
+                painter.galley(at, galley, Color32::WHITE);
+                if resp.double_clicked() {
+                    // Zoom one level below the current focus, toward the pointer.
+                    let chain = t.chain(leaf);
+                    if let Some(&c) = chain.iter().skip_while(|&&c| c != self.focus).nth(1) {
+                        if t.nodes[c].count > 0 { self.zoom_to(c); }
+                    }
+                }
+            }
+
+            if !menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
+            if resp.secondary_clicked() { self.menu_target = hovered.map(|h| (h, self.tree_version)); }
+            if let Some(target) = self.menu_target.filter(|&(_, v)| v == self.tree_version).map(|(i, _)| i) {
+                resp.context_menu(|ui| {
+                    ui.set_min_width(220.0);
+                    let parent = t.nodes[target].parent as usize;
+                    ui.label(egui::RichText::new(format!("{}  ·  {}", t.name(target), human(t.nodes[target].size))).strong());
+                    self.frees_line(ui, target);
+                    ui.separator();
+                    self.actions_menu(ui, target);
+                    if target != 0 {
+                        ui.separator();
+                        ui.menu_button(format!("Folder “{}”", if parent == 0 { self.rel_path(0) } else { t.name(parent) }), |ui| {
+                            ui.label(egui::RichText::new(format!("{}  ·  {}", if parent == 0 { self.rel_path(0) } else { t.name(parent).to_string() }, human(t.nodes[parent].size))).strong());
+                            self.frees_line(ui, parent);
+                            ui.separator();
+                            self.actions_menu(ui, parent);
+                        });
+                    }
+                });
+            }
+
+            let typing = ui.ctx().egui_wants_keyboard_input();
+            let (back, home) = ui.input(|i| ((!typing && i.key_pressed(egui::Key::Backspace)) || i.pointer.button_pressed(egui::PointerButton::Extra1), !typing && i.key_pressed(egui::Key::Home)));
+            if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
+            if home { self.zoom_to(0); }
+        });
+    }
+}
+
+#[test]
+fn goto_suggests_matching_subfolders() {
+    let t = std::env::temp_dir().join(format!("bloatmap-goto-{}", std::process::id()));
+    for d in ["Downloads", "Documents", "docs-old", ".hidden", "Music"] { std::fs::create_dir_all(t.join(d)).unwrap(); }
+    std::fs::write(t.join("Doc-file"), "").unwrap();
+    let base = format!("{}/", t.display());
+    assert_eq!(suggest(&format!("{base}do")), [format!("{base}Documents/"), format!("{base}Downloads/"), format!("{base}docs-old/")]);
+    assert_eq!(suggest(&format!("{base}.h")), [format!("{base}.hidden/")], "hidden folders only when asked for");
+    assert!(suggest(&format!("{base}zz")).is_empty());
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(untilde("~/Downloads"), PathBuf::from(&home).join("Downloads"));
+    assert_eq!(tilde(&PathBuf::from(&home).join("a b")), "~/a b");
+    std::fs::remove_dir_all(&t).unwrap();
+}

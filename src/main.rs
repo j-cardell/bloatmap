@@ -1,0 +1,51 @@
+mod actions;
+mod app;
+mod collections;
+mod dupes;
+mod frees;
+mod layout;
+mod render;
+mod scan;
+mod theme;
+mod trash;
+mod tree;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    let arg = std::env::args_os().nth(1).map(PathBuf::from);
+    let root = arg.or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+
+    // Headless timing: `bloatmap --bench PATH` scans and prints, no window.
+    if root.as_os_str() == "--bench" {
+        let path = std::env::args_os().nth(2).map(PathBuf::from).expect("--bench PATH");
+        let t = std::time::Instant::now();
+        let tree = scan::scan(&path, &scan::Progress::default()).expect("scan");
+        println!("{} nodes, {} bytes in {:.3}s", tree.nodes.len(), tree.nodes[0].size, t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
+        let l = layout::compute(&tree, [1600.0, 1000.0], [0.0, 0.0, 1600.0, 1000.0], [1.6, 1.4], 0);
+        let t2 = std::time::Instant::now();
+        for c in collections::classify(&tree, &collections::Places::new(&tree, &collections::homes())) {
+            println!("{}: {} items, {} bytes ({:.3}s)", c.name, c.roots.len(), c.size, t2.elapsed().as_secs_f64());
+            let mut r = c.roots.clone();
+            r.sort_by_key(|&i| std::cmp::Reverse(tree.nodes[i].size));
+            for &i in r.iter().take(12) { println!("   {:>8.1} GB  {}", tree.nodes[i].size as f64 / 1e9, tree.path(i).display()); }
+        }
+        let c = collections::classify(&tree, &collections::Places::new(&tree, &collections::homes()));
+        let t3 = std::time::Instant::now();
+        let sub = tree.subset(&c[0].roots);
+        let t4 = std::time::Instant::now();
+        let v = tree.filtered(|n| n.kind == 0);
+        println!("video filter: {} nodes, {} bytes in {:.3}s", v.nodes.len(), v.nodes[0].size, t4.elapsed().as_secs_f64());
+        println!("games subset: {} nodes in {:.3}s", sub.nodes.len(), t3.elapsed().as_secs_f64());
+        println!("layout {:.3}s, {} instances ({} MB)", t.elapsed().as_secs_f64(), l.instances.len(), l.instances.len() * std::mem::size_of::<render::Instance>() >> 20);
+        return Ok(());
+    }
+
+    let opts = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title("bloatmap").with_app_id("bloatmap"),
+        ..Default::default()
+    };
+    eframe::run_native("bloatmap", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, root)))))
+}

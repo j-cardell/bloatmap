@@ -1,0 +1,252 @@
+//! The scanned tree: one flat arena. Children of a node are contiguous and sorted by size, largest first.
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
+use std::path::{Path, PathBuf};
+
+pub const DIR: u8 = 1;
+pub const UNREADABLE: u8 = 2; // folder we could not open: shown by name, size unknown
+pub const FOREIGN: u8 = 4; // this node, or something inside it, belongs to another user
+pub const SNAPSHOT: u8 = 8; // btrfs snapshot: never scanned, never touched
+pub const OTHER_FS: u8 = 16; // a different mount: not scanned
+pub const SKIPPED: u8 = UNREADABLE | SNAPSHOT | OTHER_FS;
+
+#[derive(Clone)]
+pub struct Node {
+    pub parent: u32,
+    pub first: u32,
+    pub count: u32,
+    pub size: u64, // allocated bytes (st_blocks * 512), hardlinks counted once
+    pub name: u32,
+    pub name_len: u32,
+    pub kind: u8,
+    pub flags: u8,
+}
+
+#[derive(Clone, Default)]
+pub struct Tree {
+    pub root_path: PathBuf,
+    pub nodes: Vec<Node>,
+    pub names: Vec<u8>,
+}
+
+pub const KINDS: [(&str, u32); 14] = [
+    ("Video", 0x5B8DEF), ("Images", 0xF2785C), ("Code", 0x4FBF8A), ("Archives", 0xA77BF3),
+    ("Documents", 0xF2C14E), ("Audio", 0x3FB6C6), ("Binaries", 0xE86AA4), ("Other", 0x8892A6),
+    ("Game data", 0xC4D85A), ("AI model weights", 0xFF9F43), ("Logs", 0xA0805F), ("Databases", 0x7FA6C9),
+    ("Container & VM data", 0x6E8BB0), ("Folder", 0x5A6070),
+];
+pub const KIND_BINARY: u8 = 6;
+pub const KIND_OTHER: u8 = 7;
+pub const KIND_GAME: u8 = 8;
+pub const KIND_MODEL: u8 = 9;
+pub const KIND_LOG: u8 = 10;
+pub const KIND_VM: u8 = 12;
+pub const KIND_CODE: u8 = 2;
+pub const KIND_DIR: u8 = 13;
+
+pub fn kind_of(name: &[u8]) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    // Rotated logs (app.log.3) and versioned libraries (libfoo.so.1.2) hide their type before the last dot.
+    if lower.windows(5).any(|w| w == b".log.") { return KIND_LOG; }
+    if lower.windows(4).any(|w| w == b".so.") { return KIND_BINARY; }
+    let Some(dot) = lower.iter().rposition(|&b| b == b'.').filter(|&d| d > 0) else { return KIND_OTHER };
+    match &lower[dot + 1..] {
+        b"mkv" | b"mp4" | b"webm" | b"mov" | b"avi" | b"m4v" | b"ts" | b"m4s" | b"bik" | b"bk2" | b"usm" | b"wmv" | b"flv" => 0,
+        b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"svg" | b"raw" | b"cr2" | b"nef" | b"heic" | b"avif" | b"psd" | b"kra"
+        | b"xcf" | b"tif" | b"tiff" | b"bmp" | b"ico" | b"dds" | b"exr" | b"hdr" | b"tga" => 1,
+        b"rs" | b"c" | b"h" | b"cpp" | b"hpp" | b"py" | b"js" | b"mjs" | b"cjs" | b"tsx" | b"jsx" | b"go" | b"java" | b"kt" | b"zig"
+        | b"lua" | b"sh" | b"toml" | b"json" | b"yaml" | b"yml" | b"html" | b"css" | b"ex" | b"exs" | b"rlib" | b"rmeta" | b"d"
+        | b"o" | b"pyc" | b"map" | b"xml" | b"ini" | b"cfg" | b"conf" | b"lock" | b"cs" | b"swift" | b"rb" | b"php" | b"vue" => 2,
+        b"zip" | b"gz" | b"xz" | b"zst" | b"bz2" | b"7z" | b"rar" | b"tar" | b"tgz" | b"iso" | b"img" | b"qcow2" | b"vdi" | b"vmdk"
+        | b"pack" | b"cab" | b"deb" | b"rpm" | b"appimage" | b"whl" | b"jar" | b"msi" | b"dmg" | b"lz4" => 3,
+        b"pdf" | b"txt" | b"md" | b"doc" | b"docx" | b"odt" | b"xls" | b"xlsx" | b"ods" | b"ppt" | b"pptx" | b"epub" | b"csv" | b"rtf" => 4,
+        b"mp3" | b"flac" | b"ogg" | b"opus" | b"wav" | b"m4a" | b"aac" | b"wem" | b"bnk" | b"bank" | b"fsb" | b"acb" | b"awb" | b"xwb" => 5,
+        b"so" | b"a" | b"exe" | b"dll" | b"bin" | b"wasm" | b"pdb" | b"hsaco" | b"aks2" | b"sys" | b"node" | b"dylib" | b"elf" => 6,
+        // Game engine archives and assets (Rockstar, Unreal, Unity, Bethesda, Source, Ren'Py, Arma, Ubisoft, …)
+        b"rpf" | b"ucas" | b"utoc" | b"pak" | b"paz" | b"pamt" | b"rpkg" | b"bundle" | b"forge" | b"pbo" | b"assets" | b"ress"
+        | b"resource" | b"p4k" | b"rpa" | b"lotpack" | b"vpk" | b"bsa" | b"ba2" | b"esm" | b"esp" | b"upk" | b"uasset" | b"uexp"
+        | b"ubulk" | b"umap" | b"cpk" | b"xnb" | b"unity3d" | b"wad" | b"gcf" | b"big" => KIND_GAME,
+        b"safetensors" | b"gguf" | b"ggml" | b"ckpt" | b"pt" | b"pth" | b"onnx" | b"tflite" | b"mlmodel" | b"h5" | b"npz" => KIND_MODEL,
+        b"log" | b"journal" | b"trace" => KIND_LOG,
+        b"db" | b"sqlite" | b"sqlite3" | b"db-wal" | b"db-shm" | b"ldb" | b"mdb" | b"realm" | b"redb" | b"duckdb" => 11,
+        _ => KIND_OTHER,
+    }
+}
+
+impl Tree {
+    pub fn children(&self, i: usize) -> std::ops::Range<usize> {
+        let n = &self.nodes[i];
+        n.first as usize..(n.first + n.count) as usize
+    }
+
+    pub fn name_bytes(&self, i: usize) -> &[u8] {
+        let n = &self.nodes[i];
+        &self.names[n.name as usize..(n.name + n.name_len) as usize]
+    }
+
+    /// Display name. In a subset tree the top items store their full path; show only its last part.
+    pub fn name(&self, i: usize) -> String {
+        let b = self.name_bytes(i);
+        String::from_utf8_lossy(b.rsplit(|&c| c == b'/').find(|s| !s.is_empty()).unwrap_or(b)).into_owned()
+    }
+
+    /// A pruned copy holding only files that pass `keep`, with folder sizes recomputed and re-sorted.
+    /// Paths are unchanged, so every action still points at the real file.
+    pub fn filtered(&self, keep: impl Fn(&Node) -> bool) -> Tree {
+        // Reachable nodes in breadth-first order (a rescan can leave unreachable ones in the arena).
+        let mut order = vec![0u32];
+        let mut k = 0;
+        while k < order.len() {
+            let i = order[k] as usize;
+            if self.nodes[i].flags & SKIPPED == 0 { order.extend(self.children(i).map(|c| c as u32)); }
+            k += 1;
+        }
+        let mut size = vec![0u64; self.nodes.len()];
+        for &i in order.iter().rev() {
+            let (i, n) = (i as usize, &self.nodes[i as usize]);
+            if n.flags & DIR == 0 && keep(n) { size[i] = n.size; }
+            if i != 0 { size[n.parent as usize] += size[i]; }
+        }
+        let mut t = Tree { root_path: self.root_path.clone(), names: vec![], nodes: vec![Node { size: size[0], ..self.nodes[0].clone() }] };
+        let mut queue = std::collections::VecDeque::from([(0usize, 0usize)]);
+        let mut kept = vec![];
+        while let Some((ni, oi)) = queue.pop_front() {
+            kept.clear();
+            kept.extend(self.children(oi).filter(|&c| size[c] > 0));
+            kept.sort_by_key(|&c| std::cmp::Reverse(size[c]));
+            t.nodes[ni].first = t.nodes.len() as u32;
+            t.nodes[ni].count = kept.len() as u32;
+            for &c in &kept {
+                t.nodes.push(Node { parent: ni as u32, size: size[c], name: t.names.len() as u32, ..self.nodes[c].clone() });
+                t.names.extend_from_slice(self.name_bytes(c));
+                queue.push_back((t.nodes.len() - 1, c));
+            }
+        }
+        for i in (0..t.nodes.len()).rev() {
+            let n = &t.nodes[i];
+            if n.count > 0 { t.nodes[i].kind = t.nodes[n.first as usize].kind; }
+        }
+        t
+    }
+
+    /// A new tree whose root holds copies of the given subtrees, e.g. "all games".
+    /// Top items are named by their full path, so `path()` still returns real paths.
+    pub fn subset(&self, roots: &[usize]) -> Tree {
+        let mut roots = roots.to_vec();
+        roots.sort_by_key(|&r| std::cmp::Reverse(self.nodes[r].size));
+        let size = roots.iter().map(|&r| self.nodes[r].size).sum();
+        let foreign = if roots.iter().any(|&r| self.nodes[r].flags & FOREIGN != 0) { FOREIGN } else { 0 };
+        let kind = roots.first().map_or(KIND_DIR, |&r| self.nodes[r].kind);
+        let mut t = Tree { root_path: PathBuf::new(), names: vec![],
+            nodes: vec![Node { parent: 0, first: 1, count: roots.len() as u32, size, name: 0, name_len: 0, kind, flags: DIR | foreign }] };
+        let mut queue = std::collections::VecDeque::new();
+        for &r in &roots {
+            let full = self.path(r);
+            let name = full.as_os_str().as_bytes();
+            t.nodes.push(Node { parent: 0, name: t.names.len() as u32, name_len: name.len() as u32, ..self.nodes[r].clone() });
+            t.names.extend_from_slice(name);
+            queue.push_back((t.nodes.len() - 1, r));
+        }
+        // Breadth-first copy keeps every node's children contiguous and in the same (sorted) order.
+        while let Some((ni, oi)) = queue.pop_front() {
+            t.nodes[ni].first = t.nodes.len() as u32;
+            for c in self.children(oi) {
+                let n = &self.nodes[c];
+                t.nodes.push(Node { parent: ni as u32, name: t.names.len() as u32, ..n.clone() });
+                t.names.extend_from_slice(self.name_bytes(c));
+                queue.push_back((t.nodes.len() - 1, c));
+            }
+        }
+        t
+    }
+
+    pub fn is_dir(&self, i: usize) -> bool { self.nodes[i].flags & DIR != 0 }
+
+    pub fn path(&self, mut i: usize) -> PathBuf {
+        let mut parts = vec![];
+        while i != 0 { parts.push(i); i = self.nodes[i].parent as usize; }
+        let mut p = self.root_path.clone();
+        for &k in parts.iter().rev() { p.push(OsStr::from_bytes(self.name_bytes(k))); }
+        p
+    }
+
+    /// Node at an absolute `path`, walking names down from the root (None if it wasn't scanned).
+    pub fn find(&self, path: &Path) -> Option<usize> {
+        let rel = path.strip_prefix(&self.root_path).ok()?;
+        let mut i = 0;
+        for c in rel.components() {
+            let name = c.as_os_str().as_bytes();
+            i = self.children(i).find(|&k| self.name_bytes(k) == name)?;
+        }
+        Some(i)
+    }
+
+    /// Ancestors from the root down to `i`, inclusive.
+    pub fn chain(&self, mut i: usize) -> Vec<usize> {
+        let mut v = vec![i];
+        while i != 0 { i = self.nodes[i].parent as usize; v.push(i); }
+        v.reverse();
+        v
+    }
+
+    /// Replace the children of folder `i` with a freshly scanned `sub` tree (rooted at the same path),
+    /// then fix sizes, flags and sort order up the parent chain. Returns the folder's new index.
+    // shortcut: the old subtree's nodes stay in the arena unreachable; compact on full rescan if memory matters.
+    pub fn splice(&mut self, i: usize, sub: Tree) -> usize {
+        let base = self.nodes.len() as u32 - 1; // sub index k (k >= 1) lands at base + k
+        let name_base = self.names.len() as u32;
+        self.names.extend_from_slice(&sub.names);
+        let root = &sub.nodes[0];
+        let (first, count, size, flags) = (root.first + base, root.count, root.size, root.flags);
+        for n in sub.nodes.into_iter().skip(1) {
+            let parent = if n.parent == 0 { i as u32 } else { n.parent + base };
+            self.nodes.push(Node { parent, first: if n.count > 0 { n.first + base } else { 0 }, name: n.name + name_base, ..n });
+        }
+        let node = &mut self.nodes[i];
+        let delta = size as i128 - node.size as i128;
+        node.size = size;
+        node.first = first;
+        node.count = count;
+        node.flags = (node.flags & !(SKIPPED | FOREIGN)) | (flags & (SKIPPED | FOREIGN)) | DIR;
+        let (mut c, mut new_i) = (i, i);
+        while c != 0 {
+            let p = self.nodes[c].parent as usize;
+            self.nodes[p].size = (self.nodes[p].size as i128 + delta) as u64;
+            let foreign = self.children(p).any(|k| self.nodes[k].flags & FOREIGN != 0);
+            self.nodes[p].flags = (self.nodes[p].flags & !FOREIGN) | if foreign { FOREIGN } else { 0 };
+            let moved_to = self.resort_children(p, c);
+            self.nodes[p].kind = self.nodes[self.nodes[p].first as usize].kind;
+            if c == new_i { new_i = moved_to; }
+            c = p;
+        }
+        new_i
+    }
+
+    /// Re-sort a node's children by size after one changed, keeping grandchildren's parent links valid.
+    /// Returns the new index of child `track`.
+    fn resort_children(&mut self, p: usize, track: usize) -> usize {
+        let r = self.children(p);
+        let mut moved: Vec<(usize, Node)> = self.nodes[r.clone()].iter().cloned().enumerate().map(|(k, n)| (r.start + k, n)).collect();
+        moved.sort_by(|a, b| b.1.size.cmp(&a.1.size));
+        let mut out = track;
+        for (k, (old, n)) in moved.into_iter().enumerate() {
+            if old == track { out = r.start + k; }
+            let at = r.start + k;
+            let (f, c) = (n.first as usize, n.count as usize);
+            self.nodes[at] = n;
+            for g in f..f + c { self.nodes[g].parent = at as u32; }
+        }
+        out
+    }
+}
+
+#[test]
+fn kinds_from_names() {
+    assert_eq!(kind_of(b"debug.log.13"), KIND_LOG);
+    assert_eq!(kind_of(b"libMIOpen.so.1.0.70203"), KIND_BINARY);
+    assert_eq!(kind_of(b"FactoryGame-Windows.ucas"), KIND_GAME);
+    assert_eq!(kind_of(b"model.SafeTensors"), KIND_MODEL);
+    assert_eq!(kind_of(b".zcompdump"), KIND_OTHER, "a leading dot is not an extension");
+    assert_eq!(kind_of(b"9f86d081884c7d659a2feaa0c55ad015"), KIND_OTHER);
+}
