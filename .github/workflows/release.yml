@@ -26,6 +26,14 @@ jobs:
         run: |
           for f in dist/*.AppImage; do APPIMAGE_EXTRACT_AND_RUN=1 "$f" --bench "$PWD/src"; done
           tar -xzf dist/*-linux.tar.gz -C "$RUNNER_TEMP" && "$RUNNER_TEMP"/bloatmap-*/bloatmap --bench "$PWD/src"
+      - name: Scan the release files for keys and tokens
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gl.tar.gz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_${{ runner.arch == 'ARM64' && 'linux_arm64' || 'linux_x64' }}.tar.gz
+          echo "${{ runner.arch == 'ARM64' && 'e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080' || '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' }}  $RUNNER_TEMP/gl.tar.gz" | sha256sum -c --quiet
+          tar -xzf "$RUNNER_TEMP/gl.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          cd "$RUNNER_TEMP" && for f in "$GITHUB_WORKSPACE"/dist/*.AppImage; do "$f" --appimage-extract >/dev/null; done
+          strings -n 6 squashfs-root/usr/bin/bloatmap > strings.txt
+          ./gitleaks dir --redact squashfs-root && ./gitleaks dir --redact bloatmap-* && ./gitleaks dir --redact strings.txt
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.runner }}
