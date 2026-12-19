@@ -4,6 +4,7 @@ use crate::tree::*;
 use crate::collections::{self, Collection};
 use crate::{actions, layout, ops};
 use crate::settings::{Settings, ThemeMode};
+use crate::backups::{self, Found, Tier};
 use eframe::egui::{self, Color32, Pos2, Rect};
 use eframe::egui_wgpu;
 use std::path::{Path, PathBuf};
@@ -107,6 +108,7 @@ pub struct App {
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
     focus_goto: bool,
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
+    backup_cache: std::collections::HashMap<PathBuf, Option<Found>>, // backups::classify per path, cleared on rescan
 }
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
@@ -114,7 +116,7 @@ type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>), 
 struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// A dialog waiting for the user before an operation.
-enum Ask { Trash { path: PathBuf }, Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
+enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { path: PathBuf }, Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
 
 fn disp(p: &Path) -> String { p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) }
 fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } else { s + "/" } }
@@ -217,7 +219,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false,
+            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backup_cache: Default::default(),
         };
         app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
@@ -225,6 +227,7 @@ impl App {
     }
 
     fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
+        self.backup_cache.clear();
         if target.is_none() {
             self.settings.last_folder = Some(path.clone());
             self.fs_line = match scan::fs_info(&path) {
@@ -541,9 +544,21 @@ impl App {
             move || ops::trash(&path).map(|(c, u)| (c, Some(u))));
     }
 
+    /// Whether `p` is in a backup or snapshot (cached: it takes a few system calls per folder above it).
+    fn backup(&mut self, p: &Path) -> Option<Found> {
+        if self.backup_cache.len() > 4096 { self.backup_cache.clear(); }
+        self.backup_cache.entry(p.to_path_buf()).or_insert_with(|| backups::classify(p)).clone()
+    }
+
+    /// Keys act on what's under the pointer: if that's in a locked backup, say so instead.
+    fn backup_blocks(&mut self, p: &Path) -> bool {
+        match backups::check(p) { Ok(()) => false, Err(e) => { self.toast(format!("Not changed: {e}")); true } }
+    }
+
     fn trash_item(&mut self, i: usize) {
         if !self.editable(i) { return; }
         let path = self.tree.path(i);
+        if self.backup_blocks(&path) { return; }
         if crate::trash::item(&path).is_some() { return; }
         if self.settings.confirm_trash { if !self.busy() { self.ask = Some(Ask::Trash { path }); } } else { self.trash_path(path); }
     }
@@ -551,16 +566,22 @@ impl App {
     fn ask_rename(&mut self, i: usize) {
         if self.busy() || !self.editable(i) { return; }
         let path = self.tree.path(i);
+        if self.backup_blocks(&path) { return; }
         self.ask = Some(Ask::Rename { name: disp(&path), path });
     }
 
     fn ask_delete(&mut self, i: usize) {
         if self.busy() || !self.editable(i) || (!self.is_root && self.tree.nodes[i].flags & FOREIGN != 0) { return; }
+        if self.backup_blocks(&self.tree.path(i)) { return; }
         self.ask = Some(Ask::Delete { path: self.tree.path(i), size: self.tree.nodes[i].size });
     }
 
     fn confirm(&mut self, ask: Ask) {
         match ask {
+            Ask::Unlock { root, what, .. } => {
+                backups::unlock(&root);
+                self.toast(format!("Changes unlocked in {what} for 10 minutes. The lock comes back on its own."));
+            }
             Ask::Trash { path } => self.trash_path(path),
             Ask::Rename { path, name } => {
                 let n = disp(&path);
@@ -599,6 +620,34 @@ impl App {
             ui.set_width(460.0);
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             match &mut ask {
+                Ask::Unlock { root, what, step, typed } => {
+                    let name = disp(root);
+                    let (title, body) = match step {
+                        0 => (format!("Unlock changes in {what}?"),
+                              "bloatmap keeps backups read-only. Backups are what you reach for on your worst day: if something in here goes, the copy you'd restore from goes with it.".to_string()),
+                        1 => ("Before you go on".into(),
+                              "Backups like this share most of their data with each other through hardlinks. Deleting here usually frees far less than it looks like, and nothing deleted here can be undone. Future you would like a word.".into()),
+                        _ => ("Last chance".into(),
+                              format!("Type “{name}” to unlock changes here for 10 minutes. If something goes wrong, this backup can't save you: it's the thing you're changing.")),
+                    };
+                    ui.heading(title);
+                    ui.add_space(6.0);
+                    ui.label(body);
+                    ui.add_space(8.0);
+                    if *step >= 2 {
+                        let r = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY).hint_text(&name));
+                        if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                        ui.add_space(8.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep it locked").clicked() { keep = false; }
+                        if *step < 2 {
+                            if ui.button(if *step == 0 { "I understand, continue" } else { "Continue anyway" }).clicked() { *step += 1; }
+                        } else if ui.add_enabled(typed.trim() == name, egui::Button::new(egui::RichText::new("Unlock for 10 minutes").color(red))).clicked() {
+                            go = true;
+                        }
+                    });
+                }
                 Ask::Trash { path } => {
                     ui.heading(format!("Move “{}” to the trash?", disp(path)));
                     ui.add_space(6.0);
@@ -628,6 +677,9 @@ impl App {
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     for s in suggest(dest) { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
                     let ok = untilde(dest.trim()).is_dir();
+                    let blocked = backups::check(&untilde(dest.trim()).join(path.file_name().unwrap_or_default())).err();
+                    if let Some(e) = &blocked { ui.colored_label(red, format!("Can't {} there: {e}.", if *copy { "copy" } else { "move" })); }
+                    let ok = ok && blocked.is_none();
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(if *copy { "On btrfs or XFS, a copy on the same drive is instant and takes no space until one side changes." }
                         else { "Same drive: instant. Another drive: copies everything, then removes the original." }).weak().size(12.0));
@@ -654,6 +706,31 @@ impl App {
         if go { self.confirm(ask); }
         else if to_trash { if let Ask::Delete { path, .. } = ask { self.trash_path(path); } }
         else if keep && !resp.should_close() { self.ask = Some(ask); }
+    }
+
+    /// Side panel note while looking inside a backup or snapshot.
+    fn backup_banner(&mut self, ui: &mut egui::Ui, f: &Found) {
+        let unlocked = backups::unlocked().filter(|(r, _)| *r == f.root);
+        let (col, head, body) = match (f.tier, &unlocked) {
+            (Tier::Locked, _) => (Color32::from_rgb(91, 141, 239), format!("This is {}.", f.what),
+                "It's a backup: bloatmap shows what's in it but won't change anything. You can still copy things out. To restore or remove snapshots, use the tool that made them, so the rest stay consistent.".to_string()),
+            (_, None) => (Color32::from_rgb(242, 193, 78), format!("This looks like {}.", f.what),
+                "bloatmap is keeping it read-only. Backups are what you reach for on your worst day.".into()),
+            (_, Some((_, left))) => (Color32::from_rgb(242, 120, 92), "Changes are unlocked here.".into(),
+                format!("For {}:{:02} more. Anything you change here can't be restored from this backup.", left.as_secs() / 60, left.as_secs() % 60)),
+        };
+        ui.add_space(4.0);
+        egui::Frame::NONE.fill(col.gamma_multiply(0.18)).stroke(egui::Stroke::new(1.0, col)).corner_radius(8).inner_margin(8).show(ui, |ui| {
+            ui.label(egui::RichText::new(head).strong());
+            ui.label(egui::RichText::new(body).size(12.0));
+            if f.tier == Tier::Guarded {
+                if unlocked.is_some() {
+                    if ui.button("Lock again").clicked() { backups::lock(); }
+                } else if ui.button("Unlock changes…").clicked() {
+                    self.ask = Some(Ask::Unlock { root: f.root.clone(), what: f.what.clone(), step: 0, typed: String::new() });
+                }
+            }
+        });
     }
 
     /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
@@ -975,7 +1052,31 @@ impl App {
         if ui.button("Show in file manager").clicked() { result = actions::reveal(&path); ui.close(); }
         if ui.button("Open terminal here").clicked() { result = actions::terminal(&dir); ui.close(); }
         if ui.button("Copy path").clicked() { ui.ctx().copy_text(path.display().to_string()); ui.close(); }
-        if self.editable(i) {
+        let backup = self.backup(&path);
+        let unlocked = |f: &Found| backups::unlocked().is_some_and(|(r, _)| r == f.root);
+        let locked = backup.as_ref().is_some_and(|f| f.tier == Tier::Locked || (f.tier == Tier::Guarded && !unlocked(f)));
+        if let Some(f) = &backup {
+            ui.separator();
+            match f.tier {
+                Tier::Locked => { ui.label(egui::RichText::new(format!("In {}. It's a backup: bloatmap won't change it. Copying things out still works.", f.what)).weak()); }
+                Tier::Guarded if locked => {
+                    ui.label(egui::RichText::new(format!("In {}, read-only in bloatmap.", f.what)).weak());
+                    if ui.button("Unlock changes here…").clicked() {
+                        self.ask = Some(Ask::Unlock { root: f.root.clone(), what: f.what.clone(), step: 0, typed: String::new() });
+                        ui.close();
+                    }
+                }
+                Tier::Guarded => { ui.colored_label(Color32::from_rgb(242, 120, 92), format!("Changes unlocked in {}", f.what)); }
+                Tier::Hint => { ui.label(egui::RichText::new("Might be a backup, going by its name. Take care.").weak()); }
+            }
+        }
+        if locked {
+            ui.separator();
+            if ui.add_enabled(!self.busy(), egui::Button::new("Copy to…")).on_hover_text("Copy it out of the backup: the backup itself isn't changed").clicked() {
+                self.ask = Some(Ask::Move { path: path.clone(), dest: dir_text(path.parent().unwrap_or(&path)), copy: true }); ui.close();
+            }
+        }
+        if self.editable(i) && !locked {
             ui.separator();
             let en = !self.busy();
             let parent = dir_text(path.parent().unwrap_or(&path));
@@ -1123,7 +1224,9 @@ impl eframe::App for App {
 
         // Root mode paints the top bar red, so it's obvious at a glance which window can touch system files.
         let mut bar = egui::Frame::side_top_panel(ui.style());
-        if self.is_root { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
+        let unlocked = backups::unlocked();
+        if self.is_root || unlocked.is_some() { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
+        if unlocked.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(1)); } // countdown, and the lock coming back
         // Shortcuts only when not typing: Esc/Backspace/Home in the Go to box belong to the box.
         let typing = ui.ctx().egui_wants_keyboard_input();
         let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1133,6 +1236,7 @@ impl eframe::App for App {
                 self.menus(ui);
                 ui.separator();
                 if self.is_root { ui.label(egui::RichText::new("ROOT").strong().color(Color32::WHITE)); ui.separator(); }
+                if unlocked.is_some() { ui.label(egui::RichText::new("BACKUP UNLOCKED").strong().color(Color32::WHITE)); ui.separator(); }
                 // While filtered, say so loudly, with a one-click way back.
                 let active = (!self.filter.is_all()).then(|| self.filter_label());
                 if let Some((name, col)) = active {
@@ -1171,6 +1275,9 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
             }
             ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
+            if !self.tree.nodes.is_empty() && let Some(f) = self.backup(&self.tree.path(self.focus)) && f.tier != Tier::Hint {
+                self.backup_banner(ui, &f);
+            }
             ui.label(egui::RichText::new(match self.settings.theme {
                 ThemeMode::System => format!("Theme: {} · {}", if self.theme.source.is_empty() { "default" } else { self.theme.source }, if self.theme.dark { "dark" } else { "light" }),
                 ThemeMode::Dark => "Theme: dark (Preferences)".into(),
@@ -1378,6 +1485,12 @@ impl eframe::App for App {
                     if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
                     100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
                 if n.flags & FOREIGN != 0 { card += "\n🔒 owned by another user — changes will ask for a password"; }
+                match self.backup(&t.path(leaf)) {
+                    Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
+                    Some(f) if f.tier == Tier::Guarded && backups::unlocked().is_some_and(|(r, _)| r == f.root) => card += &format!("\nIn {}: changes unlocked", f.what),
+                    Some(f) => card += &format!("\nIn {}: read-only in bloatmap", f.what),
+                    None => {}
+                }
                 let galley = painter.layout_no_wrap(card, egui::FontId::proportional(13.0), Color32::WHITE);
                 // On top of everything and kept inside the window, so long paths can spill over the side panels.
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, resp.id.with("card")));

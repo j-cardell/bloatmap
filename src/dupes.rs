@@ -113,6 +113,8 @@ const CHUNK: u64 = 16 << 20; // btrfs dedupes at most 16 MiB per request
 /// Make every copy share the blocks of the copy with the most paths (fewest files to change).
 /// Returns the space freed; stops at the first error, keeping what was already merged.
 pub fn merge(g: &Group) -> std::io::Result<u64> {
+    // Merging changes no bytes, but it ties a backup's storage to files outside it: leave groups with a backup alone.
+    for p in g.copies.iter().flatten() { crate::backups::check(p).map_err(std::io::Error::other)?; }
     let keep = (0..g.copies.len()).max_by_key(|&k| g.copies[k].len()).unwrap_or(0);
     let src = std::fs::File::open(&g.copies[keep][0])?;
     let mut total = 0;

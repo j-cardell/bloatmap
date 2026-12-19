@@ -34,6 +34,13 @@ if [ "${1:-}" = inside ]; then
     echo ordinary > /root/ordinary; echo ordinary > /mnt/small/ordinary; mkdir /mnt/small/sub
     mkdir -p /data/loop/a/sub; echo x > /data/loop/a/f; ln -s /data/loop/a/sub /data/loopdest
     echo plain > /data/plain
+    t=/data/bk/timeshift/snapshots/2026-12-12_10-00-01; mkdir -p $t/localhost/etc; echo '{}' > $t/info.json; echo root > $t/localhost/etc/passwd
+    b=/data/bk/backintime/h/u/1/20261212; mkdir -p $b/backup; : > $b/fileinfo.bz2; echo f > $b/backup/f    # backup tool layouts
+    mkdir -p /data/bk/.snapshots/7/snapshot; echo '<snapshot/>' > /data/bk/.snapshots/7/info.xml; echo f > /data/bk/.snapshots/7/snapshot/f
+    mkdir -p /data/bk/borg/data; printf 'This is a Borg Backup repository.\n' > /data/bk/borg/README; echo c > /data/bk/borg/config; echo chunk > /data/bk/borg/data/0
+    mkdir -p /data/bk/restic/keys /data/bk/restic/snapshots /data/bk/restic/data /data/bk/restic/index; echo c > /data/bk/restic/config
+    ln -s /data/bk/borg/data /data/bk/sneaky; mkdir /data/restored
+    head -c 2M /dev/urandom > /data/bk/dup1; cat /data/bk/dup1 | cat > $t/localhost/dup2  # piped: cp and cat reflink on btrfs, and shared files aren't duplicates
     mkdir -p -m 700 /data/secret /data/target; for i in $(seq 20); do echo SECRET > /data/secret/s$i; done
     mkdir -p /data/race/src/sub; for i in $(seq 20); do echo ok > /data/race/src/sub/f$i; done   # a folder to race
     echo ok > /data/race/src/f; ln -s /data/secret /data/race/src/subbait; ln -s /data/secret/s1 /data/race/src/fbait
@@ -41,14 +48,15 @@ if [ "${1:-}" = inside ]; then
     run() { # user test
         if out=$(cd / && timeout 300 runuser -u "$1" -- /t --ignored --exact "ops::attack::$2" --nocapture --test-threads=1 2>&1) && grep -q '1 passed' <<<"$out"; then
             echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
-        echo "$out" | grep -E "op result|copy:|owners|offered|moved to|swaps:|copies:|assertion|panicked" | sed "s/^ */        /" | grep -v '^$' | head -4 || true
+        { echo "$out" | grep -E "panicked|assertion|left:|right:"; echo "$out" | grep -E "op result|copy:|owners|offered|moved to|swaps:|copies:|merge with" | head -4; } | sed "s/^ */        /" | grep -v "^$" || true
     }
     for t in delete_folder_with_a_drive_mounted_inside delete_bind_mount_on_the_same_drive trash_bind_mount_on_the_same_drive \
              delete_a_mount_point_directly move_folder_with_a_drive_mounted_inside_to_another_drive move_to_a_drive_that_fills_up \
              root_copy_of_a_users_setuid_program root_move_to_another_drive_keeps_the_owner root_trash_through_a_symlinked_trash_folder \
              restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \
              copy_a_folder_into_itself_through_a_symlink rename_with_sneaky_names normal_trash_and_restore_still_work \
-             copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink; do run root $t; done
+             copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink \
+             backups_are_never_changed; do run root $t; done
     run alice trash_into_a_trash_folder_another_user_made
     echo "$fails broken"
     exit $((fails > 0))

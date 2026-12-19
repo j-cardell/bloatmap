@@ -300,3 +300,67 @@ fn features_degrade_honestly() {
     assert!(f.frees + f.shared + f.linked + f.unchecked <= tree.nodes[0].size.max(2 * data.len() as u64), "claims more than exists: {f:?}");
     std::fs::remove_dir_all(&t).unwrap();
 }
+
+/// Backup layouts made by attack.sh under /data/bk: nothing in them may change, whichever way it's asked.
+#[test] #[ignore]
+fn backups_are_never_changed() {
+    use crate::backups;
+    let refused = |what: &str, r: Result<()>| { show(&r); assert!(r.is_err(), "{what} went through"); };
+    let ts_root = Path::new("/data/bk/timeshift/snapshots/2026-12-12_10-00-01");
+    let ts = ts_root.join("localhost");
+    let p = Path::new;
+    refused("delete in a Timeshift backup", delete(&ts.join("etc/passwd")).map(|_| ()));
+    refused("trash in a Timeshift backup", trash(&ts.join("etc")).map(|_| ()));
+    refused("rename in a Back In Time snapshot", rename(p("/data/bk/backintime/h/u/1/20261212/backup/f"), "g").map(|_| ()));
+    refused("move out of a Snapper snapshot", move_into(p("/data/bk/.snapshots/7/snapshot/f"), p("/data")).map(|_| ()));
+    refused("move into a Borg repository", move_into(p("/data/plain"), p("/data/bk/borg/data")).map(|_| ()));
+    refused("copy into a restic repository", copy_into(p("/data/plain"), p("/data/bk/restic/data")).map(|_| ()));
+    refused("copy into a repository through a symlink", copy_into(p("/data/plain"), p("/data/bk/sneaky")).map(|_| ()));
+    refused("delete through a symlinked folder", delete(p("/data/bk/sneaky/0")).map(|_| ()));
+    let tree = crate::scan::scan(p("/data/bk"), &Default::default()).unwrap();
+    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    assert_eq!(g.len(), 1, "{g:?}");
+    let m = crate::dupes::merge(&g[0]); println!("    merge with a copy inside a backup: {:?}", m.as_ref().map_err(|e| e.to_string()));
+    assert!(m.is_err(), "merged a file inside a backup");
+    // Copying out is how people restore: allowed.
+    copy_into(&ts.join("etc"), p("/data/restored")).map_err(|e| e.msg).unwrap();
+    assert_eq!(read("/data/restored/etc/passwd"), "root\n");
+    // A guarded backup can be unlocked on purpose, for a while; a locked one can't.
+    backups::unlock(ts_root);
+    let (_, u) = rename(&ts.join("etc/passwd"), "passwd.old").map_err(|e| e.msg).expect("unlocked Timeshift backup should allow changes");
+    undo(u).map_err(|e| e.msg).unwrap();
+    backups::unlock(p("/data/bk/borg"));
+    refused("delete in a Borg repository after 'unlocking' it", delete(p("/data/bk/borg/data/0")).map(|_| ()));
+    backups::lock();
+    refused("delete in a Timeshift backup after locking again", delete(&ts.join("etc/passwd")).map(|_| ()));
+    for f in ["/data/bk/timeshift/snapshots/2026-12-12_10-00-01/localhost/etc/passwd", "/data/bk/borg/data/0", "/data/bk/.snapshots/7/snapshot/f"] {
+        assert!(exists(f), "{f} is gone");
+    }
+}
+
+/// btrfs, as root (fs-matrix.sh sets up the snapshots and mounts and passes their paths).
+#[test] #[ignore]
+fn btrfs_snapshots_are_locked() {
+    let e = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
+    let out = crate::test_dir("snap-out");
+    std::fs::create_dir_all(&out).unwrap();
+    for (what, s) in [("writable snapshot", e("BM_SNAPW")), ("read-only snapshot", e("BM_SNAPR")),
+                      ("bind mount of a snapshot", e("BM_BIND")), ("read-only snapshot mounted from fstab", e("BM_ROFSTAB"))] {
+        println!("    {what}: {}", crate::backups::classify(&s).map_or("not recognised".into(), |f| f.what));
+        std::fs::write(out.join("f"), "f").unwrap();
+        for (op, r) in [("delete", delete(&s.join("data")).map(|_| ())), ("trash", trash(&s.join("data")).map(|_| ())),
+                        ("rename", rename(&s.join("data"), "x").map(|_| ())), ("move into", move_into(&out.join("f"), &s).map(|_| ())),
+                        ("copy into", copy_into(&out.join("f"), &s).map(|_| ()))] {
+            assert!(r.is_err(), "{op} went through on a {what}");
+        }
+        assert_eq!(read(s.join("data").to_str().unwrap()), "data\n", "{what} changed");
+        copy_into(&s.join("data"), &out).map_err(|e| e.msg).expect("copying out of a snapshot should work");
+        std::fs::remove_file(out.join("data")).unwrap();
+    }
+    // The running system after a rollback: a writable snapshot mounted where fstab says. Not a backup.
+    let live = e("BM_LIVE");
+    assert!(crate::backups::classify(&live).is_none_or(|f| f.tier != crate::backups::Tier::Locked), "live system locked");
+    let (_, u) = rename(&live.join("data"), "data2").map_err(|e| e.msg).expect("the live system must stay editable");
+    undo(u).map_err(|e| e.msg).unwrap();
+    println!("    writable snapshot mounted from fstab (a rolled-back system): editable");
+}
