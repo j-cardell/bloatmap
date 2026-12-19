@@ -35,6 +35,33 @@ No multi-select yet, so actions work on one item at a time.
 
 It's Linux only. It uses Linux specific calls for scanning and the btrfs/XFS features, so a Mac or Windows port isn't planned.
 
+## Install
+
+Download from the [Releases](https://github.com/j-cardell/bloatmap/releases) page. There are builds for x86_64 and ARM (aarch64), each as an AppImage and as a plain tarball. Both work on any glibc distro from about 2018 on: Ubuntu 18.10+, Debian 10+, RHEL/Alma/Rocky 8+, and current Fedora, openSUSE, Arch, Mint and so on.
+
+**AppImage**, one file, nothing to install:
+
+```sh
+chmod +x bloatmap-*.AppImage
+./bloatmap-*.AppImage
+```
+
+It doesn't need the old libfuse2 package. If FUSE isn't available at all (inside some containers, for example), run it with `--appimage-extract-and-run`.
+
+**Tarball**, if you'd rather have a normal binary:
+
+```sh
+tar xzf bloatmap-*-linux.tar.gz
+cd bloatmap-*/
+install -Dm755 bloatmap ~/.local/bin/bloatmap
+install -Dm644 bloatmap.desktop ~/.local/share/applications/bloatmap.desktop
+install -Dm644 bloatmap.svg ~/.local/share/icons/hicolor/scalable/apps/bloatmap.svg
+```
+
+`~/.local/bin` needs to be on your PATH for the menu entry to find it. Use `/usr/local` instead of `~/.local` (with sudo) to install it for every user.
+
+On NixOS, run the AppImage with `appimage-run`. On musl distros like Alpine, build it from source.
+
 ## Building
 
 You need a recent stable Rust (1.88 or newer) and a GPU that supports Vulkan or OpenGL.
@@ -88,7 +115,13 @@ rm -rf ~/.config/bloatmap
 sudo rm -rf /root/.config/bloatmap   # only if you used root mode
 ```
 
-Then delete the folder you built it in, or wherever you copied the binary.
+Then delete the program itself: the `.AppImage` file, or for the tarball install
+
+```sh
+rm ~/.local/bin/bloatmap ~/.local/share/applications/bloatmap.desktop ~/.local/share/icons/hicolor/scalable/apps/bloatmap.svg
+```
+
+or the folder you built it in.
 
 Things you moved to the trash with bloatmap go to the normal desktop trash, the same one your file manager uses (`~/.local/share/Trash`, or a `.Trash-1000` style folder at the top of other drives). They belong to you, not to the app, so removing bloatmap leaves them alone. Empty the trash as usual if you want them gone.
 

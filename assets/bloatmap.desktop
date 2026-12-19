@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=bloatmap
+GenericName=Disk Usage Analyzer
+Comment=See what is using your disk space
+Exec=bloatmap %f
+Icon=bloatmap
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disk;space;usage;storage;treemap;cleanup;
+StartupWMClass=bloatmap

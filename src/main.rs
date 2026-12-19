@@ -15,6 +15,13 @@ mod tree;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
+    // them on to the file manager, terminal and other programs we start.
+    if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
+    for k in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "APPIMAGE_EXTRACT_AND_RUN"] {
+        // SAFETY: first thing in main, before any other thread exists.
+        unsafe { std::env::remove_var(k) }
+    }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let last = settings::load();
     let last = last.last_folder.filter(|p| last.reopen_last && p.is_dir());
@@ -48,7 +55,8 @@ fn main() -> eframe::Result {
     }
 
     let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title("bloatmap").with_app_id("bloatmap"),
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title("bloatmap").with_app_id("bloatmap")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/bloatmap.png")).expect("icon")),
         ..Default::default()
     };
     eframe::run_native("bloatmap", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, root)))))
