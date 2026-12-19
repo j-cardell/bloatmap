@@ -4,6 +4,7 @@ mod collections;
 mod dupes;
 mod frees;
 mod layout;
+mod ops;
 mod render;
 mod scan;
 mod theme;

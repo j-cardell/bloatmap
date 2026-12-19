@@ -1,0 +1,268 @@
+//! Changing files: trash, delete, rename, move, copy. Each op reports what changed on disk as paths
+//! (removed, added) so the app can patch its tree in place, and how to undo it where that's possible.
+//! Nothing here ever overwrites: an existing destination is an error, not a replacement.
+use crate::trash;
+use std::ffi::OsString;
+use std::io::{Error, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default)]
+pub struct Change { pub removed: Vec<PathBuf>, pub added: Vec<PathBuf> }
+
+#[derive(Debug)]
+pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf } }
+
+impl Undo {
+    pub fn paths(&self) -> Vec<PathBuf> {
+        match self { Undo::Restore { item, .. } => vec![item.clone()], Undo::MoveBack { now, was } => vec![now.clone(), was.clone()] }
+    }
+}
+
+/// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
+#[derive(Debug)]
+pub struct Fail { pub msg: String, pub partial: bool }
+impl From<Error> for Fail { fn from(e: Error) -> Self { Fail { msg: e.to_string(), partial: false } } }
+fn fail(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: false } }
+fn partial(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: true } }
+pub type Result<T> = std::result::Result<T, Fail>;
+
+/// Mount points and btrfs subvolumes/snapshots (both show up as a device change) are never moved or deleted.
+fn guard(path: &Path) -> Result<()> {
+    let md = std::fs::symlink_metadata(path)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| fail("that's the top of the filesystem"))?;
+    if md.is_dir() && std::fs::metadata(parent)?.dev() != md.dev() {
+        return Err(fail("that's a separate mount or btrfs subvolume; bloatmap won't move or delete those"));
+    }
+    Ok(())
+}
+
+fn name_of(path: &Path) -> Result<OsString> { Ok(path.file_name().ok_or_else(|| fail("no file name"))?.to_os_string()) }
+
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|e| {
+        if e == rustix::io::Errno::EXIST { Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())) } else { e.into() }
+    })
+}
+
+/// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
+/// everything, then remove the original; if the copy fails, the partial copy is removed and the original
+/// is untouched.
+fn move_path(from: &Path, to: &Path) -> Result<()> {
+    guard(from)?;
+    if to.starts_with(from) { return Err(fail("can't move a folder into itself")); }
+    match rename_noreplace(from, to) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_new(from, to)?;
+            remove(from).map_err(|e| partial(format!("copied to {}, but couldn't remove all of the original: {e}", to.display())))
+        }
+        r => Ok(r?),
+    }
+}
+
+fn remove(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+
+/// Copy to a path that must not exist yet; on failure, remove what was created (only that).
+fn copy_new(from: &Path, to: &Path) -> Result<()> {
+    if let Err(e) = copy_all(from, to) {
+        let created = std::fs::symlink_metadata(to).is_ok();
+        if e.kind() == ErrorKind::AlreadyExists && !created { return Err(e.into()); }
+        return match remove(to) {
+            Ok(()) => Err(e.into()),
+            Err(_) if !created => Err(e.into()),
+            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", to.display()))),
+        };
+    }
+    Ok(())
+}
+
+// shortcut: hardlinks inside a copied folder become separate files and times aren't kept; add if people ask.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(from)?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    } else if ft.is_dir() {
+        std::fs::DirBuilder::new().mode(0o700).create(to)?; // opened up to the original's mode once filled
+        for e in std::fs::read_dir(from)? { let e = e?; copy_all(&e.path(), &to.join(e.file_name()))?; }
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(md.mode() & 0o7777))
+    } else if ft.is_file() {
+        let mut src = std::fs::File::open(from)?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        // Reflink when the filesystem can (btrfs, XFS, bcachefs on one drive): instant, no extra space.
+        use std::os::fd::AsRawFd;
+        const FICLONE: libc::c_ulong = 0x40049409;
+        // SAFETY: both fds are open for the duration of the call.
+        if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut dst)?; }
+        dst.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))
+    } else {
+        Err(Error::other(format!("can't copy special file {}", from.display())))
+    }
+}
+
+pub fn delete(path: &Path) -> Result<Change> {
+    guard(path)?;
+    remove(path).map_err(|e| partial(e.to_string()))?;
+    Ok(Change { removed: vec![path.into()], added: vec![] })
+}
+
+pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
+    if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." || new_name.contains('\0') {
+        return Err(fail("names can't be empty or contain /"));
+    }
+    let to = path.with_file_name(new_name);
+    move_path(path, &to)?;
+    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
+}
+
+pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
+    let to = dir.join(name_of(path)?);
+    move_path(path, &to)?;
+    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
+}
+
+pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
+    let to = dir.join(name_of(path)?);
+    if dir.starts_with(path) { return Err(fail("can't copy a folder into itself")); }
+    copy_new(path, &to)?;
+    Ok(Change { removed: vec![], added: vec![to] })
+}
+
+pub fn undo(u: Undo) -> Result<Change> {
+    match u {
+        Undo::Restore { item, info } => {
+            let dest = trash::restore(&item, &info)?;
+            Ok(Change { removed: vec![item], added: vec![dest] })
+        }
+        Undo::MoveBack { now, was } => { move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
+    }
+}
+
+/// Move to the desktop trash (freedesktop.org spec), the same one file managers use.
+pub fn trash(path: &Path) -> Result<(Change, Undo)> {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    trash_with(path, &data.join("Trash"))
+}
+
+fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
+    guard(path)?;
+    let path = &std::path::absolute(path)?;
+    let dev = std::fs::symlink_metadata(path)?.dev();
+    let uid = rustix::process::geteuid().as_raw();
+    // Home trash if it's on the same drive; otherwise the drive's own trash, which stores paths relative to the drive.
+    let near = home_trash.ancestors().find_map(|a| std::fs::metadata(a).ok()).map(|m| m.dev());
+    let (dir, top) = if near == Some(dev) {
+        std::fs::create_dir_all(home_trash)?;
+        (home_trash.to_path_buf(), None)
+    } else {
+        let mut top = path.parent().unwrap_or(path);
+        while let Some(p) = top.parent() && std::fs::metadata(p).is_ok_and(|m| m.dev() == dev) { top = p; }
+        let shared = top.join(".Trash");
+        let ok_shared = std::fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0); // must be sticky
+        let dir = if ok_shared { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+            .map_err(|e| fail(format!("this drive has no trash you can use ({e}); delete permanently instead")))?;
+        (dir, Some(top.to_path_buf()))
+    };
+    for d in ["files", "info"] { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(d))?; }
+    let rel = match &top { Some(t) => path.strip_prefix(t).unwrap_or(path), None => path };
+    let encoded = &crate::actions::file_uri(rel)["file://".len()..];
+    let content = format!("[Trash Info]\nPath={encoded}\nDeletionDate={}\n", local_time());
+    let name = name_of(path)?;
+    // Reserve a name by creating its .trashinfo exclusively (as the spec says), then move the item in.
+    for k in 1..10_000 {
+        let mut n = name.clone();
+        if k > 1 { n.push(format!(".{k}")); }
+        let mut info_name = n.clone();
+        info_name.push(".trashinfo");
+        let info = dir.join("info").join(info_name);
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            r => r?,
+        };
+        use std::io::Write;
+        let item = dir.join("files").join(&n);
+        let moved = f.write_all(content.as_bytes()).map_err(Fail::from).and_then(|_| rename_noreplace(path, &item).map_err(Fail::from));
+        match moved {
+            Ok(()) => return Ok((Change { removed: vec![path.clone()], added: vec![item.clone()] }, Undo::Restore { item, info })),
+            Err(e) => {
+                let _ = std::fs::remove_file(&info);
+                if std::fs::symlink_metadata(&item).is_ok() { continue; } // a leftover without an info file: next name
+                return Err(e);
+            }
+        }
+    }
+    Err(fail("too many items with this name in the trash"))
+}
+
+fn local_time() -> String {
+    // SAFETY: localtime_r only writes the struct we hand it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    unsafe { libc::localtime_r(&now, &mut tm) };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+#[test]
+fn trash_rename_move_copy_and_undo() {
+    // On the repo's drive; /tmp (usually tmpfs) stands in for "another drive" when it is one.
+    let t = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/ops-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    let (home_trash, work) = (t.join("Trash"), t.join("work"));
+    std::fs::create_dir_all(work.join("dir/sub")).unwrap();
+    std::fs::write(work.join("a b.txt"), "one").unwrap();
+    std::fs::write(work.join("dir/sub/f"), vec![7u8; 300_000]).unwrap();
+    std::os::unix::fs::symlink("sub/f", work.join("dir/link")).unwrap();
+
+    // Trash twice under the same name: second gets ".2"; the info file has the encoded original path.
+    let (c, u1) = trash_with(&work.join("a b.txt"), &home_trash).unwrap();
+    assert_eq!(c.added, [home_trash.join("files/a b.txt")]);
+    let info = std::fs::read_to_string(home_trash.join("info/a b.txt.trashinfo")).unwrap();
+    assert!(info.contains(&format!("Path={}/a%20b.txt\n", work.display().to_string().replace(' ', "%20"))), "{info}");
+    std::fs::write(work.join("a b.txt"), "two").unwrap();
+    let (c, u2) = trash_with(&work.join("a b.txt"), &home_trash).unwrap();
+    assert_eq!(c.added, [home_trash.join("files/a b.txt.2")]);
+    // Undo the second, then the first can't come back on top of it: nothing is overwritten.
+    assert_eq!(undo(u2).unwrap().added, [work.join("a b.txt")]);
+    assert!(undo(u1).unwrap_err().msg.contains("already exists"));
+    assert_eq!(std::fs::read_to_string(work.join("a b.txt")).unwrap(), "two");
+
+    // Rename refuses bad names and existing ones; undo moves it back.
+    assert!(rename(&work.join("a b.txt"), "x/y").is_err());
+    assert!(rename(&work.join("a b.txt"), "dir").unwrap_err().msg.contains("already exists"));
+    let (_, u) = rename(&work.join("a b.txt"), "c.txt").unwrap();
+    undo(u).unwrap();
+    assert!(work.join("a b.txt").is_file());
+
+    // Copy a folder (file contents, symlink kept as a link), never into itself, never over something.
+    let c = copy_into(&work.join("dir"), &t).unwrap();
+    assert_eq!(c.added, [t.join("dir")]);
+    assert_eq!(std::fs::read(t.join("dir/sub/f")).unwrap(), vec![7u8; 300_000]);
+    assert_eq!(std::fs::read_link(t.join("dir/link")).unwrap(), Path::new("sub/f"));
+    assert!(copy_into(&work.join("dir"), &t).unwrap_err().msg.contains("exists"));
+    assert!(copy_into(&work.join("dir"), &work.join("dir/sub")).is_err());
+    assert!(move_into(&work.join("dir"), &work.join("dir/sub")).is_err());
+    assert!(work.join("dir/sub/f").is_file(), "failed ops leave the original alone");
+
+    // Move to another drive and back: copy + remove, both ways.
+    let other = std::env::temp_dir().join(format!("bloatmap-ops-{}", std::process::id()));
+    std::fs::create_dir_all(&other).unwrap();
+    if std::fs::metadata(&other).unwrap().dev() != std::fs::metadata(&work).unwrap().dev() {
+        let (c, u) = move_into(&work.join("dir"), &other).unwrap();
+        assert_eq!(c.added, [other.join("dir")]);
+        assert!(!work.join("dir").exists() && other.join("dir/sub/f").is_file());
+        undo(u).unwrap();
+        assert_eq!(std::fs::read(work.join("dir/sub/f")).unwrap().len(), 300_000);
+        assert!(!other.join("dir").exists());
+    }
+    std::fs::remove_dir_all(&other).unwrap();
+
+    // Mount points are refused before anything happens.
+    assert!(delete(Path::new("/proc")).unwrap_err().msg.contains("mount"));
+    delete(&t).unwrap();
+    assert!(!t.exists());
+}

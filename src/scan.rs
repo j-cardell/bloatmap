@@ -140,6 +140,17 @@ pub fn scan(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
     Ok(flatten(root, out, root_flags))
 }
 
+/// One file or folder as a tree rooted at itself (for patching the tree after a move or copy).
+pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let md = std::fs::symlink_metadata(path)?;
+    if md.is_dir() { return scan(path, &Progress::default()); }
+    let name = path.file_name().map_or(&[][..], |n| n.as_bytes());
+    let flags = if md.uid() != rustix::process::geteuid().as_raw() { FOREIGN } else { 0 };
+    let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: crate::tree::kind_of(name), flags };
+    Ok(Tree { root_path: path.to_path_buf(), nodes: vec![node], names: vec![] })
+}
+
 /// Nested per-folder results -> one arena, children contiguous and sorted largest first.
 fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
     let mut t = Tree { root_path: root.to_path_buf(), nodes: Vec::with_capacity(out.nodes + 1), names: Vec::new() };
