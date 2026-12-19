@@ -16,6 +16,7 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Folder tree and go-to box.** A folder panel on the left, a path box (Ctrl+L) with suggestions, and a Places menu for your home folders and mounted drives.
 - **What deleting would really free.** Right-click anything and it checks whether the space is shared with snapshots, reflinked copies or hardlinks elsewhere. On btrfs that number can be very different from the file size.
 - **Duplicate finder.** Finds identical files and, on btrfs, XFS or bcachefs, can merge them so they share the same blocks on disk. Nothing gets deleted and every file stays where it is. The kernel checks the contents match before it merges anything.
+- **File actions.** Rename, move, copy, move to trash or delete permanently, right from the map. Trash, rename and move can be undone (Ctrl+Z). Copies on btrfs or XFS are reflinks, so they're instant and take no extra space. Moving to another drive copies first and only removes the original once the copy is done. The map updates in place, no rescan.
 - **Restore from trash.** Items in the trash can be put back where they came from.
 - **Open in your file manager or terminal.** Works with most file managers and a long list of terminals (ghostty, kitty, alacritty, foot, wezterm, GNOME Terminal, Konsole, and others). Set `$TERMINAL` if yours isn't picked up.
 - **Follows your system theme.** Dark or light from the desktop, plus colors from KDE, GTK (Adwaita, matugen, pywal and similar) or Kvantum. It updates live if your theme changes.
@@ -27,7 +28,9 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 
 ## What it doesn't do yet
 
-The file actions are not in yet. Right now you can open, reveal, copy the path and restore from trash, but you can't delete, move, rename or copy files from inside the app. That's the next thing I'm working on, and it'll go through the trash with undo by default.
+Changing files that belong to another user (or root) isn't supported yet. Those actions are greyed out or fail with a clear message. A password prompt for them, through polkit, is planned.
+
+No multi-select yet, so actions work on one item at a time.
 
 It's Linux only. It uses Linux specific calls for scanning and the btrfs/XFS features, so a Mac or Windows port isn't planned.
 
@@ -57,12 +60,16 @@ Tests run with `cargo test`. A couple of them create reflinked copies and merge 
 | Backspace or mouse back | Up one level |
 | Home | Back to the top |
 | Right-click | Actions |
+| Del | Move the item under the pointer to the trash |
+| Shift+Del | Delete permanently (asks first) |
+| F2 | Rename |
+| Ctrl+Z | Undo |
 | Ctrl+L | Go to a folder |
 | Esc | Clear the filter |
 
 ## Safety
 
-bloatmap only reads unless you ask it to do something. It never touches btrfs snapshots. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, btrfs subvolumes or snapshots. Permanent delete always asks first, and the trash is the default. The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## License
 

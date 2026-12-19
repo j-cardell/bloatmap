@@ -2,7 +2,7 @@ use crate::render::{Draw, Instance};
 use crate::scan::{self, Progress};
 use crate::tree::*;
 use crate::collections::{self, Collection};
-use crate::{actions, layout};
+use crate::{actions, layout, ops};
 use eframe::egui::{self, Color32, Pos2, Rect};
 use eframe::egui_wgpu;
 use std::path::{Path, PathBuf};
@@ -98,7 +98,20 @@ pub struct App {
     is_root: bool,
     confirm_root: bool,
     relaunch: Option<Receiver<std::io::Result<bool>>>,
+    op: Option<Op>,
+    undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
+    ask: Option<Ask>,
 }
+
+/// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
+type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>), ops::Fail>;
+struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+
+/// A dialog waiting for the user before an operation.
+enum Ask { Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
+
+fn disp(p: &Path) -> String { p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) }
+fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } else { s + "/" } }
 
 fn human(b: u64) -> String {
     let u = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -193,7 +206,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None,
+            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None,
         };
         app.start_scan(root, None);
         app
@@ -224,15 +237,24 @@ impl App {
             Some(i) => { Arc::make_mut(&mut self.full).splice(i, t); }
             None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); }
         }
+        self.reclassify();
+        self.show(self.filter);
+    }
+
+    fn reclassify(&mut self) {
         self.collections = collections::classify(&self.full, &collections::Places::new(&self.full, &collections::homes())); // ~40 ms on 6.5M entries
         collections::retype(Arc::make_mut(&mut self.full), &self.collections);
         self.full_kinds = kind_totals(&self.full);
-        self.show(self.filter);
     }
 
     /// Put the whole tree, or one collection of it, on screen.
     fn show(&mut self, filter: Filter) {
         let focus_path = (self.focus < self.tree.nodes.len()).then(|| self.tree.path(self.focus));
+        self.show_at(filter, focus_path);
+    }
+
+    /// `show`, keeping `focus_path` (or the nearest folder above it that still exists) as the focus.
+    fn show_at(&mut self, filter: Filter, focus_path: Option<PathBuf>) {
         self.filter = filter;
         let base = if filter.colls == 0 { self.full.clone() } else {
             let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
@@ -252,7 +274,7 @@ impl App {
         self.expanded.clear();
         self.panel_focus = usize::MAX;
         self.menu_target = None; // indices from the previous tree mean nothing in this one
-        self.focus = focus_path.and_then(|p| self.find(&p)).unwrap_or(0);
+        self.focus = focus_path.and_then(|p| p.ancestors().find_map(|a| self.find(a))).unwrap_or(0);
         self.anim = None;
         // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
         self.kind_totals = [0; KINDS.len()];
@@ -306,6 +328,176 @@ impl App {
             Some(i) if i != 0 && self.full.is_dir(i) => self.start_scan(dir, Some(i)),
             _ => self.start_scan(self.root.clone(), None),
         }
+    }
+
+    fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
+
+    /// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders.
+    fn editable(&self, i: usize) -> bool { i != 0 && i < self.tree.nodes.len() && self.tree.nodes[i].flags & SKIPPED == 0 }
+
+    fn run_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>,
+              f: impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static) {
+        let (tx, rx) = channel();
+        let root = self.full.root_path.clone();
+        std::thread::spawn(move || {
+            let r = f().map(|(c, u)| {
+                // Scan what appeared inside the scanned folder now, off the UI thread.
+                let added = c.added.into_iter().filter(|p| p.starts_with(&root) && *p != root)
+                    .filter_map(|p| scan::scan_item(&p).ok().map(|t| (p, t))).collect();
+                (c.removed, added, u)
+            });
+            let _ = tx.send(r);
+        });
+        self.op = Some(Op { done, fail, involved, rx });
+    }
+
+    /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was.
+    fn apply(&mut self, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) {
+        let focus = (self.focus < self.tree.nodes.len()).then(|| self.tree.path(self.focus));
+        self.tree = Arc::default(); // the view may share `full`: let go so make_mut doesn't copy millions of nodes
+        let full = Arc::make_mut(&mut self.full);
+        for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
+        for (p, sub) in added {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+            if full.find(&p).is_none() && let Some(d) = full.find(dir).filter(|&d| full.is_dir(d) && full.nodes[d].flags & SKIPPED == 0) {
+                full.add_child(d, std::os::unix::ffi::OsStrExt::as_bytes(name), sub);
+            }
+        }
+        self.reclassify();
+        self.show_at(self.filter, focus);
+        if self.focus != 0 { self.pending_zoom = Some(self.focus); }
+    }
+
+    fn poll_op(&mut self, ctx: &egui::Context) {
+        let Some(op) = &self.op else { return };
+        let r = match op.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint_after(Duration::from_millis(50)); return; }
+            Err(_) => Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true }),
+        };
+        let op = self.op.take().unwrap();
+        match r {
+            Ok((removed, added, undo)) => {
+                self.apply(&removed, added);
+                if let Some(u) = undo { self.undo.push((op.done.clone(), u)); }
+                self.done(op.done);
+            }
+            Err(e) => {
+                self.toast(format!("{}: {}", op.fail, e.msg));
+                // Something changed before it failed: the tree can't be trusted there, so look again.
+                if e.partial { let to = op.involved.last().unwrap().clone(); self.refresh_after_move(&op.involved[0], &to); }
+            }
+        }
+    }
+
+    fn trash_path(&mut self, path: PathBuf) {
+        if self.busy() { return; }
+        let n = disp(&path);
+        self.run_op(format!("Moved “{n}” to the trash"), format!("Couldn't trash “{n}”"), vec![path.clone()],
+            move || ops::trash(&path).map(|(c, u)| (c, Some(u))));
+    }
+
+    fn trash_item(&mut self, i: usize) {
+        if !self.editable(i) { return; }
+        let path = self.tree.path(i);
+        if crate::trash::item(&path).is_none() { self.trash_path(path); }
+    }
+
+    fn ask_rename(&mut self, i: usize) {
+        if self.busy() || !self.editable(i) { return; }
+        let path = self.tree.path(i);
+        self.ask = Some(Ask::Rename { name: disp(&path), path });
+    }
+
+    fn ask_delete(&mut self, i: usize) {
+        if self.busy() || !self.editable(i) || (!self.is_root && self.tree.nodes[i].flags & FOREIGN != 0) { return; }
+        self.ask = Some(Ask::Delete { path: self.tree.path(i), size: self.tree.nodes[i].size });
+    }
+
+    fn confirm(&mut self, ask: Ask) {
+        match ask {
+            Ask::Rename { path, name } => {
+                let n = disp(&path);
+                self.run_op(format!("Renamed “{n}” to “{name}”"), format!("Couldn't rename “{n}”"), vec![path.clone()],
+                    move || ops::rename(&path, &name).map(|(c, u)| (c, Some(u))));
+            }
+            Ask::Move { path, dest, copy } => {
+                let dir = untilde(dest.trim());
+                let (n, d) = (disp(&path), tilde(&dir));
+                let involved = vec![path.clone(), dir.join(path.file_name().unwrap_or_default())];
+                if copy {
+                    self.run_op(format!("Copied “{n}” to {d}"), format!("Couldn't copy “{n}”"), involved, move || ops::copy_into(&path, &dir).map(|c| (c, None)));
+                } else {
+                    self.run_op(format!("Moved “{n}” to {d}"), format!("Couldn't move “{n}”"), involved, move || ops::move_into(&path, &dir).map(|(c, u)| (c, Some(u))));
+                }
+            }
+            Ask::Delete { path, .. } => {
+                let n = disp(&path);
+                self.run_op(format!("Deleted “{n}”"), format!("Couldn't delete “{n}”"), vec![path.clone()], move || ops::delete(&path).map(|c| (c, None)));
+            }
+        }
+    }
+
+    fn undo_last(&mut self) {
+        if self.busy() { return; }
+        let Some((label, u)) = self.undo.pop() else { return self.toast("Nothing to undo".into()) };
+        let involved = u.paths();
+        self.run_op(format!("Undone: {label}"), "Couldn't undo".into(), involved, move || ops::undo(u).map(|c| (c, None)));
+    }
+
+    fn ask_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut ask) = self.ask.take() else { return };
+        let (mut keep, mut go, mut to_trash) = (true, false, false);
+        let red = Color32::from_rgb(242, 120, 92);
+        let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            match &mut ask {
+                Ask::Rename { path, name } => {
+                    ui.heading(format!("Rename “{}”", disp(path)));
+                    ui.add_space(6.0);
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                    let ok = !name.is_empty() && !name.contains('/') && *name != disp(path);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false; }
+                        if ui.add_enabled(ok, egui::Button::new("Rename")).clicked() || (enter && ok) { go = true; }
+                    });
+                }
+                Ask::Move { path, dest, copy } => {
+                    ui.heading(format!("{} “{}” to", if *copy { "Copy" } else { "Move" }, disp(path)));
+                    ui.add_space(6.0);
+                    let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
+                    if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                    for s in suggest(dest) { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
+                    let ok = untilde(dest.trim()).is_dir();
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(if *copy { "On btrfs or XFS, a copy on the same drive is instant and takes no space until one side changes." }
+                        else { "Same drive: instant. Another drive: copies everything, then removes the original." }).weak().size(12.0));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false; }
+                        if ui.add_enabled(ok, egui::Button::new(if *copy { "Copy here" } else { "Move here" })).clicked() || (enter && ok) { go = true; }
+                    });
+                }
+                Ask::Delete { path, size } => {
+                    ui.heading(format!("Delete “{}” permanently?", disp(path)));
+                    ui.add_space(6.0);
+                    ui.label(format!("{}  ·  {}", human(*size), tilde(path)));
+                    ui.colored_label(red, "This can't be undone.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() { keep = false; }
+                        if ui.button("Move to trash instead").clicked() { to_trash = true; }
+                        if ui.button(egui::RichText::new("Delete permanently").color(red)).clicked() { go = true; }
+                    });
+                }
+            }
+        });
+        if go { self.confirm(ask); }
+        else if to_trash { if let Ask::Delete { path, .. } = ask { self.trash_path(path); } }
+        else if keep && !resp.should_close() { self.ask = Some(ask); }
     }
 
     /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
@@ -627,17 +819,29 @@ impl App {
         if ui.button("Show in file manager").clicked() { result = actions::reveal(&path); ui.close(); }
         if ui.button("Open terminal here").clicked() { result = actions::terminal(&dir); ui.close(); }
         if ui.button("Copy path").clicked() { ui.ctx().copy_text(path.display().to_string()); ui.close(); }
+        if self.editable(i) {
+            ui.separator();
+            let en = !self.busy();
+            let parent = dir_text(path.parent().unwrap_or(&path));
+            if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text("F2")).clicked() { self.ask_rename(i); ui.close(); }
+            if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent.clone(), copy: false }); ui.close(); }
+            if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent, copy: true }); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_item(i); ui.close(); }
+            let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
+            let del = ui.add_enabled(en && !foreign, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del"))
+                .on_disabled_hover_text(if foreign { "Something in here belongs to another user. Changing other users' files needs a password, which bloatmap can't ask for yet." } else { "Wait for the current operation to finish." });
+            if del.clicked() { self.ask_delete(i); ui.close(); }
+        }
         if let Some((item, info)) = crate::trash::item(&path) {
             ui.separator();
             let label = if item == path { "Restore to original location".to_string() }
                 else { format!("Restore “{}” to original location", item.file_name().unwrap_or_default().to_string_lossy()) };
             let to = crate::trash::original(&info).map_or_else(|e| format!("Unknown: {e}"), |p| p.display().to_string());
-            if ui.add_enabled(self.scan.is_none(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).clicked() {
+            if ui.add_enabled(!self.busy(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).clicked() {
                 ui.close();
-                match crate::trash::restore(&item, &info) {
-                    Ok(dest) => { self.done(format!("Restored to {}", dest.display())); self.refresh_after_move(&item, &dest); }
-                    Err(e) => self.toast(format!("Couldn't restore: {e}")),
-                }
+                let n = disp(&item);
+                self.run_op(format!("Restored “{n}” to {to}"), format!("Couldn't restore “{n}”"), vec![item.clone()],
+                    move || ops::undo(ops::Undo::Restore { item, info }).map(|c| (c, None)));
             }
         }
         if is_dir {
@@ -675,6 +879,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         while let Ok(t) = self.theme_rx.try_recv() { crate::theme::apply(&ctx, &t); self.theme = t; }
         self.dupes_window(&ctx);
+        self.poll_op(&ctx);
+        self.ask_dialog(&ctx);
+        if self.ask.is_none() && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
 
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
@@ -747,7 +955,7 @@ impl eframe::App for App {
         if self.is_root { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
         // Shortcuts only when not typing: Esc/Backspace/Home in the Go to box belong to the box.
         let typing = ui.ctx().egui_wants_keyboard_input();
-        let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -857,11 +1065,17 @@ impl eframe::App for App {
             }
             if let Some(k) = pick { self.focus = 0; self.show(k); }
             ui.separator();
-            ui.label(egui::RichText::new("Scroll: zoom · Drag: pan · Double-click: into folder\nBackspace / mouse back: up · Home: top\nRight-click: actions").weak().size(11.5));
-            if let Some((msg, t, good)) = &self.toast {
-                if t.elapsed() < Duration::from_secs(5) {
+            ui.label(egui::RichText::new("Scroll: zoom · Drag: pan · Double-click: into folder\nBackspace / mouse back: up · Home: top\nRight-click: actions · Del: trash · F2: rename · Ctrl+Z: undo").weak().size(11.5));
+            if let Some(op) = &self.op {
+                ui.separator();
+                ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", op.done)); });
+            }
+            if let Some((msg, t, good)) = self.toast.clone() {
+                let undoable = good && self.undo.last().is_some_and(|(l, _)| *l == msg);
+                if t.elapsed() < Duration::from_secs(if undoable { 10 } else { 5 }) {
                     ui.separator();
-                    ui.colored_label(if *good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) }, msg);
+                    ui.colored_label(if good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) }, &msg);
+                    if undoable && ui.add_enabled(!self.busy(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() { self.undo_last(); }
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
             }
@@ -1033,6 +1247,11 @@ impl eframe::App for App {
             let typing = ui.ctx().egui_wants_keyboard_input();
             let (back, home) = ui.input(|i| ((!typing && i.key_pressed(egui::Key::Backspace)) || i.pointer.button_pressed(egui::PointerButton::Extra1), !typing && i.key_pressed(egui::Key::Home)));
             if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
+            if !typing && self.ask.is_none() && let Some(h) = hovered {
+                let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
+                if del && shift { self.ask_delete(h); } else if del { self.trash_item(h); }
+                if f2 { self.ask_rename(h); }
+            }
             if home { self.zoom_to(0); }
         });
     }

@@ -209,18 +209,83 @@ impl Tree {
         node.first = first;
         node.count = count;
         node.flags = (node.flags & !(SKIPPED | FOREIGN)) | (flags & (SKIPPED | FOREIGN)) | DIR;
+        self.bubble(i, delta)
+    }
+
+    /// Node `i`'s size changed by `delta`: fix sizes, flags and sort order up the parent chain.
+    /// Returns `i`'s new index (re-sorting can move it among its siblings).
+    fn bubble(&mut self, i: usize, delta: i128) -> usize {
         let (mut c, mut new_i) = (i, i);
         while c != 0 {
             let p = self.nodes[c].parent as usize;
             self.nodes[p].size = (self.nodes[p].size as i128 + delta) as u64;
-            let foreign = self.children(p).any(|k| self.nodes[k].flags & FOREIGN != 0);
-            self.nodes[p].flags = (self.nodes[p].flags & !FOREIGN) | if foreign { FOREIGN } else { 0 };
             let moved_to = self.resort_children(p, c);
-            self.nodes[p].kind = self.nodes[self.nodes[p].first as usize].kind;
+            self.fix_dir(p);
             if c == new_i { new_i = moved_to; }
             c = p;
         }
         new_i
+    }
+
+    fn fix_dir(&mut self, p: usize) {
+        let foreign = self.children(p).any(|k| self.nodes[k].flags & FOREIGN != 0);
+        self.nodes[p].flags = (self.nodes[p].flags & !FOREIGN) | if foreign { FOREIGN } else { 0 };
+        self.nodes[p].kind = if self.nodes[p].count > 0 { self.nodes[self.nodes[p].first as usize].kind } else { KIND_DIR };
+    }
+
+    /// Take node `i` out of its folder after it was deleted or moved away. Its nodes stay in the arena,
+    /// unreachable (same shortcut as `splice`).
+    pub fn remove(&mut self, i: usize) {
+        let p = self.nodes[i].parent as usize;
+        let delta = -(self.nodes[i].size as i128);
+        let last = self.children(p).end - 1;
+        self.swap(i, last);
+        self.nodes[p].count -= 1;
+        self.nodes[p].size = (self.nodes[p].size as i128 + delta) as u64;
+        if let Some(&k) = self.children(p).collect::<Vec<_>>().first() { self.resort_children(p, k); }
+        self.fix_dir(p);
+        self.bubble(p, delta);
+    }
+
+    /// Add `sub` (a scan of a new file or folder) as a child of folder `p`, named `name`.
+    pub fn add_child(&mut self, p: usize, name: &[u8], sub: Tree) {
+        // Children must sit next to each other, so p's current children move to the end of the arena first.
+        let new_first = self.nodes.len();
+        for k in self.children(p) {
+            let n = self.nodes[k].clone();
+            let at = self.nodes.len() as u32;
+            for g in n.first as usize..(n.first + n.count) as usize { self.nodes[g].parent = at; }
+            self.nodes.push(n);
+        }
+        let child = self.nodes.len();
+        let base = child as u32; // sub index k lands at child + k
+        let name_at = self.names.len() as u32;
+        self.names.extend_from_slice(name);
+        let name_base = self.names.len() as u32;
+        self.names.extend_from_slice(&sub.names);
+        let mut nodes = sub.nodes.into_iter();
+        let root = nodes.next().expect("scan has a root");
+        let delta = root.size as i128;
+        self.nodes.push(Node { parent: p as u32, first: if root.count > 0 { root.first + base } else { 0 }, name: name_at, name_len: name.len() as u32, ..root });
+        for n in nodes {
+            self.nodes.push(Node { parent: n.parent + base, first: if n.count > 0 { n.first + base } else { 0 }, name: n.name + name_base, ..n });
+        }
+        self.nodes[p].first = new_first as u32;
+        self.nodes[p].count += 1;
+        self.nodes[p].size = (self.nodes[p].size as i128 + delta) as u64;
+        self.resort_children(p, child);
+        self.fix_dir(p);
+        self.bubble(p, delta);
+    }
+
+    /// Swap two siblings, keeping their children's parent links right.
+    fn swap(&mut self, a: usize, b: usize) {
+        if a == b { return; }
+        self.nodes.swap(a, b);
+        for x in [a, b] {
+            let (f, c) = (self.nodes[x].first as usize, self.nodes[x].count as usize);
+            for g in f..f + c { self.nodes[g].parent = x as u32; }
+        }
     }
 
     /// Re-sort a node's children by size after one changed, keeping grandchildren's parent links valid.
@@ -249,4 +314,35 @@ fn kinds_from_names() {
     assert_eq!(kind_of(b"model.SafeTensors"), KIND_MODEL);
     assert_eq!(kind_of(b".zcompdump"), KIND_OTHER, "a leading dot is not an extension");
     assert_eq!(kind_of(b"9f86d081884c7d659a2feaa0c55ad015"), KIND_OTHER);
+}
+
+#[test]
+fn remove_and_add_match_a_fresh_scan() {
+    let t = std::env::temp_dir().join(format!("bloatmap-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&t);
+    for (f, n) in [("a/big", 900_000), ("a/x/y", 50_000), ("b/mid", 400_000), ("b/small", 10_000), ("c", 200_000)] {
+        std::fs::create_dir_all(t.join(f).parent().unwrap()).unwrap();
+        std::fs::write(t.join(f), vec![1u8; n]).unwrap();
+    }
+    let mut tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    // Move a/big into b, then delete c, both on disk and in the tree.
+    std::fs::rename(t.join("a/big"), t.join("b/big")).unwrap();
+    tree.remove(tree.find(&t.join("a/big")).unwrap());
+    let b = tree.find(&t.join("b")).unwrap();
+    tree.add_child(b, b"big", crate::scan::scan_item(&t.join("b/big")).unwrap());
+    std::fs::remove_file(t.join("c")).unwrap();
+    tree.remove(tree.find(&t.join("c")).unwrap());
+
+    let fresh = crate::scan::scan(&t, &Default::default()).unwrap();
+    assert_eq!(tree.nodes[0].size, fresh.nodes[0].size);
+    for i in 1..fresh.nodes.len() {
+        let p = fresh.path(i);
+        let k = tree.find(&p).unwrap_or_else(|| panic!("{} missing", p.display()));
+        assert_eq!(tree.nodes[k].size, fresh.nodes[i].size, "{}", p.display());
+        assert_eq!(tree.nodes[k].count, fresh.nodes[i].count, "{}", p.display());
+        let sizes: Vec<u64> = tree.children(k).map(|c| tree.nodes[c].size).collect();
+        assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "children of {} sorted", p.display());
+    }
+    assert!(tree.find(&t.join("c")).is_none() && tree.find(&t.join("a/big")).is_none());
+    std::fs::remove_dir_all(&t).unwrap();
 }
