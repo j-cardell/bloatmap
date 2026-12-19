@@ -23,6 +23,16 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
+  attacks:
+    # Tries to make delete, trash, move, copy and restore do something they shouldn't, as root and
+    # as a normal user, with extra drives, bind mounts and a hostile second user (packaging/attack.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/attack.sh
+
   secrets:
     runs-on: ubuntu-latest
     steps:
