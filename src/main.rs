@@ -14,6 +14,14 @@ mod tree;
 
 use std::path::PathBuf;
 
+/// Where tests that care about the filesystem make their files: `$BM_TESTDIR` (fs-matrix.sh points it at
+/// each filesystem in turn), or `target/` on the repo's drive.
+#[cfg(test)]
+pub fn test_dir(name: &str) -> PathBuf {
+    std::env::var_os("BM_TESTDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join(format!("{name}-{}", std::process::id()))
+}
+
 fn main() -> eframe::Result {
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.

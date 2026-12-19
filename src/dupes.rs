@@ -138,6 +138,7 @@ pub fn merge(g: &Group) -> std::io::Result<u64> {
                 match r.info[0].status {
                     0 => {}
                     1 => return Err(std::io::Error::other(format!("{} is no longer identical", p.display()))),
+                    e if -e == libc::EOPNOTSUPP || -e == libc::EINVAL => return Err(std::io::Error::other("this filesystem can't merge files (needs btrfs, XFS or bcachefs)")),
                     e => return Err(std::io::Error::from_raw_os_error(-e)),
                 }
                 if r.info[0].bytes_deduped == 0 { return Err(std::io::Error::other("the kernel merged nothing")); }
@@ -151,7 +152,7 @@ pub fn merge(g: &Group) -> std::io::Result<u64> {
 
 #[test]
 fn finds_true_copies_and_merges_them() {
-    let t = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/dupes-test-{}", std::process::id()));
+    let t = crate::test_dir("dupes-test");
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(&t).unwrap();
     let data: Vec<u8> = (0..3u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
@@ -175,6 +176,11 @@ fn finds_true_copies_and_merges_them() {
         assert_eq!(std::fs::read(t.join("b")).unwrap(), data, "contents untouched");
         let again = find(&tree, 0, &Job::default()).unwrap();
         assert!(again.is_empty(), "after merging, nothing is wasted: {again:?}");
+    } else {
+        // No copy-on-write (ext4, F2FS, FAT...): merging must say so and change nothing.
+        let e = merge(&g[0]).unwrap_err().to_string();
+        assert!(e.contains("can't merge"), "{e}");
+        for (n, d) in [("a", &data), ("b", &data), ("c", &differs)] { assert_eq!(&std::fs::read(t.join(n)).unwrap(), d); }
     }
     std::fs::remove_dir_all(&t).unwrap();
 }

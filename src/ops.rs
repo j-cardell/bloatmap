@@ -76,11 +76,30 @@ fn real(p: &Path) -> PathBuf {
 
 fn name_of(path: &Path) -> Result<OsString> { Ok(path.file_name().ok_or_else(|| fail("no file name"))?.to_os_string()) }
 
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|e| {
-        if e == rustix::io::Errno::EXIST { Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())) } else { e.into() }
-    })
+    use rustix::io::Errno;
+    let exists = || Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display()));
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(exists()),
+        // NFS, SMB and some FUSE drives don't support the no-replace flag at all.
+        // shortcut: check-then-rename can lose a race with someone creating `to` at that moment; fine for network drives.
+        Err(Errno::INVAL) => {
+            if std::fs::symlink_metadata(to).is_ok() { return Err(exists()); }
+            std::fs::rename(from, to).map_err(|e| if e.raw_os_error() == Some(libc::EINVAL) {
+                Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
+            } else { e })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// FAT and exFAT don't store owners: everything belongs to whoever mounted the drive.
+fn has_owners(p: &Path) -> bool {
+    const MSDOS: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_BAB0;
+    rustix::fs::statfs(p).map_or(true, |s| !matches!(s.f_type as i64, MSDOS | EXFAT))
 }
 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
@@ -148,15 +167,19 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
     let fd = openat(src, sname, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| if e == rustix::io::Errno::LOOP { changed() } else { e.into() })?;
     let st = fstat(&fd)?;
     if FileType::from_raw_mode(st.st_mode) != kind { return Err(changed()); }
-    let mode = Mode::from_raw_mode(st.st_mode & 0o7777);
     // As root, copies keep their owner: otherwise a user's setuid program would become a root-owned
-    // setuid copy, and a user's files moved across drives would end up belonging to root.
-    let own = |fd: BorrowedFd| if root { fchown(fd, owner.0, owner.1) } else { Ok(()) };
+    // setuid copy, and a user's files moved across drives would end up belonging to root. Where the
+    // owner can't be set (FAT, or root on NFS), the copy keeps the mode minus setuid/setgid.
+    let mut mode = Mode::from_raw_mode(st.st_mode & 0o7777);
+    let mut own = |fd: BorrowedFd| match if root { fchown(fd, owner.0, owner.1) } else { Ok(()) } {
+        Err(rustix::io::Errno::PERM) => { mode = Mode::from_raw_mode(mode.as_raw_mode() & 0o1777); Ok(()) }
+        r => r,
+    };
     if kind == FileType::Directory {
         mkdirat(dst, dname, Mode::RWXU)?; // opened up to the original's mode once filled
+        // NOFOLLOW: if someone swapped a symlink in, this fails. A real folder of theirs could still be
+        // swapped in, but nothing is redirected: every name inside is created fresh (EXCL) or fails.
         let out = openat(dst, dname, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|_| changed())?;
-        // Only we can make a folder owned by us, so this is the one mkdirat just made.
-        if fstat(&out)?.st_uid != rustix::process::geteuid().as_raw() { return Err(changed()); }
         for e in Dir::read_from(&fd)? {
             let e = e?;
             let n = OsStr::from_bytes(e.file_name().to_bytes());
@@ -246,7 +269,7 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
     // Someone else could have made the folder first (or a symlink in its place) on a shared drive.
     for d in [dir.clone(), dir.join("files"), dir.join("info")] {
         let m = std::fs::symlink_metadata(&d)?;
-        if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
+        if !m.is_dir() || (m.uid() != uid && has_owners(&d)) || m.mode() & 0o022 != 0 {
             return Err(fail(format!("{} isn't a trash folder that only you control; delete permanently instead", d.display())));
         }
     }
@@ -291,7 +314,7 @@ fn local_time() -> String {
 #[test]
 fn trash_rename_move_copy_and_undo() {
     // On the repo's drive; /tmp (usually tmpfs) stands in for "another drive" when it is one.
-    let t = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/ops-test-{}", std::process::id()));
+    let t = crate::test_dir("ops-test");
     let _ = std::fs::remove_dir_all(&t);
     let (home_trash, work) = (t.join("Trash"), t.join("work"));
     std::fs::create_dir_all(work.join("dir/sub")).unwrap();

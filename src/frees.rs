@@ -109,7 +109,7 @@ pub fn extent_map(fd: i32) -> std::io::Result<Vec<(u64, u64, u32)>> {
 #[test]
 fn reflinks_and_hardlinks_are_not_counted_as_freed() {
     // Needs a copy-on-write filesystem for the reflink part; target/ sits on the repo's filesystem.
-    let t = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/frees-test-{}", std::process::id()));
+    let t = crate::test_dir("frees-test");
     let _ = std::fs::remove_dir_all(&t);
     let dir = t.join("dir");
     std::fs::create_dir_all(&dir).unwrap();
