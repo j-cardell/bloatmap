@@ -2,9 +2,11 @@
 //! (removed, added) so the app can patch its tree in place, and how to undo it where that's possible.
 //! Nothing here ever overwrites: an existing destination is an error, not a replacement.
 use crate::trash;
-use std::ffi::OsString;
+use rustix::fd::{AsFd, BorrowedFd};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::io::{Error, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -115,34 +117,65 @@ fn copy_new(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-// shortcut: hardlinks inside a copied folder become separate files and times aren't kept; add if people ask.
+/// Copy `from` to `to`, which must not exist yet. After the two parent folders are opened, everything
+/// goes through open folder handles and never follows a symlink, so nobody can redirect the copy by
+/// swapping a folder for a symlink partway through, on either side.
 fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
-    let md = std::fs::symlink_metadata(from)?;
-    let ft = md.file_type();
+    use rustix::fs::{open, Mode, OFlags};
+    let parent = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    let name = |p: &Path| p.file_name().map(|n| n.to_os_string()).ok_or_else(|| Error::other("no file name"));
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let (src, dst) = (open(parent(from), flags, Mode::empty())?, open(parent(to), flags, Mode::empty())?);
+    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?)
+}
+
+// shortcut: hardlinks inside a copied folder become separate files and times aren't kept; add if people ask.
+fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> std::io::Result<()> {
+    use rustix::fs::{fchmod, fchown, fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid};
+    let root = rustix::process::geteuid().is_root();
+    let st = statat(src, sname, AtFlags::SYMLINK_NOFOLLOW)?;
+    let (kind, owner) = (FileType::from_raw_mode(st.st_mode), (Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid))));
+    let changed = || Error::other(format!("{} changed while it was being copied", sname.to_string_lossy()));
+    if kind == FileType::Symlink {
+        let target = rustix::fs::readlinkat(src, sname, Vec::new()).map_err(|_| changed())?;
+        rustix::fs::symlinkat(target.as_c_str(), dst, dname)?;
+        if root { rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW)?; }
+        return Ok(());
+    }
+    if kind != FileType::Directory && kind != FileType::RegularFile {
+        return Err(Error::other(format!("can't copy special file {}", sname.to_string_lossy()))); // never opened: devices can react to that
+    }
+    let fd = openat(src, sname, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| if e == rustix::io::Errno::LOOP { changed() } else { e.into() })?;
+    let st = fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != kind { return Err(changed()); }
+    let mode = Mode::from_raw_mode(st.st_mode & 0o7777);
     // As root, copies keep their owner: otherwise a user's setuid program would become a root-owned
     // setuid copy, and a user's files moved across drives would end up belonging to root.
-    let own = |p: &Path| if rustix::process::geteuid().is_root() { std::os::unix::fs::lchown(p, Some(md.uid()), Some(md.gid())) } else { Ok(()) };
-    if ft.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-        own(to)
-    } else if ft.is_dir() {
-        std::fs::DirBuilder::new().mode(0o700).create(to)?; // opened up to the original's mode once filled
-        for e in std::fs::read_dir(from)? { let e = e?; copy_all(&e.path(), &to.join(e.file_name()))?; }
-        own(to)?; // before the mode: chown clears setuid/setgid
-        std::fs::set_permissions(to, std::fs::Permissions::from_mode(md.mode() & 0o7777))
-    } else if ft.is_file() {
-        let mut src = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
-        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
-        own(to)?;
+    let own = |fd: BorrowedFd| if root { fchown(fd, owner.0, owner.1) } else { Ok(()) };
+    if kind == FileType::Directory {
+        mkdirat(dst, dname, Mode::RWXU)?; // opened up to the original's mode once filled
+        let out = openat(dst, dname, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|_| changed())?;
+        // Only we can make a folder owned by us, so this is the one mkdirat just made.
+        if fstat(&out)?.st_uid != rustix::process::geteuid().as_raw() { return Err(changed()); }
+        for e in Dir::read_from(&fd)? {
+            let e = e?;
+            let n = OsStr::from_bytes(e.file_name().to_bytes());
+            if n != "." && n != ".." { copy_at(fd.as_fd(), n, out.as_fd(), n)?; }
+        }
+        own(out.as_fd())?; // before the mode: chown clears setuid/setgid
+        fchmod(&out, mode)?;
+    } else {
+        let out = openat(dst, dname, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?;
+        own(out.as_fd())?;
+        let (mut src, mut out) = (std::fs::File::from(fd), std::fs::File::from(out));
         // Reflink when the filesystem can (btrfs, XFS, bcachefs on one drive): instant, no extra space.
         use std::os::fd::AsRawFd;
         const FICLONE: libc::c_ulong = 0x40049409;
         // SAFETY: both fds are open for the duration of the call.
-        if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut dst)?; }
-        dst.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))
-    } else {
-        Err(Error::other(format!("can't copy special file {}", from.display())))
+        if unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut out)?; }
+        fchmod(&out, mode)?;
     }
+    Ok(())
 }
 
 pub fn delete(path: &Path) -> Result<Change> {
