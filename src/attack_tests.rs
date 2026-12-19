@@ -126,3 +126,72 @@ fn rename_with_sneaky_names() {
     }
     assert_eq!(read("/data/plain"), "plain\n");
 }
+
+/// Like another user racing us: atomically swap the names `a` and `b` (in the folder `dir()` returns)
+/// over and over until the returned guard is dropped.
+struct Swapper(std::sync::Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<u64>>);
+fn swap_forever(dir: impl Fn() -> PathBuf + Send + 'static, a: &'static str, b: &'static str) -> Swapper {
+    use std::sync::atomic::Ordering::Relaxed;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = stop.clone();
+    Swapper(stop, Some(std::thread::spawn(move || {
+        let mut n = 0;
+        while !s.load(Relaxed) {
+            let d = dir();
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            if renameat_with(CWD, d.join(a), CWD, d.join(b), RenameFlags::EXCHANGE).is_ok() { n += 1; }
+        }
+        n
+    })))
+}
+impl Drop for Swapper {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        println!("    swaps: {}", self.1.take().unwrap().join().unwrap());
+    }
+}
+fn holds_secret(dir: &Path) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let t = e.file_type().ok()?;
+        if t.is_dir() { if let Some(p) = holds_secret(&e.path()) { return Some(p); } }
+        else if t.is_file() && std::fs::read(e.path()).is_ok_and(|b| b.starts_with(b"SECRET")) { return Some(e.path()); }
+    }
+    None
+}
+
+#[test] #[ignore]
+fn copy_while_the_source_is_swapped_for_symlinks() {
+    // /data/race/src/{sub,f} are real; {subbait,fbait} are symlinks into /data/secret.
+    let (mut ok, mut refused) = (0, 0);
+    {
+        let _s1 = swap_forever(|| "/data/race/src".into(), "sub", "subbait");
+        let _s2 = swap_forever(|| "/data/race/src".into(), "f", "fbait");
+        for k in 0..400 {
+            let out = PathBuf::from(format!("/data/race/out{k}"));
+            std::fs::create_dir_all(&out).unwrap();
+            if copy_into(Path::new("/data/race/src"), &out).is_ok() { ok += 1 } else { refused += 1 }
+        }
+    }
+    println!("    copies: {ok} done, {refused} refused");
+    let leak = (0..400).find_map(|k| holds_secret(Path::new(&format!("/data/race/out{k}"))));
+    assert!(leak.is_none(), "copied the secret through a swapped-in symlink: {leak:?}");
+}
+
+#[test] #[ignore]
+fn copy_while_the_destination_is_swapped_for_a_symlink() {
+    // While we copy into /data/drop<k>/, the new src/ folder gets swapped with evil -> /data/target.
+    let k = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let kk = k.clone();
+    {
+        let _s = swap_forever(move || format!("/data/drop{}", kk.load(std::sync::atomic::Ordering::Relaxed)).into(), "src", "evil");
+        for i in 0..400 {
+            let d = PathBuf::from(format!("/data/drop{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::os::unix::fs::symlink("/data/target", d.join("evil")).unwrap();
+            k.store(i, std::sync::atomic::Ordering::Relaxed);
+            let _ = copy_into(Path::new("/data/race/src"), &d);
+        }
+    }
+    let n = std::fs::read_dir("/data/target").unwrap().count();
+    assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
+}
