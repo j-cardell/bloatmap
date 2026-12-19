@@ -1,6 +1,7 @@
 name: Release
 
 # A version tag (v0.1.0) builds both CPUs and publishes a GitHub release.
+# A tag with a dash (v0.1.0-beta.1) is published as a pre-release.
 # Pull requests that touch packaging only build, to check it still works.
 on:
   push:
@@ -20,6 +21,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          want=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$want" ] || { echo "::error::tag $GITHUB_REF_NAME but Cargo.toml says $want"; exit 1; }
       - name: Build on AlmaLinux 8 (glibc 2.28)
         run: docker run --rm -v "$PWD":/src -w /src almalinux:8 packaging/build.sh
       - name: Smoke test
@@ -56,4 +62,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes $pre
