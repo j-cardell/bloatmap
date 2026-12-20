@@ -7,7 +7,11 @@ if [ "${1:-}" = inside ]; then
     command -v runuser >/dev/null || dnf -y -q install util-linux >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice; id mallory >/dev/null 2>&1 || useradd -u 1001 mallory
     mkdir -p /data /mnt/small /mnt/shared
-    if [ -n "${DATA_IMG:-}" ]; then mount -o loop "$DATA_IMG" /data   # a real filesystem (fs-matrix.sh)
+    # fs-matrix.sh sets NO_SYMLINKS on FAT, exFAT and SMB: they can't hold symlinks or a setuid bit,
+    # so those traps aren't laid there and the attacks built only on them are skipped.
+    lay() { "$@" || [ -n "${NO_SYMLINKS:-}" ]; }
+    if [ -n "${DATA_MOUNT:-}" ]; then eval "$DATA_MOUNT"            # any filesystem or share (fs-matrix.sh)
+    elif [ -n "${DATA_IMG:-}" ]; then mount -o loop "$DATA_IMG" /data   # a real filesystem (fs-matrix.sh)
     else mount -t tmpfs -o size=64M tmpfs /data; fi
     mount -t tmpfs -o size=2M tmpfs /mnt/small                 # a small second drive
     mount -t tmpfs -o mode=1777 tmpfs /mnt/shared             # a shared drive, like /tmp
@@ -19,7 +23,7 @@ if [ "${1:-}" = inside ]; then
     done
     mkdir /data/big; head -c 3M /dev/urandom > /data/big/blob
     mkdir -p /data/alice/docs /data/rootdest; cp /usr/bin/true /data/alice/tool; echo hi > /data/alice/docs/f
-    chown -R alice: /data/alice; chmod 4755 /data/alice/tool
+    chown -R alice: /data/alice; lay chmod 4755 /data/alice/tool
     runuser -u mallory -- mkdir -m 777 /mnt/shared/.Trash-1000
     runuser -u mallory -- ln -s /etc /mnt/shared/.Trash-0
     echo secret > /mnt/shared/alice-secret; chown alice: /mnt/shared/alice-secret; chmod 600 /mnt/shared/alice-secret
@@ -32,20 +36,22 @@ if [ "${1:-}" = inside ]; then
     mkdir -p -m 700 /data/.Trash-0/files /data/.Trash-0/info; echo evil > /data/.Trash-0/files/y  # a drive trash
     printf '[Trash Info]\nPath=sub/../../data/rootdest/y-evil\n' > /data/.Trash-0/info/y.trashinfo
     echo ordinary > /root/ordinary; echo ordinary > /mnt/small/ordinary; mkdir /mnt/small/sub
-    mkdir -p /data/loop/a/sub; echo x > /data/loop/a/f; ln -s /data/loop/a/sub /data/loopdest
+    mkdir -p /data/loop/a/sub; echo x > /data/loop/a/f; lay ln -s /data/loop/a/sub /data/loopdest
     echo plain > /data/plain
     t=/data/bk/timeshift/snapshots/2026-12-12_10-00-01; mkdir -p $t/localhost/etc; echo '{}' > $t/info.json; echo root > $t/localhost/etc/passwd
     b=/data/bk/backintime/h/u/1/20261212; mkdir -p $b/backup; : > $b/fileinfo.bz2; echo f > $b/backup/f    # backup tool layouts
     mkdir -p /data/bk/.snapshots/7/snapshot; echo '<snapshot/>' > /data/bk/.snapshots/7/info.xml; echo f > /data/bk/.snapshots/7/snapshot/f
     mkdir -p /data/bk/borg/data; printf 'This is a Borg Backup repository.\n' > /data/bk/borg/README; echo c > /data/bk/borg/config; echo chunk > /data/bk/borg/data/0
     mkdir -p /data/bk/restic/keys /data/bk/restic/snapshots /data/bk/restic/data /data/bk/restic/index; echo c > /data/bk/restic/config
-    ln -s /data/bk/borg/data /data/bk/sneaky; mkdir /data/restored
+    lay ln -s /data/bk/borg/data /data/bk/sneaky; mkdir /data/restored
     head -c 2M /dev/urandom > /data/bk/dup1; cat /data/bk/dup1 | cat > $t/localhost/dup2  # piped: cp and cat reflink on btrfs, and shared files aren't duplicates
     mkdir -p -m 700 /data/secret /data/target; for i in $(seq 20); do echo SECRET > /data/secret/s$i; done
     mkdir -p /data/race/src/sub; for i in $(seq 20); do echo ok > /data/race/src/sub/f$i; done   # a folder to race
-    echo ok > /data/race/src/f; ln -s /data/secret /data/race/src/subbait; ln -s /data/secret/s1 /data/race/src/fbait
+    echo ok > /data/race/src/f; lay ln -s /data/secret /data/race/src/subbait; lay ln -s /data/secret/s1 /data/race/src/fbait
     fails=0
     run() { # user test
+        if [ -n "${NO_SYMLINKS:-}" ] && [[ $2 == copy_while_* || $2 == root_copy_of_a_users_setuid_program ]]; then
+            echo "SKIPPED ($1) $2: this filesystem can't hold the symlink or setuid bit it needs"; return; fi
         if out=$(cd / && timeout 300 runuser -u "$1" -- /t --ignored --exact "ops::attack::$2" --nocapture --test-threads=1 2>&1) && grep -q '1 passed' <<<"$out"; then
             echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
         { echo "$out" | grep -E "panicked|assertion|left:|right:"; echo "$out" | grep -E "op result|copy:|owners|offered|moved to|swaps:|copies:|merge with" | head -4; } | sed "s/^ */        /" | grep -v "^$" || true
