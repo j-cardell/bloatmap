@@ -1096,6 +1096,8 @@ impl App {
             self.pending_zoom = Some(i);
             let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
             self.request_layout(world, [0.0, 0.0, world[0], world[1]]);
+            // Going somewhere means you want it as it is now, not as it was at the last scan.
+            self.start_scan(path, (i != 0).then_some(i));
         } else if self.scan.is_none() {
             self.root = path.clone();
             self.filter = Filter::default();
