@@ -53,7 +53,8 @@ struct Dupes {
 #[derive(Clone, PartialEq)]
 enum MergeState { Pending, Merging, Merged(u64), Failed(String) }
 
-struct Scan { progress: Arc<Progress>, rx: Receiver<std::io::Result<Tree>>, started: Instant, target: Option<usize> }
+// `prev_root`: where to go back to if the scan is given up. `cancelled`: when Cancel was pressed.
+struct Scan { progress: Arc<Progress>, rx: Receiver<std::io::Result<Tree>>, started: Instant, target: Option<usize>, prev_root: PathBuf, cancelled: Option<Instant> }
 
 pub struct App {
     root: PathBuf,
@@ -98,6 +99,7 @@ pub struct App {
     file_count: usize,
     fs_line: String,
     fs_network: bool, // the scanned folder is on a network drive
+    places: Option<(Instant, Vec<(String, PathBuf)>)>, // the Places menu, refreshed every few seconds
     is_root: bool,
     confirm_root: bool,
     relaunch: Option<Receiver<std::io::Result<bool>>>,
@@ -198,7 +200,8 @@ fn places() -> Vec<(String, PathBuf)> {
         let Some((key, val)) = line.split_once('=') else { continue };
         let Some(kind) = key.trim().strip_prefix("XDG_").and_then(|k| k.strip_suffix("_DIR")) else { continue };
         let p = PathBuf::from(val.trim().trim_matches('"').replace("$HOME", &home.to_string_lossy()));
-        if p != home && p.is_dir() && kind != "TEMPLATES" && kind != "PUBLICSHARE" {
+        let dir = p.clone(); // on a share that isn't answering, list it anyway: opening it says what's wrong
+        if p != home && kind != "TEMPLATES" && kind != "PUBLICSHARE" && within(move || dir.is_dir()).unwrap_or(true) {
             let label = p.file_name().map_or_else(|| kind.to_string(), |n| n.to_string_lossy().into_owned());
             out.push((label, p));
         }
@@ -298,6 +301,20 @@ fn untilde(s: &str) -> PathBuf {
     }
 }
 
+/// Run a filesystem check off the window's thread and wait at most 300 ms. A network share that has
+/// gone away can block any call for minutes (forever on a hard mount): then this gives up with None
+/// and the stuck thread finishes whenever the share answers.
+fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static STUCK: AtomicUsize = AtomicUsize::new(0);
+    // shortcut: one count for every share, so a dead one also stops checks elsewhere until it answers; fine for now.
+    if STUCK.load(Relaxed) >= 8 { return None; } // don't pile up threads on a share that's gone for good
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    STUCK.fetch_add(1, Relaxed);
+    std::thread::spawn(move || { let r = f(); STUCK.fetch_sub(1, Relaxed); let _ = tx.send(r); });
+    rx.recv_timeout(Duration::from_millis(300)).ok()
+}
+
 /// Up to 8 subfolders completing what was typed ("~/Dow" -> "~/Downloads/").
 fn suggest(typed: &str) -> Vec<String> {
     let mut out = matching_dirs(typed);
@@ -316,10 +333,12 @@ fn complete(typed: &str) -> Option<String> {
 
 fn matching_dirs(typed: &str) -> Vec<String> {
     let (dir, prefix) = match typed.rfind('/') { Some(k) => (&typed[..=k], &typed[k + 1..]), None => return vec![] };
-    let Ok(rd) = std::fs::read_dir(untilde(dir)) else { return vec![] };
-    let mut out: Vec<String> = rd.flatten()
+    let path = untilde(dir);
+    let names = within(move || std::fs::read_dir(path).map(|rd| rd.flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()));
+    let Some(Ok(names)) = names else { return vec![] };
+    let mut out: Vec<String> = names.into_iter()
         .filter(|n| n.to_lowercase().starts_with(&prefix.to_lowercase()) && (prefix.starts_with('.') || !n.starts_with('.')))
         .map(|n| format!("{dir}{n}/")).collect();
     out.sort();
@@ -357,7 +376,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), fs_network: false, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -367,21 +386,30 @@ impl App {
 
     fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
         self.backups.clear();
-        if target.is_none() {
-            self.settings.last_folder = Some(path.clone());
-            let info = scan::fs_info(&path);
-            self.fs_network = info.as_ref().is_some_and(|i| scan::is_network(&i.0));
-            self.fs_line = match info {
-                Some((fstype, dev, opts)) if opts.is_empty() => format!("{fstype} · {dev}"),
-                Some((fstype, dev, opts)) => format!("{fstype} · {dev} · {opts}"),
-                None => "unknown filesystem".into(),
-            };
-        }
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
         let p = progress.clone();
         std::thread::spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
-        self.scan = Some(Scan { progress, rx, started: Instant::now(), target });
+        self.scan = Some(Scan { progress, rx, started: Instant::now(), target, prev_root: self.root.clone(), cancelled: None });
+    }
+
+    /// The filesystem line in the side panel, and the folder to open next time. Only once a scan has
+    /// worked: a share that died mid-scan isn't worth reopening at the next launch.
+    fn scanned_root(&mut self) {
+        let path = self.root.clone();
+        self.settings.last_folder = Some(path.clone());
+        {
+            let p = path.clone();
+            let info = within(move || scan::fs_info(&p));
+            // Not answering: treat it as a network share, so nothing else waits on it from the window.
+            self.fs_network = info.as_ref().is_none_or(|i| i.as_ref().is_some_and(|i| scan::is_network(&i.0)));
+            self.fs_line = match info {
+                Some(Some((fstype, dev, opts))) if opts.is_empty() => format!("{fstype} · {dev}"),
+                Some(Some((fstype, dev, opts))) => format!("{fstype} · {dev} · {opts}"),
+                Some(None) => "unknown filesystem".into(),
+                None => "filesystem not answering".into(),
+            };
+        }
     }
 
     fn finish_scan(&mut self, result: std::io::Result<Tree>, started: Instant, target: Option<usize>) {
@@ -392,7 +420,7 @@ impl App {
         match target {
             // `i` indexes `full` (callers map view indices to `full` first).
             Some(i) => { Arc::make_mut(&mut self.full).splice(i, t); }
-            None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); }
+            None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); self.scanned_root(); }
         }
         self.reclassify();
         self.show(self.filter);
@@ -907,7 +935,7 @@ impl App {
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     // Once per change of the text, not every frame: on a network share each look can be slow.
-                    if self.dest_check.0 != *dest { self.dest_check = (dest.clone(), untilde(dest.trim()).is_dir(), suggest(dest)); }
+                    if self.dest_check.0 != *dest { let d = untilde(dest.trim()); self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest)); }
                     for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
                     let ok = self.dest_check.1;
                     let to = untilde(dest.trim());
@@ -1098,8 +1126,13 @@ impl App {
     /// Places menu and the Go to folder box (Ctrl+L), with folder suggestions as you type.
     fn goto_bar(&mut self, ui: &mut egui::Ui) {
         let mut open = None;
+        // Every few seconds at most, not every frame: a desktop folder can sit on a share that has gone away.
+        if self.places.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
+            self.places = Some((Instant::now(), places()));
+        }
+        let list = self.places.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
         ui.menu_button("Places", |ui| {
-            for (name, p) in places() {
+            for (name, p) in list {
                 if ui.button(name).on_hover_text(p.display().to_string()).clicked() { open = Some(p); ui.close(); }
             }
         });
@@ -1223,10 +1256,12 @@ impl App {
 
     /// Show `path`: zoom to it if it's in the scan, otherwise scan it.
     fn open_path(&mut self, path: &Path) {
-        let path = match std::fs::canonicalize(path) {
-            Ok(p) if p.is_dir() => p,
-            Ok(p) => { self.toast(format!("{} isn't a folder", p.display())); return; }
-            Err(e) => { self.toast(format!("Can't open {}: {e}", path.display())); return; }
+        let p = path.to_path_buf();
+        let path = match within(move || std::fs::canonicalize(&p).map(|p| { let dir = p.is_dir(); (p, dir) })) {
+            Some(Ok((p, true))) => p,
+            Some(Ok((p, false))) => { self.toast(format!("{} isn't a folder", p.display())); return; }
+            Some(Err(e)) => { self.toast(format!("Can't open {}: {e}", path.display())); return; }
+            None => { self.toast(format!("{} isn't answering. If it's a network share, it may be down or unreachable.", path.display())); return; }
         };
         if self.scan.is_none() && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
             if !self.filter.is_all() { self.show(Filter::default()); } // the folder may be outside the filter
@@ -1237,10 +1272,10 @@ impl App {
             // Going somewhere means you want it as it is now, not as it was at the last scan.
             self.start_scan(path, (i != 0).then_some(i));
         } else if self.scan.is_none() {
-            self.root = path.clone();
+            self.start_scan(path.clone(), None); // before changing root: Cancel goes back to it
+            self.root = path;
             self.filter = Filter::default();
             self.focus = 0;
-            self.start_scan(path, None);
         }
     }
 
@@ -1365,6 +1400,7 @@ impl App {
     }
 
     fn scanning_screen(&mut self, ui: &mut egui::Ui) {
+        let mut cancel = false;
         let Some(s) = &self.scan else { return };
         let (files, bytes) = (s.progress.files.load(Relaxed), s.progress.bytes.load(Relaxed));
         let secs = s.started.elapsed().as_secs_f32();
@@ -1376,10 +1412,15 @@ impl App {
                 ui.label(egui::RichText::new(format!("Scanning {}", self.root.display())).size(20.0).strong());
                 ui.label(egui::RichText::new(format!("{files} files · {} · {secs:.1} s", human(bytes))).size(15.0).weak());
                 ui.add_space(8.0);
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { s.progress.cancel.store(true, Relaxed); }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancel = true; }
             });
         });
         ui.ctx().request_repaint_after(Duration::from_millis(50));
+        if cancel { self.cancel_scan(); }
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(s) = &mut self.scan { s.progress.cancel.store(true, Relaxed); s.cancelled.get_or_insert_with(Instant::now); }
     }
 }
 
@@ -1411,6 +1452,12 @@ impl eframe::App for App {
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
                 Ok(r) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(r, st, tg); }
+                // Stuck inside one call to a share that's gone: stop waiting, the thread ends when it answers.
+                Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) => {
+                    self.root = s.prev_root.clone();
+                    self.scan = None;
+                    self.toast("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down.".into());
+                }
                 Err(_) if s.target.is_none() => return self.scanning_screen(ui),
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(50)),
             }
@@ -1620,6 +1667,11 @@ impl eframe::App for App {
             if let Some(op) = &self.op {
                 ui.separator();
                 ui.horizontal(|ui| { ui.spinner(); ui.label(running(&op.done)); });
+            }
+            if self.scan.as_ref().is_some_and(|s| s.target.is_some()) {
+                ui.separator();
+                let cancel = ui.horizontal(|ui| { ui.spinner(); ui.label("Rescanning…"); ui.button("Cancel").clicked() }).inner;
+                if cancel { self.cancel_scan(); }
             }
             if let Some((msg, t, good)) = self.toast.clone() {
                 let undoable = good && self.undo.last().is_some_and(|(l, _)| *l == msg);
@@ -1838,6 +1890,14 @@ impl eframe::App for App {
             if home { self.zoom_to(0); }
         });
     }
+}
+
+#[test]
+fn within_gives_up_on_a_stuck_check() {
+    assert_eq!(within(|| 7), Some(7));
+    let t = Instant::now();
+    assert_eq!(within(|| std::thread::sleep(Duration::from_secs(3))), None);
+    assert!(t.elapsed() < Duration::from_secs(1), "waited for the stuck check");
 }
 
 #[test]
