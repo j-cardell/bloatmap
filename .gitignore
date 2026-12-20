@@ -1,2 +1,4 @@
 target/
 dist/
+/vm/*
+!/vm/README.md

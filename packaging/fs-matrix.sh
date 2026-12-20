@@ -1,20 +1,61 @@
 #!/usr/bin/env bash
 # Runs the file operation tests on real filesystems inside a throwaway Fedora VM (KVM + qemu), where
-# we're real root and can format and mount them: ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS and NFS.
+# we're real root and can format and mount them: ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS (v4.2 and v3)
+# and SMB. The network shares are served by the VM to itself over 127.0.0.1, so nothing leaves it.
 # Everyday operations run on each one as root and as a normal user; the attack suite runs on the
-# POSIX ones. Needs qemu-system-x86_64, /dev/kvm and xorriso. The image is cached in ~/.cache/bloatmap-vm.
+# POSIX ones. Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
 #   packaging/fs-matrix.sh
 set -euo pipefail
+# Everything the VM needs (plus kernel-modules-extra for its kernel). Changing this list rebuilds vm/fedora45-tools-*.qcow2.
+PKGS="dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux samba cifs-utils iproute-tc nftables"
 
 if [ "${1:-}" = inside ]; then # in the VM, as root
-    FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs}
-    dnf -y -q install dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux >/dev/null
+    FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb}
+    rpm -q $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null || dnf -y -q install $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice
     a=$(id -u alice)
+    # Client and server are the same machine here, so recent kernels skip the network for file data
+    # (NFS LOCALIO). A NAS never gets that shortcut: turn it off so data really goes over the wire.
+    modprobe nfs; echo N > /sys/module/nfs/parameters/localio_enabled 2>/dev/null || true
     mkdir -p /srv/nfs && chmod 1777 /srv/nfs
     echo "/srv/nfs 127.0.0.1(rw,sync,root_squash,no_subtree_check,fsid=1)" > /etc/exports
     # nfsdctl in recent nfs-utils can leave the server half started; bring it up the classic way.
     systemctl start nfs-server 2>/dev/null; rpc.nfsd 0; systemctl start rpcbind nfs-mountd; exportfs -ra; rpc.nfsd 8 2>/dev/null
+    # SMB: a share with its own account, mounted like a desktop mounts one (files show as the user's).
+    mkdir -p /srv/smb && chmod 1777 /srv/smb && chcon -t samba_share_t /srv/smb
+    printf '[global]\n  server min protocol = SMB3\n[t]\n  path = /srv/smb\n  writable = yes\n  valid users = smbu\n' > /etc/samba/smb.conf
+    id smbu >/dev/null 2>&1 || useradd -M -s /sbin/nologin smbu
+    printf 'smbtest1\nsmbtest1\n' | smbpasswd -s -a smbu >/dev/null; systemctl restart smb
+    if [ -n "${FLAKY:-}" ]; then
+        # Share traffic goes over loopback (ssh doesn't): make it slow and lossy, and get ready to cut it off.
+        modprobe sch_netem
+        tc qdisc add dev lo root netem delay 30ms 10ms loss 1% rate 40mbit
+        nft add table inet flaky; nft add chain inet flaky in '{ type filter hook input priority 0 ; }'
+        head -c 100M /dev/urandom > /var/tmp/src.bin; chmod 644 /var/tmp/src.bin
+        echo "share traffic: $(tc qdisc show dev lo | grep -o 'delay.*')"
+    fi
+    net_mount() { # fs [extra mount options]
+        case $1 in
+            nfs) mount -t nfs -o vers=4.2${2:+,$2} 127.0.0.1:/srv/nfs $m ;; nfs3) mount -t nfs -o vers=3${2:+,$2} 127.0.0.1:/srv/nfs $m ;;
+            smb) mount -t cifs -o username=smbu,password=smbtest1,uid=$a,gid=$a${2:+,$2} //127.0.0.1/t $m ;;
+        esac
+    }
+    # Copy 100 MB onto the share and cut it off a few seconds in. Hard mounts wait out a 20 s outage and
+    # must finish; soft mounts give up, and then nothing may be left under the real name.
+    outage() { # fs hard|soft
+        local port=2049 log=/tmp/outage-$1-$2.log out=$m/outage-$1-$2; [ $1 = smb ] && port=445
+        umount $m; net_mount $1 $([ $2 = hard ] && echo hard || { [ $1 = smb ] && echo soft,echo_interval=2 || echo soft,timeo=20,retrans=1; })
+        runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back
+        (cd / && runuser -u alice -- env BM_SRC=/var/tmp/src.bin BM_DEST=$out BM_FAILED=/tmp/failed BM_BACK=/tmp/back BM_EXPECT=$([ $2 = hard ] && echo ok) \
+            timeout 900 /t --ignored --exact ops::attack::copy_through_a_share_outage --nocapture --test-threads=1 > $log 2>&1 && echo 0 > $log.rc || echo 1 > $log.rc) &
+        for _ in $(seq 200); do [ -n "$(find $out -name '.bloatmap-part-*' -size +1M 2>/dev/null)" ] && break; sleep 0.1; done # cut off mid-copy, not before or after
+        nft add rule inet flaky in iif lo tcp dport $port drop; nft add rule inet flaky in iif lo tcp sport $port drop
+        if [ $2 = hard ]; then sleep 20; else for _ in $(seq 300); do [ -e /tmp/failed ] && break; sleep 1; done; fi
+        nft flush chain inet flaky in; touch /tmp/back; wait
+        if [ "$(cat $log.rc)" = 0 ] && grep -q '1 passed' $log; then echo "  ok      $2 mount, share cut off mid-copy"
+        else echo "  BROKEN  $2 mount, share cut off mid-copy"; fails=$((fails+1)); fi
+        grep -oE 'copy ended.*|assert.*|panicked.*' $log | sed 's/^/            /' || true
+    }
     fails=0
     mkfs() { # fs image
         case $1 in
@@ -25,8 +66,8 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     }
     for fs in $FS; do
         m=/fs/$fs; mkdir -p $m
-        if [ $fs = nfs ]; then
-            timeout 60 mount -t nfs -o vers=4.2 127.0.0.1:/srv/nfs $m || { echo "== nfs: couldn't mount (test setup problem)"; fails=$((fails+1)); continue; }
+        if [ $fs = nfs ] || [ $fs = nfs3 ] || [ $fs = smb ]; then
+            net_mount $fs || { echo "== $fs: couldn't mount (test setup problem)"; fails=$((fails+1)); continue; }
         else
             truncate -s 512M /var/tmp/$fs.img; mkfs $fs /var/tmp/$fs.img
             case $fs in # like a desktop (udisks) mounts a stick
@@ -38,8 +79,8 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         fi
         echo "== $fs ($(findmnt -no FSTYPE,OPTIONS $m | cut -c1-70))"
         for u in root alice; do # the whole normal test suite with its files on this filesystem (it needs hardlinks and symlinks)
-            case $fs in vfat|exfat|nfs) continue ;; esac
-            d=$m/$u-suite; runuser -u $u -- mkdir -p $d
+            case $fs in vfat|exfat|nfs|nfs3|smb) continue ;; esac
+            d=$m/$u-suite-$fs; runuser -u $u -- mkdir -p $d # per filesystem: NFS v4.2 and v3 share one export
             if out=$(cd / && timeout 600 runuser -u $u -- env BM_TESTDIR=$d HOME=$(eval echo ~$u) /t --test-threads=1 2>&1); then
                 echo "  ok      test suite as $u: $(grep -o '[0-9]* passed' <<<"$out")"
             else echo "  BROKEN  test suite as $u"; fails=$((fails+1)); grep -E 'panicked|^---- |assert' <<<"$out" | head -8 | sed 's/^ */            /'; fi
@@ -63,7 +104,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             umount /live /rofstab /bind; sed -i '\#^'"$dev"' /\(live\|rofstab\) #d' /etc/fstab
         fi
         for u in root alice; do
-            d=$m/$u-area; runuser -u $u -- mkdir -p $d
+            d=$m/$u-area-$fs; runuser -u $u -- mkdir -p $d
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_DIR=$d BM_OTHER=/tmp/other-$u-$fs HOME=$(eval echo ~$u) \
                     /t --ignored --exact ops::attack::everyday_operations_on_this_drive --nocapture --test-threads=1 2>&1) \
                && grep -q '1 passed' <<<"$out"; then echo "  ok      everyday operations as $u"; else echo "  BROKEN  everyday operations as $u"; fails=$((fails+1)); fi
@@ -73,6 +114,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
                && grep -q '1 passed' <<<"$out"; then echo "  ok      duplicates and frees as $u"; else echo "  BROKEN  duplicates and frees as $u"; fails=$((fails+1)); fi
             grep -E '^    (merge|frees|scanned|4 GiB)|assert|panicked' <<<"$out" | sed 's/^ */            /' || true
         done
+        if [ -n "${FLAKY:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard; outage $fs soft; fi
         umount $m
     done
     for fs in $FS; do # the attack suite
@@ -90,7 +132,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
 fi
 
 cd "$(dirname "$0")/.."
-cache=${XDG_CACHE_HOME:-$HOME/.cache}/bloatmap-vm
+cache=$PWD/vm # absolute: the overlay in a temp folder refers to it
 img=$cache/fedora45.qcow2
 if [ ! -f "$img" ]; then
     mkdir -p "$cache"
@@ -102,9 +144,10 @@ bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n '
 
 w=$(mktemp -d); qpid=
 trap '[ -n "$qpid" ] && kill $qpid 2>/dev/null; rm -rf "$w"' EXIT
-FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs} # or pick some: FS="nfs xfs" packaging/fs-matrix.sh
+FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb} # or pick some: FS="nfs smb" packaging/fs-matrix.sh
 ssh-keygen -q -t ed25519 -N '' -f "$w/key"
-cat > "$w/user-data" <<EOC
+boot() { # base image: start a throwaway overlay of it and wait for ssh
+    cat > "$w/user-data" <<EOC
 #cloud-config
 users:
   - name: tester
@@ -112,20 +155,39 @@ users:
     sudo: ALL=(ALL) NOPASSWD:ALL
     ssh_authorized_keys: [$(cat "$w/key.pub")]
 EOC
-printf 'instance-id: bloatmap-fs\nlocal-hostname: bloatmap-fs\n' > "$w/meta-data"
-xorriso -as mkisofs -quiet -o "$w/seed.iso" -V cidata -J -r "$w/user-data" "$w/meta-data"
-qemu-img create -q -f qcow2 -F qcow2 -b "$img" "$w/disk.qcow2" 20G # changes go here; the image stays clean
-port=$((20000 + RANDOM % 20000))
-qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 -display none -serial "file:$w/console.log" \
-    -drive "file=$w/disk.qcow2,if=virtio" -drive "file=$w/seed.iso,media=cdrom" \
-    -nic "user,model=virtio,hostfwd=tcp:127.0.0.1:$port-:22" </dev/null &
-qpid=$!
-ssh=(ssh -q -p "$port" -i "$w/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 tester@127.0.0.1)
-for i in $(seq 60); do "${ssh[@]}" true 2>/dev/null && break; sleep 3; done
-"${ssh[@]}" true || { echo "VM didn't come up; console log:"; tail -20 "$w/console.log"; exit 1; }
+    # A new instance id every boot, so cloud-init sets up the user and key again on a prepared image.
+    printf 'instance-id: bloatmap-fs-%s\nlocal-hostname: bloatmap-fs\n' "$RANDOM$RANDOM" > "$w/meta-data"
+    rm -f "$w/seed.iso" "$w/disk.qcow2"
+    xorriso -as mkisofs -quiet -o "$w/seed.iso" -V cidata -J -r "$w/user-data" "$w/meta-data"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$1" "$w/disk.qcow2" 20G # changes go here; the image stays clean
+    port=$((20000 + RANDOM % 20000))
+    qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 -display none -serial "file:$w/console.log" \
+        -drive "file=$w/disk.qcow2,if=virtio" -drive "file=$w/seed.iso,media=cdrom" \
+        -nic "user,model=virtio,hostfwd=tcp:127.0.0.1:$port-:22" </dev/null &
+    qpid=$!
+    ssh=(ssh -q -p "$port" -i "$w/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 tester@127.0.0.1)
+    for i in $(seq 60); do "${ssh[@]}" true 2>/dev/null && break; sleep 3; done
+    "${ssh[@]}" true || { echo "VM didn't come up; console log:"; tail -20 "$w/console.log"; exit 1; }
+}
+
+# The tools are installed once into a copy of the image, then every run boots that copy: no downloads,
+# and the same package versions each time.
+tools=$cache/fedora45-tools-$(echo "$PKGS" | sha256sum | cut -c1-8).qcow2
+if [ ! -f "$tools" ]; then
+    echo "Installing the test tools into vm/$(basename "$tools") (first run only)"
+    boot "$img"
+    "${ssh[@]}" "sudo dnf -y -q install $PKGS \"kernel-modules-extra-\$(uname -r)\" >/dev/null && sudo dnf clean all >/dev/null"
+    "${ssh[@]}" "sudo poweroff" || true
+    for i in $(seq 60); do kill -0 $qpid 2>/dev/null || break; sleep 2; done
+    if kill -0 $qpid 2>/dev/null; then echo "the VM didn't shut down; not saving the prepared image"; exit 1; fi
+    qpid=
+    qemu-img convert -O qcow2 "$w/disk.qcow2" "$tools.part" && mv "$tools.part" "$tools"
+    for f in "$cache"/fedora45-tools-*.qcow2; do [ "$f" = "$tools" ] || rm -f "$f"; done # older package lists
+fi
+boot "$tools"
 "${ssh[@]}" "sudo tee /t >/dev/null && sudo chmod 755 /t" < "$bin"
 "${ssh[@]}" "sudo tee /attack.sh >/dev/null" < packaging/attack.sh
 "${ssh[@]}" "sudo tee /fs-matrix.sh >/dev/null" < packaging/fs-matrix.sh
 echo "VM: $("${ssh[@]}" 'uname -r; grep PRETTY /etc/os-release' | tr '\n' ' ')"
-"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo FS='$FS' bash /fs-matrix.sh inside" || {
+"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo FS='$FS' FLAKY='${FLAKY:-}' bash /fs-matrix.sh inside" || {
     r=$?; echo "-- VM console, last lines:"; tail -25 "$w/console.log"; exit $r; }

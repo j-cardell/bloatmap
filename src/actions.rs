@@ -118,14 +118,15 @@ fn uri_escapes_spaces_and_unicode() {
 /// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
 /// Run one file operation as root, after pkexec asks for a password (every time: pkexec doesn't
 /// remember it). Ok(false) if the password dialog was dismissed.
-pub fn as_root(op: &crate::ops::AsRoot) -> Result<bool, crate::ops::Fail> {
+/// One password for all of `ops`, run in order. Ok(false): the password dialog was dismissed.
+pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
     let fail = |msg: String, partial| crate::ops::Fail { msg, partial, denied: false };
     let mut c = Command::new("pkexec");
     match APPIMAGE.get() {
         Some(a) => { c.args(["env", "APPIMAGE_EXTRACT_AND_RUN=1"]).arg(a); } // see relaunch_as_root
         None => { c.arg(std::env::current_exe().map_err(|e| fail(e.to_string(), false))?); }
     }
-    let out = c.args(op.args()).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
+    let out = c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
     let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
     match out.status.code() {
         Some(0) => Ok(true),

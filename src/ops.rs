@@ -13,11 +13,15 @@ use std::path::{Path, PathBuf};
 pub struct Change { pub removed: Vec<PathBuf>, pub added: Vec<PathBuf> }
 
 #[derive(Debug)]
-pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf } }
+pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf }, Batch(Vec<Undo>) }
 
 impl Undo {
     pub fn paths(&self) -> Vec<PathBuf> {
-        match self { Undo::Restore { item, .. } => vec![item.clone()], Undo::MoveBack { now, was } => vec![now.clone(), was.clone()] }
+        match self {
+            Undo::Restore { item, .. } => vec![item.clone()],
+            Undo::MoveBack { now, was } => vec![now.clone(), was.clone()],
+            Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
+        }
     }
 }
 
@@ -143,14 +147,20 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
+/// Copied under a hidden name and renamed once complete, so a crash or a kill never leaves a
+/// half-written file under the real name, where it would pass for the finished copy.
 fn copy_new(from: &Path, to: &Path) -> Result<()> {
-    if let Err(e) = copy_all(from, to) {
-        let created = std::fs::symlink_metadata(to).is_ok();
-        if e.kind() == ErrorKind::AlreadyExists && !created { return Err(e.into()); }
-        return match remove(to) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Only "not found" means it isn't there: a share that has dropped answers every question with an error.
+    let exists = |p: &Path| std::fs::symlink_metadata(p).map_or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }, |_| Ok(true));
+    if exists(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
+    let tmp = to.with_file_name(format!(".bloatmap-part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if exists(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
+    if let Err(e) = copy_all(from, &tmp).and_then(|()| rename_noreplace(&tmp, to)) {
+        return match remove(&tmp) {
             Ok(()) => Err(e.into()),
-            Err(_) if !created => Err(e.into()),
-            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", to.display()))),
+            Err(_) if exists(&tmp).is_ok_and(|x| !x) => Err(e.into()),
+            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", tmp.display()))),
         };
     }
     Ok(())
@@ -266,6 +276,17 @@ pub fn undo(u: Undo) -> Result<Change> {
             Ok(Change { removed: vec![item], added: vec![dest] })
         }
         Undo::MoveBack { now, was } => { not_backup(&now)?; not_backup(&was)?; move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
+        // Newest first. Stops at the first failure; anything already put back makes it partial.
+        Undo::Batch(us) => {
+            let mut all = Change { removed: vec![], added: vec![] };
+            for u in us.into_iter().rev() {
+                match undo(u) {
+                    Ok(c) => { all.removed.extend(c.removed); all.added.extend(c.added); }
+                    Err(e) => return Err(Fail { partial: e.partial || !all.removed.is_empty() || !all.added.is_empty(), ..e }),
+                }
+            }
+            Ok(all)
+        }
     }
 }
 
@@ -378,6 +399,7 @@ fn trash_rename_move_copy_and_undo() {
     assert_eq!(std::fs::read(t.join("dir/sub/f")).unwrap(), vec![7u8; 300_000]);
     assert_eq!(std::fs::read_link(t.join("dir/link")).unwrap(), Path::new("sub/f"));
     assert!(copy_into(&work.join("dir"), &t).unwrap_err().msg.contains("exists"));
+    assert!(std::fs::read_dir(&t).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("bloatmap-part")), "no temp left behind");
     assert!(copy_into(&work.join("dir"), &work.join("dir/sub")).is_err());
     assert!(move_into(&work.join("dir"), &work.join("dir/sub")).is_err());
     assert!(work.join("dir/sub/f").is_file(), "failed ops leave the original alone");
@@ -431,6 +453,23 @@ impl AsRoot {
         })
     }
 
+    /// Several operations after one password: `--as-root delete A --as-root move B D …`.
+    pub fn parse_all(a: &[OsString]) -> Option<Vec<AsRoot>> {
+        let mut out = vec![];
+        let mut rest = a;
+        while !rest.is_empty() {
+            let n = if rest.get(1)? == "delete" { 3 } else { 4 };
+            out.push(AsRoot::parse(rest.get(..n)?)?);
+            rest = &rest[n..];
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// In order, stopping at the first failure; any earlier success makes it partial.
+    pub fn run_all(list: &[AsRoot]) -> Result<()> {
+        list.iter().enumerate().try_for_each(|(k, op)| op.run().map(|_| ()).map_err(|e| Fail { partial: e.partial || k > 0, ..e }))
+    }
+
     pub fn run(&self) -> Result<Change> {
         match self {
             AsRoot::Delete(p) => delete(p),
@@ -459,6 +498,11 @@ fn as_root_args_round_trip() {
     }
     assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
     assert!(AsRoot::parse(&["--as-root".into(), "delete".into(), "/etc".into(), "extra".into()]).is_none());
+    let ops = [AsRoot::Delete("/a".into()), AsRoot::Move("/b".into(), "/d".into()), AsRoot::Delete("--as-root".into())];
+    let args: Vec<OsString> = ops.iter().flat_map(AsRoot::args).collect();
+    assert_eq!(format!("{:?}", AsRoot::parse_all(&args)), format!("{:?}", Some(ops)));
+    assert!(AsRoot::parse_all(&args[..args.len() - 1]).is_none(), "a cut-off list is refused whole");
+    assert!(AsRoot::parse_all(&[]).is_none());
 }
 
 #[cfg(test)]
