@@ -1,7 +1,7 @@
 //! Safe, read-only actions: open, reveal in the file manager, terminal here. Nothing here changes files.
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 /// The .AppImage file this copy was started from, if any (set once in main).
@@ -116,6 +116,25 @@ fn uri_escapes_spaces_and_unicode() {
 /// Start a second bloatmap as root on `path` through pkexec (the desktop's password dialog).
 /// pkexec clears the environment, so pass what a Wayland app needs to reach this session.
 /// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
+/// Run one file operation as root, after pkexec asks for a password (every time: pkexec doesn't
+/// remember it). Ok(false) if the password dialog was dismissed.
+pub fn as_root(op: &crate::ops::AsRoot) -> Result<bool, crate::ops::Fail> {
+    let fail = |msg: String, partial| crate::ops::Fail { msg, partial, denied: false };
+    let mut c = Command::new("pkexec");
+    match APPIMAGE.get() {
+        Some(a) => { c.args(["env", "APPIMAGE_EXTRACT_AND_RUN=1"]).arg(a); } // see relaunch_as_root
+        None => { c.arg(std::env::current_exe().map_err(|e| fail(e.to_string(), false))?); }
+    }
+    let out = c.args(op.args()).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
+    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(126 | 127) => Ok(false),
+        Some(2) => Err(fail(msg, false)),
+        _ => Err(fail(if msg.is_empty() { "the operation as root stopped unexpectedly".into() } else { msg }, true)),
+    }
+}
+
 pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
     // From an AppImage, run the .AppImage file itself: its private mount is unreadable to root.
     let (exe, appimage) = match APPIMAGE.get() {

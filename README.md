@@ -21,6 +21,8 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Open in your file manager or terminal.** Works with most file managers and a long list of terminals (ghostty, kitty, alacritty, foot, wezterm, GNOME Terminal, Konsole, and others). Set `$TERMINAL` if yours isn't picked up.
 - **Follows your system theme.** Dark or light from the desktop, plus colors from KDE, GTK (Adwaita, matugen, pywal and similar) or Kvantum. It updates live if your theme changes.
 - **Preferences.** Theme (follow the system, dark or light), interface size, GB or GiB, whether it opens your home folder or the last one, folder names on the map, zoom animation, and whether to ask before trashing. Saved in `~/.config/bloatmap/settings.conf`.
+- **Other users' files.** If your own permissions aren't enough to rename, move, copy or delete something, it asks for your password (through polkit) for that one action, every time. Those can't be undone with Ctrl+Z, and they can't go to your trash, since root's files don't belong there.
+- **Drive aware.** Copying a file of 4 GiB or more to a FAT drive (most USB sticks) is stopped before it starts, with a hint to use exFAT. Network shares (NFS, SMB, sshfs and similar) are marked in Places, and a note says when you're scanning one.
 - **Rescan as root.** If you want to see the whole system, it can relaunch itself as root through your desktop's password prompt. It warns you first and the top bar turns red so you always know.
 
 ![Filtering to games](docs/filter.png)
@@ -28,8 +30,6 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 ![Right-click menu](docs/menu.png)
 
 ## What it doesn't do yet
-
-Changing files that belong to another user (or root) isn't supported yet. Those actions are greyed out or fail with a clear message. A password prompt for them, through polkit, is planned.
 
 No multi-select yet, so actions work on one item at a time.
 

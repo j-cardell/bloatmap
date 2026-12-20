@@ -298,6 +298,17 @@ fn features_degrade_honestly() {
     let f = crate::frees::compute(&tree, 0, &Default::default()).unwrap();
     println!("    frees: {f:?}");
     assert!(f.frees + f.shared + f.linked + f.unchecked <= tree.nodes[0].size.max(2 * data.len() as u64), "claims more than exists: {f:?}");
+    // A 4 GiB file (sparse, so it's free) in a folder: FAT can't hold it, and that's said before anything is copied.
+    let src = std::env::temp_dir().join(format!("bm-big-{}", std::process::id()));
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::File::create(src.join("sub/disk.img")).unwrap().set_len(1 << 32).unwrap();
+    if rustix::fs::statfs(&t).unwrap().f_type as i64 == 0x4d44 { // elsewhere it would really copy 4 GB
+        let r = copy_into(&src, &t);
+        println!("    4 GiB file: {}", r.as_ref().map_or_else(|e| format!("refused: {}", e.msg), |_| "copied".into()));
+        assert!(r.is_err() && !exists(t.join(src.file_name().unwrap()).to_str().unwrap()), "FAT took a 4 GiB file, or left a partial copy");
+        assert!(move_into(&src, &t).is_err() && exists(src.join("sub/disk.img").to_str().unwrap()));
+    }
+    std::fs::remove_dir_all(&src).unwrap();
     std::fs::remove_dir_all(&t).unwrap();
 }
 
@@ -363,4 +374,36 @@ fn btrfs_snapshots_are_locked() {
     let (_, u) = rename(&live.join("data"), "data2").map_err(|e| e.msg).expect("the live system must stay editable");
     undo(u).map_err(|e| e.msg).unwrap();
     println!("    writable snapshot mounted from fstab (a rolled-back system): editable");
+}
+
+/// What `bloatmap --as-root …` does after the password: root runs the same checked operations, so a
+/// request built by hand can't reach what the window itself would refuse.
+#[test] #[ignore]
+fn password_operations_keep_every_check() {
+    let run = |args: &[&str]| {
+        let a: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let r = AsRoot::parse(&a).ok_or_else(|| fail("not an operation")).and_then(|op| op.run().map(|_| ()));
+        show(&r);
+        r
+    };
+    for (what, args) in [
+        ("delete a folder with a drive mounted inside", &["--as-root", "delete", "/data/victim"][..]),
+        ("delete a bind mount", &["--as-root", "delete", "/data/bindview"]),
+        ("move a mount point", &["--as-root", "move", "/mnt/small", "/data/rootdest"]),
+        ("delete inside a backup", &["--as-root", "delete", "/data/bk/borg/data/0"]),
+        ("copy into a backup", &["--as-root", "copy", "/data/plain", "/data/bk/restic/data"]),
+        ("rename with a slash", &["--as-root", "rename", "/data/plain", "../../etc/x"]),
+        ("move onto an existing file", &["--as-root", "move", "/data/plain", "/data/alice/docs/.."]),
+        ("an unknown operation", &["--as-root", "chmod", "/etc/shadow"]),
+        ("an extra argument", &["--as-root", "delete", "/data/plain", "/etc"]),
+    ] {
+        assert!(run(args).is_err(), "{what} went through");
+    }
+    assert!(exists("/data/victim/mnt/precious") && exists("/data/src/precious") && exists("/data/bk/borg/data/0") && exists("/data/plain"));
+    // And it does do the job: a root-only file in a root-only folder.
+    std::fs::create_dir_all("/data/rootonly").unwrap();
+    std::fs::write("/data/rootonly/f", "x").unwrap();
+    run(&["--as-root", "rename", "/data/rootonly/f", "g"]).unwrap();
+    run(&["--as-root", "delete", "/data/rootonly/g"]).unwrap();
+    assert!(!exists("/data/rootonly/f") && !exists("/data/rootonly/g"));
 }

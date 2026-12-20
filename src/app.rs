@@ -97,6 +97,7 @@ pub struct App {
     skipped: [usize; 3],
     file_count: usize,
     fs_line: String,
+    fs_network: bool, // the scanned folder is on a network drive
     is_root: bool,
     confirm_root: bool,
     relaunch: Option<Receiver<std::io::Result<bool>>>,
@@ -150,11 +151,15 @@ fn places() -> Vec<(String, PathBuf)> {
         }
     }
     out.push(("Whole system  /".into(), "/".into()));
-    for line in std::fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
-        let Some(m) = line.split(' ').nth(1) else { continue };
-        let m = m.replace("\\040", " ");
-        if ["/run/media/", "/media/", "/mnt/"].iter().any(|p| m.starts_with(p)) {
-            out.push((format!("Drive  {}", Path::new(&m).file_name().unwrap_or_default().to_string_lossy()), m.into()));
+    // An automount (autofs) only shows its real type once mounted, and then it's listed twice: ask fstab, show once.
+    let fields = |text: String| text.lines().filter_map(|l| { let mut f = l.split_whitespace().skip(1); Some((f.next()?.replace("\\040", " "), f.next()?.to_string())) }).collect::<Vec<_>>();
+    let fstab = fields(std::fs::read_to_string("/etc/fstab").unwrap_or_default());
+    let mut seen = std::collections::HashSet::new();
+    for (m, fstype) in fields(std::fs::read_to_string("/proc/self/mounts").unwrap_or_default()) {
+        if ["/run/media/", "/media/", "/mnt/"].iter().any(|p| m.starts_with(p)) && seen.insert(m.clone()) {
+            let fstype = if fstype == "autofs" { fstab.iter().find(|f| f.0 == m).map_or(fstype, |f| f.1.clone()) } else { fstype };
+            let kind = if scan::is_network(&fstype) { "Network" } else { "Drive" };
+            out.push((format!("{kind}  {}", Path::new(&m).file_name().unwrap_or_default().to_string_lossy()), m.into()));
         }
     }
     out
@@ -219,7 +224,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backup_cache: Default::default(),
+            fs_line: String::new(), fs_network: false, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backup_cache: Default::default(),
         };
         app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
@@ -230,7 +235,9 @@ impl App {
         self.backup_cache.clear();
         if target.is_none() {
             self.settings.last_folder = Some(path.clone());
-            self.fs_line = match scan::fs_info(&path) {
+            let info = scan::fs_info(&path);
+            self.fs_network = info.as_ref().is_some_and(|i| scan::is_network(&i.0));
+            self.fs_line = match info {
                 Some((fstype, dev, opts)) if opts.is_empty() => format!("{fstype} · {dev}"),
                 Some((fstype, dev, opts)) => format!("{fstype} · {dev} · {opts}"),
                 None => "unknown filesystem".into(),
@@ -520,7 +527,7 @@ impl App {
         let r = match op.rx.try_recv() {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint_after(Duration::from_millis(50)); return; }
-            Err(_) => Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true }),
+            Err(_) => Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true, denied: false }),
         };
         let op = self.op.take().unwrap();
         match r {
@@ -540,8 +547,26 @@ impl App {
     fn trash_path(&mut self, path: PathBuf) {
         if self.busy() { return; }
         let n = disp(&path);
+        // Not retried as root: root's trash is no use to you, and yours can't hold root's files.
         self.run_op(format!("Moved “{n}” to the trash"), format!("Couldn't trash “{n}”"), vec![path.clone()],
-            move || ops::trash(&path).map(|(c, u)| (c, Some(u))));
+            move || ops::trash(&path).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
+                ops::Fail { msg: "you don't have permission to move it, so it can't go to your trash. Delete permanently asks for your password instead".into(), ..e }
+            } else { e }));
+    }
+
+    /// Run `f` as you; if file permissions stop it before anything changed, ask for the password and run `op` as root.
+    /// Done as root, it can't be undone with Ctrl+Z (that would need the password again).
+    fn or_root(&self, op: ops::AsRoot, f: impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static)
+        -> impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static {
+        let is_root = self.is_root;
+        move || match f() {
+            Err(e) if e.denied && !is_root => match actions::as_root(&op) {
+                Ok(true) => Ok((op.change(), None)),
+                Ok(false) => Err(ops::Fail { msg: "not authenticated".into(), ..e }),
+                Err(e) => Err(e),
+            },
+            r => r,
+        }
     }
 
     /// Whether `p` is in a backup or snapshot (cached: it takes a few system calls per folder above it).
@@ -571,7 +596,7 @@ impl App {
     }
 
     fn ask_delete(&mut self, i: usize) {
-        if self.busy() || !self.editable(i) || (!self.is_root && self.tree.nodes[i].flags & FOREIGN != 0) { return; }
+        if self.busy() || !self.editable(i) { return; }
         if self.backup_blocks(&self.tree.path(i)) { return; }
         self.ask = Some(Ask::Delete { path: self.tree.path(i), size: self.tree.nodes[i].size });
     }
@@ -585,22 +610,27 @@ impl App {
             Ask::Trash { path } => self.trash_path(path),
             Ask::Rename { path, name } => {
                 let n = disp(&path);
-                self.run_op(format!("Renamed “{n}” to “{name}”"), format!("Couldn't rename “{n}”"), vec![path.clone()],
-                    move || ops::rename(&path, &name).map(|(c, u)| (c, Some(u))));
+                let (involved, done) = (vec![path.clone()], format!("Renamed “{n}” to “{name}”"));
+                let f = self.or_root(ops::AsRoot::Rename(path.clone(), name.clone()), move || ops::rename(&path, &name).map(|(c, u)| (c, Some(u))));
+                self.run_op(done, format!("Couldn't rename “{n}”"), involved, f);
             }
             Ask::Move { path, dest, copy } => {
                 let dir = untilde(dest.trim());
                 let (n, d) = (disp(&path), tilde(&dir));
                 let involved = vec![path.clone(), dir.join(path.file_name().unwrap_or_default())];
                 if copy {
-                    self.run_op(format!("Copied “{n}” to {d}"), format!("Couldn't copy “{n}”"), involved, move || ops::copy_into(&path, &dir).map(|c| (c, None)));
+                    let f = self.or_root(ops::AsRoot::Copy(path.clone(), dir.clone()), move || ops::copy_into(&path, &dir).map(|c| (c, None)));
+                    self.run_op(format!("Copied “{n}” to {d}"), format!("Couldn't copy “{n}”"), involved, f);
                 } else {
-                    self.run_op(format!("Moved “{n}” to {d}"), format!("Couldn't move “{n}”"), involved, move || ops::move_into(&path, &dir).map(|(c, u)| (c, Some(u))));
+                    let f = self.or_root(ops::AsRoot::Move(path.clone(), dir.clone()), move || ops::move_into(&path, &dir).map(|(c, u)| (c, Some(u))));
+                    self.run_op(format!("Moved “{n}” to {d}"), format!("Couldn't move “{n}”"), involved, f);
                 }
             }
             Ask::Delete { path, .. } => {
                 let n = disp(&path);
-                self.run_op(format!("Deleted “{n}”"), format!("Couldn't delete “{n}”"), vec![path.clone()], move || ops::delete(&path).map(|c| (c, None)));
+                let involved = vec![path.clone()];
+                let f = self.or_root(ops::AsRoot::Delete(path.clone()), move || ops::delete(&path).map(|c| (c, None)));
+                self.run_op(format!("Deleted “{n}”"), format!("Couldn't delete “{n}”"), involved, f);
             }
         }
     }
@@ -735,6 +765,8 @@ impl App {
 
     /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
     fn frees_line(&mut self, ui: &mut egui::Ui, i: usize) {
+        // Inside a backup that can't be changed right now, "deleting frees…" is no help.
+        if let Some(f) = self.backup(&self.tree.path(i)) && (f.tier == Tier::Locked || (f.tier == Tier::Guarded && backups::unlocked().is_none_or(|(r, _)| r != f.root))) { return; }
         let key = (self.tree_version, i);
         if !self.frees.iter().any(|f| f.key == key) {
             if self.frees.len() >= 2 { let old = self.frees.remove(0); old.job.cancel.store(true, Relaxed); }
@@ -1085,8 +1117,9 @@ impl App {
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent, copy: true }); ui.close(); }
             if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_item(i); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
-            let del = ui.add_enabled(en && !foreign, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
-                .on_disabled_hover_text(if foreign { "Something in here belongs to another user. Changing other users' files needs a password, which bloatmap can't ask for yet." } else { "Wait for the current operation to finish." });
+            let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
+                .on_disabled_hover_text("Wait for the current operation to finish.");
+            let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
             if del.clicked() { self.ask_delete(i); ui.close(); }
         }
         if let Some((item, info)) = crate::trash::item(&path) {
@@ -1275,6 +1308,9 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
             }
             ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
+            if self.fs_network {
+                ui.colored_label(Color32::from_rgb(242, 193, 78), egui::RichText::new("Network drive: scans and changes go over the network, so they can be slow. Sizes are what the server reports.").size(11.5));
+            }
             if !self.tree.nodes.is_empty() && let Some(f) = self.backup(&self.tree.path(self.focus)) && f.tier != Tier::Hint {
                 self.backup_banner(ui, &f);
             }
@@ -1484,7 +1520,7 @@ impl eframe::App for App {
                 let mut card = format!("{}\n{}  ·  {}\n{:.1}% of folder  ·  {:.2}% of total", self.rel_path(leaf), human(n.size),
                     if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
                     100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
-                if n.flags & FOREIGN != 0 { card += "\n🔒 owned by another user — changes will ask for a password"; }
+                if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
                 match self.backup(&t.path(leaf)) {
                     Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
                     Some(f) if f.tier == Tier::Guarded && backups::unlocked().is_some_and(|(r, _)| r == f.root) => card += &format!("\nIn {}: changes unlocked", f.what),
