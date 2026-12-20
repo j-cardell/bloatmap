@@ -17,6 +17,7 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **What deleting would really free.** Right-click anything and it checks whether the space is shared with snapshots, reflinked copies or hardlinks elsewhere. On btrfs that number can be very different from the file size.
 - **Duplicate finder.** Finds identical files and, on btrfs, XFS or bcachefs, can merge them so they share the same blocks on disk. Nothing gets deleted and every file stays where it is. The kernel checks the contents match before it merges anything.
 - **File actions.** Rename, move, copy, move to trash or delete permanently, right from the map. Trash, rename and move can be undone (Ctrl+Z). Copies on btrfs or XFS are reflinks, so they're instant and take no extra space. Moving to another drive copies first and only removes the original once the copy is done. The map updates in place, no rescan.
+- **Pick several at once.** Ctrl+click items on the map or in the folder list, or Shift+click a range in the list, then move, copy, trash or delete them together. One question covers all of them, one password covers any that need it, and one Ctrl+Z puts a batch back. If anything in the selection is inside a backup, nothing is changed.
 - **Restore from trash.** Items in the trash can be put back where they came from.
 - **Open in your file manager or terminal.** Works with most file managers and a long list of terminals (ghostty, kitty, alacritty, foot, wezterm, GNOME Terminal, Konsole, and others). Set `$TERMINAL` if yours isn't picked up.
 - **Follows your system theme.** Dark or light from the desktop, plus colors from KDE, GTK (Adwaita, matugen, pywal and similar) or Kvantum. It updates live if your theme changes.
@@ -30,8 +31,6 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 ![Right-click menu](docs/menu.png)
 
 ## What it doesn't do yet
-
-No multi-select yet, so actions work on one item at a time.
 
 It's Linux only. It uses Linux specific calls for scanning and the btrfs/XFS features, so a Mac or Windows port isn't planned.
 
@@ -88,12 +87,14 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | Backspace or mouse back | Up one level |
 | Home | Back to the top |
 | Right-click | Actions |
-| Del | Move the item under the pointer to the trash |
+| Ctrl+click | Add to the selection, or take out of it |
+| Shift+click (folder list) | Select a range |
+| Del | Move the item under the pointer to the trash (or the whole selection, if it's part of it) |
 | Shift+Del | Delete permanently (asks first) |
 | F2 | Rename |
 | Ctrl+Z | Undo |
 | Ctrl+L | Go to a folder |
-| Esc | Clear the filter |
+| Esc | Clear the selection, then the filter |
 | F5 | Rescan |
 | Ctrl+, | Preferences |
 | Ctrl+Q | Quit |

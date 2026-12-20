@@ -56,7 +56,7 @@ if [ "${1:-}" = inside ]; then
              restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \
              copy_a_folder_into_itself_through_a_symlink rename_with_sneaky_names normal_trash_and_restore_still_work \
              copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink \
-             backups_are_never_changed password_operations_keep_every_check; do run root $t; done
+             backups_are_never_changed password_operations_keep_every_check batches_stop_at_a_backup; do run root $t; done
     run alice trash_into_a_trash_folder_another_user_made
     echo "$fails broken"
     exit $((fails > 0))

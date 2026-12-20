@@ -407,3 +407,41 @@ fn password_operations_keep_every_check() {
     run(&["--as-root", "delete", "/data/rootonly/g"]).unwrap();
     assert!(!exists("/data/rootonly/f") && !exists("/data/rootonly/g"));
 }
+
+/// Several items at once (multi-select): a batch stops at the first item it may not change, so
+/// a backup in the middle of a selection stops everything after it, as you, as root, and in undo.
+#[test] #[ignore]
+fn batches_stop_at_a_backup() {
+    let d = Path::new("/data/batch");
+    let _ = std::fs::remove_dir_all(d);
+    std::fs::create_dir_all(d).unwrap();
+    let mk = |n: &str| { std::fs::write(d.join(n), n).unwrap(); d.join(n) };
+    let borg = PathBuf::from("/data/bk/borg/data/0");
+
+    let list = [mk("a"), borg.clone(), mk("c")];
+    let (c, _, warn) = crate::app::batch(&list, false, |p| delete(p).map(|c| (c, None)), None, |_: &[AsRoot]| panic!("no password")).unwrap();
+    let warn = warn.expect("must stop at the backup");
+    println!("    delete a, a backup file, c: {}", warn.msg);
+    assert!(!exists("/data/batch/a") && exists("/data/batch/c") && exists("/data/bk/borg/data/0"), "went past the backup");
+    assert_eq!(c.removed, [d.join("a")]);
+
+    // The same list after a password: root stops at the backup too, and says it changed something.
+    let ops = [AsRoot::Delete(mk("p1")), AsRoot::Delete(borg.clone()), AsRoot::Delete(mk("p2"))];
+    let r = AsRoot::run_all(&ops); show(&r);
+    assert!(r.as_ref().is_err_and(|e| e.partial), "root batch must fail as partial");
+    assert!(!exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
+
+    // Trash several, then one Ctrl+Z puts them all back.
+    let list = [mk("t1"), mk("t2"), mk("t3")];
+    let (_, u, warn) = crate::app::batch(&list, false, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")).unwrap();
+    assert!(warn.is_none() && list.iter().all(|p| !p.exists()));
+    undo(u.expect("batch undo")).map_err(|e| e.msg).unwrap();
+    assert!(list.iter().all(|p| p.exists()), "undo didn't bring every item back");
+    println!("    trash 3 and undo once: all back");
+
+    // Moving several into a backup is refused on the first one; nothing moves.
+    let list = [mk("m1"), mk("m2")];
+    let r = crate::app::batch(&list, false, |p| move_into(p, Path::new("/data/bk/borg/data")).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password"));
+    assert!(r.is_err() && list.iter().all(|p| p.exists()), "moved into a backup");
+    std::fs::remove_dir_all(d).unwrap();
+}

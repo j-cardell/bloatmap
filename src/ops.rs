@@ -13,11 +13,15 @@ use std::path::{Path, PathBuf};
 pub struct Change { pub removed: Vec<PathBuf>, pub added: Vec<PathBuf> }
 
 #[derive(Debug)]
-pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf } }
+pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf }, Batch(Vec<Undo>) }
 
 impl Undo {
     pub fn paths(&self) -> Vec<PathBuf> {
-        match self { Undo::Restore { item, .. } => vec![item.clone()], Undo::MoveBack { now, was } => vec![now.clone(), was.clone()] }
+        match self {
+            Undo::Restore { item, .. } => vec![item.clone()],
+            Undo::MoveBack { now, was } => vec![now.clone(), was.clone()],
+            Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
+        }
     }
 }
 
@@ -266,6 +270,17 @@ pub fn undo(u: Undo) -> Result<Change> {
             Ok(Change { removed: vec![item], added: vec![dest] })
         }
         Undo::MoveBack { now, was } => { not_backup(&now)?; not_backup(&was)?; move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
+        // Newest first. Stops at the first failure; anything already put back makes it partial.
+        Undo::Batch(us) => {
+            let mut all = Change { removed: vec![], added: vec![] };
+            for u in us.into_iter().rev() {
+                match undo(u) {
+                    Ok(c) => { all.removed.extend(c.removed); all.added.extend(c.added); }
+                    Err(e) => return Err(Fail { partial: e.partial || !all.removed.is_empty() || !all.added.is_empty(), ..e }),
+                }
+            }
+            Ok(all)
+        }
     }
 }
 
@@ -431,6 +446,23 @@ impl AsRoot {
         })
     }
 
+    /// Several operations after one password: `--as-root delete A --as-root move B D …`.
+    pub fn parse_all(a: &[OsString]) -> Option<Vec<AsRoot>> {
+        let mut out = vec![];
+        let mut rest = a;
+        while !rest.is_empty() {
+            let n = if rest.get(1)? == "delete" { 3 } else { 4 };
+            out.push(AsRoot::parse(rest.get(..n)?)?);
+            rest = &rest[n..];
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// In order, stopping at the first failure; any earlier success makes it partial.
+    pub fn run_all(list: &[AsRoot]) -> Result<()> {
+        list.iter().enumerate().try_for_each(|(k, op)| op.run().map(|_| ()).map_err(|e| Fail { partial: e.partial || k > 0, ..e }))
+    }
+
     pub fn run(&self) -> Result<Change> {
         match self {
             AsRoot::Delete(p) => delete(p),
@@ -459,6 +491,11 @@ fn as_root_args_round_trip() {
     }
     assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
     assert!(AsRoot::parse(&["--as-root".into(), "delete".into(), "/etc".into(), "extra".into()]).is_none());
+    let ops = [AsRoot::Delete("/a".into()), AsRoot::Move("/b".into(), "/d".into()), AsRoot::Delete("--as-root".into())];
+    let args: Vec<OsString> = ops.iter().flat_map(AsRoot::args).collect();
+    assert_eq!(format!("{:?}", AsRoot::parse_all(&args)), format!("{:?}", Some(ops)));
+    assert!(AsRoot::parse_all(&args[..args.len() - 1]).is_none(), "a cut-off list is refused whole");
+    assert!(AsRoot::parse_all(&[]).is_none());
 }
 
 #[cfg(test)]

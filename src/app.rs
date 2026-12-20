@@ -111,14 +111,59 @@ pub struct App {
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
     backups: backups::Lookup, // which paths are in backups, looked up off the UI thread
     dest_check: (String, bool, Vec<String>), // the Move/Copy box: text, is it a folder, suggestions
+    selected: Vec<usize>, // Ctrl+click picks; indices of `tree`, valid only while tree_version == sel_version
+    sel_version: u64,
+    sel_anchor: Option<usize>, // last row picked in the Folders panel, for Shift+click ranges
 }
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
-type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>), ops::Fail>;
+/// The last `Fail` is set when a batch stopped partway: what got done is applied, then the error is shown.
+type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, Option<ops::Fail>), ops::Fail>;
+type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
 struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// A dialog waiting for the user before an operation.
-enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { path: PathBuf }, Rename { path: PathBuf, name: String }, Move { path: PathBuf, dest: String, copy: bool }, Delete { path: PathBuf, size: u64 } }
+enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 } }
+
+/// The work of `App::run_batch`, apart from the window so tests can run it. `as_root` asks for the password.
+pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
+         root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> Result<bool, ops::Fail>) -> Done {
+    let mut all = ops::Change { removed: vec![], added: vec![] };
+    let (mut undos, mut later, mut ok, mut warn) = (vec![], vec![], 0, None);
+    let n = paths.len();
+    let name = |p: &Path, e: ops::Fail| if n == 1 { e } else { ops::Fail { msg: format!("“{}”: {}", disp(p), e.msg), ..e } };
+    for p in paths {
+        match each(p) {
+            Ok((c, u)) => { all.removed.extend(c.removed); all.added.extend(c.added); undos.extend(u); ok += 1; }
+            Err(e) if e.denied && !is_root && root.is_some() => later.push(root.as_ref().unwrap()(p.clone())),
+            Err(e) => { warn = Some(name(p, e)); break; }
+        }
+    }
+    if warn.is_none() && !later.is_empty() {
+        match as_root(&later) {
+            Ok(true) => for op in &later { let c = op.change(); all.removed.extend(c.removed); all.added.extend(c.added); ok += 1; },
+            Ok(false) => warn = Some(ops::Fail { msg: "not authenticated".into(), partial: false, denied: false }),
+            Err(e) => warn = Some(e),
+        }
+    }
+    let undo = if undos.len() > 1 { Some(ops::Undo::Batch(undos)) } else { undos.pop() };
+    match warn {
+        None => Ok((all, undo, None)),
+        Some(e) if ok == 0 && !e.partial => Err(e),
+        Some(e) => Ok((all, undo, Some(ops::Fail { msg: format!("{} ({ok} of {n} done)", e.msg), ..e }))),
+    }
+}
+
+/// “name” for one item, "N items" for several.
+fn what(paths: &[PathBuf]) -> String { if paths.len() == 1 { format!("“{}”", disp(&paths[0])) } else { format!("{} items", paths.len()) } }
+
+/// The names in a dialog about several items, so you see what you're about to change.
+fn name_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
+    if paths.len() < 2 { return; }
+    let mut s: Vec<String> = paths.iter().take(6).map(|p| disp(p)).collect();
+    if paths.len() > 6 { s.push(format!("and {} more", paths.len() - 6)); }
+    ui.label(egui::RichText::new(s.join("\n")).weak());
+}
 
 fn disp(p: &Path) -> String { p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) }
 fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } else { s + "/" } }
@@ -305,6 +350,7 @@ impl App {
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
             fs_line: String::new(), fs_network: false, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
@@ -543,8 +589,8 @@ impl App {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
                 for (k, what) in [("Scroll", "Zoom"), ("Drag", "Pan"), ("Double-click", "Go into a folder"), ("Backspace or mouse back", "Up one level"),
                     ("Home", "Back to the top"), ("Right-click", "Actions"), ("Del", "Move the item under the pointer to the trash"),
-                    ("Shift+Del", "Delete permanently (asks first)"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
-                    ("Esc", "Show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
+                    ("Shift+Del", "Delete permanently (asks first)"), ("Ctrl+click", "Pick several; keys then act on all of them"), ("Shift+click", "Pick a range in the folder list"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
+                    ("Esc", "Clear the selection, then show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
                     ui.label(egui::RichText::new(k).strong());
                     ui.label(what);
                     ui.end_row();
@@ -571,18 +617,35 @@ impl App {
 
     fn run_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>,
               f: impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static) {
+        self.spawn_op(done, fail, involved, move || f().map(|(c, u)| (c, u, None)));
+    }
+
+    fn spawn_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>, f: impl FnOnce() -> Done + Send + 'static) {
         let (tx, rx) = channel();
         let root = self.full.root_path.clone();
         std::thread::spawn(move || {
-            let r = f().map(|(c, u)| {
+            let r = f().map(|(c, u, warn)| {
                 // Scan what appeared inside the scanned folder now, off the UI thread.
                 let added = c.added.into_iter().filter(|p| p.starts_with(&root) && *p != root)
                     .filter_map(|p| scan::scan_item(&p).ok().map(|t| (p, t))).collect();
-                (c.removed, added, u)
+                (c.removed, added, u, warn)
             });
             let _ = tx.send(r);
         });
         self.op = Some(Op { done, fail, involved, rx });
+    }
+
+    /// `each` on every path in order, stopping at the first failure. Paths your own permissions stop
+    /// (nothing changed yet) are done last, all together as root after one password, if `root` is given.
+    /// `fail` names the action ("Couldn't delete"); `done` is the success message.
+    fn run_batch(&mut self, done: String, fail: &str, paths: Vec<PathBuf>, extra: Option<PathBuf>,
+                 each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static,
+                 root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>) {
+        let (n, is_root) = (paths.len(), self.is_root);
+        let fail = if n == 1 { format!("{fail} {}", what(&paths)) } else { fail.to_string() };
+        let mut involved = paths.clone();
+        involved.extend(extra);
+        self.spawn_op(done, fail, involved, move || batch(&paths, is_root, each, root, actions::as_root));
     }
 
     /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was.
@@ -611,27 +674,30 @@ impl App {
         };
         let op = self.op.take().unwrap();
         match r {
-            Ok((removed, added, undo)) => {
+            Ok((removed, added, undo, warn)) => {
                 self.apply(&removed, added);
                 if let Some(u) = undo { self.undo.push((op.done.clone(), u)); }
-                self.done(op.done);
+                match warn { None => self.done(op.done), Some(e) => self.failed(&op, e) }
             }
-            Err(e) => {
-                self.toast(format!("{}: {}", op.fail, e.msg));
-                // Something changed before it failed: the tree can't be trusted there, so look again.
-                if e.partial { let to = op.involved.last().unwrap().clone(); self.refresh_after_move(&op.involved[0], &to); }
-            }
+            Err(e) => self.failed(&op, e),
         }
     }
 
-    fn trash_path(&mut self, path: PathBuf) {
-        if self.busy() { return; }
-        let n = disp(&path);
+    fn failed(&mut self, op: &Op, e: ops::Fail) {
+        self.toast(format!("{}: {}", op.fail, e.msg));
+        // Something changed before it failed: the tree can't be trusted there, so look again.
+        // One item (and maybe where it went): just that area. Several, possibly far apart: everything.
+        if e.partial && op.involved.len() > 2 { self.start_scan(self.root.clone(), None); }
+        else if e.partial { let to = op.involved.last().unwrap().clone(); self.refresh_after_move(&op.involved[0], &to); }
+    }
+
+    fn trash_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.busy() || paths.is_empty() { return; }
         // Not retried as root: root's trash is no use to you, and yours can't hold root's files.
-        self.run_op(format!("Moved “{n}” to the trash"), format!("Couldn't trash “{n}”"), vec![path.clone()],
-            move || ops::trash(&path).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
+        self.run_batch(format!("Moved {} to the trash", what(&paths)), "Couldn't trash", paths, None,
+            |p| ops::trash(p).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
                 ops::Fail { msg: "you don't have permission to move it, so it can't go to your trash. Delete permanently asks for your password instead".into(), ..e }
-            } else { e }));
+            } else { e }), None);
     }
 
     /// Run `f` as you; if file permissions stop it before anything changed, ask for the password and run `op` as root.
@@ -640,7 +706,7 @@ impl App {
         -> impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static {
         let is_root = self.is_root;
         move || match f() {
-            Err(e) if e.denied && !is_root => match actions::as_root(&op) {
+            Err(e) if e.denied && !is_root => match actions::as_root(std::slice::from_ref(&op)) {
                 Ok(true) => Ok((op.change(), None)),
                 Ok(false) => Err(ops::Fail { msg: "not authenticated".into(), ..e }),
                 Err(e) => Err(e),
@@ -658,12 +724,58 @@ impl App {
         match self.backup(p).and_then(|f| backups::refusal(&f)) { None => false, Some(e) => { self.toast(format!("Not changed: {e}")); true } }
     }
 
-    fn trash_item(&mut self, i: usize) {
+    /// Paths of these items, or None if any is in a backup that can't be changed (that one says why).
+    fn paths_of(&mut self, items: &[usize]) -> Option<Vec<PathBuf>> {
+        let paths: Vec<PathBuf> = items.iter().filter(|&&i| self.editable(i)).map(|&i| self.tree.path(i)).collect();
+        for p in &paths { if self.backup_blocks(p) { return None; } }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    fn trash_items(&mut self, items: &[usize]) {
+        let Some(mut paths) = self.paths_of(items) else { return };
+        paths.retain(|p| crate::trash::item(p).is_none()); // already in the trash
+        if paths.is_empty() { return; }
+        if self.settings.confirm_trash || paths.len() > 1 { if !self.busy() { self.ask = Some(Ask::Trash { paths }); } } else { self.trash_paths(paths); }
+    }
+
+    fn ask_move(&mut self, items: &[usize], copy: bool) {
+        if self.busy() { return; }
+        // Copying out of a backup is fine, so only moves are stopped here.
+        let paths: Vec<PathBuf> = if copy { items.iter().filter(|&&i| i != 0).map(|&i| self.tree.path(i)).collect() } else { match self.paths_of(items) { Some(p) => p, None => return } };
+        let Some(first) = paths.first() else { return };
+        self.ask = Some(Ask::Move { dest: dir_text(first.parent().unwrap_or(first)), paths, copy });
+    }
+
+    /// Selected items still in this view, minus any inside another selected folder (that folder covers them).
+    fn selection(&self) -> Vec<usize> {
+        if self.sel_version != self.tree_version { return vec![]; }
+        self.selected.iter().copied().filter(|&i| self.editable(i)
+            && !self.tree.chain(i).iter().any(|&a| a != i && self.selected.contains(&a))).collect()
+    }
+
+    fn toggle_select(&mut self, i: usize, on: Option<bool>) {
+        if self.sel_version != self.tree_version { self.selected.clear(); self.sel_version = self.tree_version; }
         if !self.editable(i) { return; }
-        let path = self.tree.path(i);
-        if self.backup_blocks(&path) { return; }
-        if crate::trash::item(&path).is_some() { return; }
-        if self.settings.confirm_trash { if !self.busy() { self.ask = Some(Ask::Trash { path }); } } else { self.trash_path(path); }
+        let at = self.selected.iter().position(|&s| s == i);
+        match (at, on) {
+            (Some(k), None | Some(false)) => { self.selected.remove(k); }
+            (None, None | Some(true)) => self.selected.push(i),
+            _ => {}
+        }
+    }
+
+    /// The actions that work on several items at once, for the selection.
+    fn selection_actions(&mut self, ui: &mut egui::Ui, items: &[usize]) {
+        let en = !self.busy();
+        let size: u64 = items.iter().map(|&i| self.tree.nodes[i].size).sum();
+        ui.label(egui::RichText::new(format!("{} selected  ·  {}", items.len(), human(size))).strong());
+        if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(items, false); ui.close(); }
+        if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(items, true); ui.close(); }
+        if ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_items(items); ui.close(); }
+        if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del")).clicked() {
+            self.ask_delete(items); ui.close();
+        }
+        if ui.add(egui::Button::new("Clear selection").shortcut_text("Esc")).clicked() { self.selected.clear(); ui.close(); }
     }
 
     fn ask_rename(&mut self, i: usize) {
@@ -673,10 +785,11 @@ impl App {
         self.ask = Some(Ask::Rename { name: disp(&path), path });
     }
 
-    fn ask_delete(&mut self, i: usize) {
-        if self.busy() || !self.editable(i) { return; }
-        if self.backup_blocks(&self.tree.path(i)) { return; }
-        self.ask = Some(Ask::Delete { path: self.tree.path(i), size: self.tree.nodes[i].size });
+    fn ask_delete(&mut self, items: &[usize]) {
+        if self.busy() { return; }
+        let Some(paths) = self.paths_of(items) else { return };
+        let size = items.iter().filter(|&&i| self.editable(i)).map(|&i| self.tree.nodes[i].size).sum();
+        self.ask = Some(Ask::Delete { paths, size });
     }
 
     fn confirm(&mut self, ask: Ask) {
@@ -685,30 +798,30 @@ impl App {
                 backups::unlock(&root);
                 self.toast(format!("Changes unlocked in {what} for 10 minutes. The lock comes back on its own."));
             }
-            Ask::Trash { path } => self.trash_path(path),
+            Ask::Trash { paths } => self.trash_paths(paths),
             Ask::Rename { path, name } => {
                 let n = disp(&path);
                 let (involved, done) = (vec![path.clone()], format!("Renamed “{n}” to “{name}”"));
                 let f = self.or_root(ops::AsRoot::Rename(path.clone(), name.clone()), move || ops::rename(&path, &name).map(|(c, u)| (c, Some(u))));
                 self.run_op(done, format!("Couldn't rename “{n}”"), involved, f);
             }
-            Ask::Move { path, dest, copy } => {
+            Ask::Move { paths, dest, copy } => {
                 let dir = untilde(dest.trim());
-                let (n, d) = (disp(&path), tilde(&dir));
-                let involved = vec![path.clone(), dir.join(path.file_name().unwrap_or_default())];
+                let done = format!("{} {} to {}", if copy { "Copied" } else { "Moved" }, what(&paths), tilde(&dir));
+                // Where the first one lands: with one item, a failed move rescans around both places.
+                let to = dir.join(paths[0].file_name().unwrap_or_default());
+                let d = dir.clone();
                 if copy {
-                    let f = self.or_root(ops::AsRoot::Copy(path.clone(), dir.clone()), move || ops::copy_into(&path, &dir).map(|c| (c, None)));
-                    self.run_op(format!("Copied “{n}” to {d}"), format!("Couldn't copy “{n}”"), involved, f);
+                    self.run_batch(done, "Couldn't copy", paths, Some(to), move |p| ops::copy_into(p, &dir).map(|c| (c, None)),
+                        Some(Box::new(move |p| ops::AsRoot::Copy(p, d.clone()))));
                 } else {
-                    let f = self.or_root(ops::AsRoot::Move(path.clone(), dir.clone()), move || ops::move_into(&path, &dir).map(|(c, u)| (c, Some(u))));
-                    self.run_op(format!("Moved “{n}” to {d}"), format!("Couldn't move “{n}”"), involved, f);
+                    self.run_batch(done, "Couldn't move", paths, Some(to), move |p| ops::move_into(p, &dir).map(|(c, u)| (c, Some(u))),
+                        Some(Box::new(move |p| ops::AsRoot::Move(p, d.clone()))));
                 }
             }
-            Ask::Delete { path, .. } => {
-                let n = disp(&path);
-                let involved = vec![path.clone()];
-                let f = self.or_root(ops::AsRoot::Delete(path.clone()), move || ops::delete(&path).map(|c| (c, None)));
-                self.run_op(format!("Deleted “{n}”"), format!("Couldn't delete “{n}”"), involved, f);
+            Ask::Delete { paths, .. } => {
+                self.run_batch(format!("Deleted {}", what(&paths)), "Couldn't delete", paths, None, |p| ops::delete(p).map(|c| (c, None)),
+                    Some(Box::new(ops::AsRoot::Delete)));
             }
         }
     }
@@ -756,10 +869,11 @@ impl App {
                         }
                     });
                 }
-                Ask::Trash { path } => {
-                    ui.heading(format!("Move “{}” to the trash?", disp(path)));
+                Ask::Trash { paths } => {
+                    ui.heading(format!("Move {} to the trash?", what(paths)));
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak());
+                    name_list(ui, paths);
+                    if paths.len() == 1 { ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak()); }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
@@ -778,16 +892,18 @@ impl App {
                         if ui.add_enabled(ok, egui::Button::new("Rename")).clicked() || (enter && ok) { go = true; }
                     });
                 }
-                Ask::Move { path, dest, copy } => {
-                    ui.heading(format!("{} “{}” to", if *copy { "Copy" } else { "Move" }, disp(path)));
+                Ask::Move { paths, dest, copy } => {
+                    ui.heading(format!("{} {} to", if *copy { "Copy" } else { "Move" }, what(paths)));
                     ui.add_space(6.0);
+                    name_list(ui, paths);
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     // Once per change of the text, not every frame: on a network share each look can be slow.
                     if self.dest_check.0 != *dest { self.dest_check = (dest.clone(), untilde(dest.trim()).is_dir(), suggest(dest)); }
                     for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
                     let ok = self.dest_check.1;
-                    let blocked = self.backup(&untilde(dest.trim()).join(path.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f));
+                    let to = untilde(dest.trim());
+                    let blocked = paths.iter().find_map(|p| self.backup(&to.join(p.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f)));
                     if let Some(e) = &blocked { ui.colored_label(red, format!("Can't {} there: {e}.", if *copy { "copy" } else { "move" })); }
                     let ok = ok && blocked.is_none();
                     ui.add_space(4.0);
@@ -799,10 +915,10 @@ impl App {
                         if ui.add_enabled(ok, egui::Button::new(if *copy { "Copy here" } else { "Move here" })).clicked() || (enter && ok) { go = true; }
                     });
                 }
-                Ask::Delete { path, size } => {
-                    ui.heading(format!("Delete “{}” permanently?", disp(path)));
+                Ask::Delete { paths, size } => {
+                    ui.heading(format!("Delete {} permanently?", what(paths)));
                     ui.add_space(6.0);
-                    ui.label(format!("{}  ·  {}", human(*size), tilde(path)));
+                    if let [p] = &paths[..] { ui.label(format!("{}  ·  {}", human(*size), tilde(p))); } else { ui.label(human(*size)); name_list(ui, paths); }
                     ui.colored_label(red, "This can't be undone.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -814,7 +930,7 @@ impl App {
             }
         });
         if go { self.confirm(ask); }
-        else if to_trash { if let Ask::Delete { path, .. } = ask { self.trash_path(path); } }
+        else if to_trash { if let Ask::Delete { paths, .. } = ask { self.trash_paths(paths); } }
         else if keep && !resp.should_close() { self.ask = Some(ask); }
     }
 
@@ -1021,6 +1137,9 @@ impl App {
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
         self.expanded.insert(0);
         let rows = folder_rows(&t, &self.expanded);
+        let order: Vec<usize> = rows.iter().map(|r| r.0).filter(|&i| i < t.nodes.len()).collect();
+        let sel = self.selection();
+        let mut pick = None;
         let font = egui::FontId::proportional(13.0);
         let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
         let (mut toggle, mut go) = (None, None);
@@ -1038,7 +1157,8 @@ impl App {
                 }
                 let n = &t.nodes[i];
                 let col = color(KINDS[n.kind as usize].1);
-                if i == self.focus { painter.rect_filled(rect, 4.0, col.gamma_multiply(0.25)); }
+                if sel.contains(&i) { painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(242, 193, 78, 60)); }
+                else if i == self.focus { painter.rect_filled(rect, 4.0, col.gamma_multiply(0.25)); }
                 else if resp.hovered() { painter.rect_filled(rect, 4.0, hover); }
                 // Share of the parent, as a thin bar along the bottom.
                 let parent = if i == 0 { 0 } else { n.parent as usize };
@@ -1060,7 +1180,9 @@ impl App {
                 painter.galley(egui::pos2(x + 14.0, rect.center().y - name.size().y / 2.0), name, text);
                 painter.galley(egui::pos2(rect.right() - 6.0 - size.size().x, rect.center().y - size.size().y / 2.0), size, text);
                 if follow && i == self.focus { resp.scroll_to_me(Some(egui::Align::Center)); }
-                if resp.clicked() {
+                let m = ui.input(|inp| inp.modifiers);
+                if resp.clicked() && (m.command || m.shift) { pick = Some((i, m.shift)); }
+                else if resp.clicked() {
                     let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < x + 12.0);
                     if openable && (on_arrow || i == self.focus) { toggle = Some(i); }
                     if !on_arrow { go = Some(if t.is_dir(i) { i } else { parent }); }
@@ -1069,6 +1191,14 @@ impl App {
             }
         });
         if let Some(i) = toggle { if !self.expanded.remove(&i) { self.expanded.insert(i); } }
+        if let Some((i, range)) = pick {
+            let at = |x: usize| order.iter().position(|&o| o == x);
+            let anchor = self.sel_anchor.filter(|_| self.sel_version == self.tree_version); // indices from another view mean nothing
+            match (range, anchor.and_then(at), at(i)) {
+                (true, Some(a), Some(b)) => for &r in &order[a.min(b)..=a.max(b)] { self.toggle_select(r, Some(true)); },
+                _ => { self.toggle_select(i, None); self.sel_anchor = Some(i); }
+            }
+        }
         if let Some(i) = go { if i != self.focus { self.expanded.insert(i); self.go_to(i); self.panel_focus = i; } }
     }
 
@@ -1187,22 +1317,21 @@ impl App {
         if locked {
             ui.separator();
             if ui.add_enabled(!self.busy(), egui::Button::new("Copy to…")).on_hover_text("Copy it out of the backup: the backup itself isn't changed").clicked() {
-                self.ask = Some(Ask::Move { path: path.clone(), dest: dir_text(path.parent().unwrap_or(&path)), copy: true }); ui.close();
+                self.ask_move(&[i], true); ui.close();
             }
         }
         if self.editable(i) && !locked {
             ui.separator();
             let en = !self.busy();
-            let parent = dir_text(path.parent().unwrap_or(&path));
             if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).clicked() { self.ask_rename(i); ui.close(); }
-            if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent.clone(), copy: false }); ui.close(); }
-            if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask = Some(Ask::Move { path: path.clone(), dest: parent, copy: true }); ui.close(); }
-            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_item(i); ui.close(); }
+            if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(&[i], false); ui.close(); }
+            if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(&[i], true); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i]); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
             let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
                 .on_disabled_hover_text("Wait for the current operation to finish.");
             let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
-            if del.clicked() { self.ask_delete(i); ui.close(); }
+            if del.clicked() { self.ask_delete(&[i]); ui.close(); }
         }
         if let Some((item, info)) = crate::trash::item(&path) {
             ui.separator();
@@ -1348,7 +1477,10 @@ impl eframe::App for App {
         if unlocked.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(1)); } // countdown, and the lock coming back
         // Shortcuts only when not typing: Esc/Backspace/Home in the Go to box belong to the box.
         let typing = ui.ctx().egui_wants_keyboard_input();
-        let mut clear_filter = !typing && !self.filter.is_all() && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = !typing && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let unselect = esc && !self.selection().is_empty();
+        if unselect { self.selected.clear(); }
+        let mut clear_filter = esc && !unselect && !self.filter.is_all();
         egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
             ui.add_space(4.0);
             egui::MenuBar::new().ui(ui, |ui| { // the bar takes the whole row, so the path and Go to box live inside it
@@ -1387,6 +1519,11 @@ impl eframe::App for App {
 
         if self.settings.show_details { egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
+            let sel = self.selection();
+            if !sel.is_empty() {
+                egui::Frame::group(ui.style()).show(ui, |ui| self.selection_actions(ui, &sel));
+                ui.add_space(6.0);
+            }
             let files = self.file_count; // counted once per view change, never per frame
             ui.label(egui::RichText::new(format!("{} · {files} files · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), self.scan_secs)).weak());
             let [snap, other, unread] = self.skipped;
@@ -1471,7 +1608,7 @@ impl eframe::App for App {
             }
             if let Some(k) = pick { self.focus = 0; self.show(k); }
             ui.separator();
-            ui.label(egui::RichText::new("Scroll to zoom · right-click for actions\nAll keys: Help > Keyboard shortcuts").weak().size(11.5));
+            ui.label(egui::RichText::new("Scroll to zoom · right-click for actions · Ctrl+click to pick several\nAll keys: Help > Keyboard shortcuts").weak().size(11.5));
             if let Some(op) = &self.op {
                 ui.separator();
                 ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", op.done)); });
@@ -1602,6 +1739,13 @@ impl eframe::App for App {
                 queue.extend(t.children(i));
             }
 
+            for i in self.selection() {
+                let r = to_screen(self.rects[i]);
+                if r.area() > 0.0 && r.intersects(rect) {
+                    painter.rect_filled(r, 1.0, Color32::from_rgba_unmultiplied(242, 193, 78, 50));
+                    painter.rect_stroke(r, 1.0, egui::Stroke::new(2.0, Color32::from_rgb(242, 193, 78)), egui::StrokeKind::Inside);
+                }
+            }
             if let (Some(leaf), Some(dir)) = (shown, hover_dir) {
                 painter.rect_stroke(to_screen(self.rects[dir]), 2.0, egui::Stroke::new(1.5, Color32::from_white_alpha(140)), egui::StrokeKind::Inside);
                 painter.rect_stroke(to_screen(self.rects[leaf]), 1.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
@@ -1639,11 +1783,17 @@ impl eframe::App for App {
                 }
             }
 
+            // From the click position: `hovered` is cleared while the press might still become a drag.
+            if resp.clicked() && ui.input(|i| i.modifiers.command) && let Some(p) = resp.interact_pointer_pos() {
+                self.toggle_select(layout::hit(&self.tree, &self.rects, to_world(v, p)), None);
+            }
             if !menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
             if resp.secondary_clicked() { self.menu_target = hovered.map(|h| (h, self.tree_version)); }
             if let Some(target) = self.menu_target.filter(|&(_, v)| v == self.tree_version).map(|(i, _)| i) {
+                let sel = self.selection();
                 resp.context_menu(|ui| {
                     ui.set_min_width(220.0);
+                    if t.chain(target).iter().any(|a| sel.contains(a)) { return self.selection_actions(ui, &sel); }
                     let parent = t.nodes[target].parent as usize;
                     ui.label(egui::RichText::new(format!("{}  ·  {}", t.name(target), human(t.nodes[target].size))).strong());
                     self.frees_line(ui, target);
@@ -1666,17 +1816,51 @@ impl eframe::App for App {
             if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
             if !typing && self.ask.is_none() && let Some(h) = hovered {
                 let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
+                // On (or inside) a selected item, keys act on the whole selection; anywhere else, on what's under the pointer.
+                let sel = self.selection();
+                let items = if t.chain(h).iter().any(|a| sel.contains(a)) { sel } else { vec![h] };
                 // After a trash the next item slides under the pointer; a second Del waits until the pointer moves.
                 let pos = resp.hover_pos();
                 if let (Some(l), Some(p)) = (self.del_lock, pos) && l.distance(p) > 4.0 { self.del_lock = None; }
-                if del && shift { self.ask_delete(h); }
+                if del && shift { self.ask_delete(&items); }
                 else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
-                else if del { self.trash_item(h); self.del_lock = pos; }
+                else if del { self.trash_items(&items); self.del_lock = pos; }
                 if f2 { self.ask_rename(h); }
             }
             if home { self.zoom_to(0); }
         });
     }
+}
+
+#[test]
+fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
+    // Pretend operations only: nothing on disk is touched. "x*" fails, "r*" needs root.
+    let each = |p: &Path| {
+        let n = disp(p);
+        if n.starts_with('x') { return Err(ops::Fail { msg: "refused".into(), partial: false, denied: false }); }
+        if n.starts_with('r') { return Err(ops::Fail { msg: "permission".into(), partial: false, denied: true }); }
+        Ok((ops::Change { removed: vec![p.to_path_buf()], added: vec![] }, Some(ops::Undo::MoveBack { now: p.into(), was: p.into() })))
+    };
+    let p = |v: &[&str]| v.iter().map(|s| PathBuf::from(format!("/t/{s}"))).collect::<Vec<_>>();
+    let asked = std::cell::Cell::new(0);
+    let yes = |ops: &[ops::AsRoot]| { asked.set(asked.get() + 1); assert_eq!(ops.len(), 2, "both root items in one prompt"); Ok(true) };
+    let root = || Some(Box::new(ops::AsRoot::Delete) as Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>);
+
+    let (c, u, warn) = batch(&p(&["a", "r1", "b", "r2"]), false, each, root(), yes).unwrap();
+    assert_eq!((c.removed.len(), asked.get(), warn.is_none()), (4, 1, true));
+    assert!(matches!(u, Some(ops::Undo::Batch(ref v)) if v.len() == 2), "undo covers what you did yourself");
+
+    let (c, _, warn) = batch(&p(&["a", "x", "b", "r1"]), false, each, root(), |_: &[ops::AsRoot]| -> Result<bool, ops::Fail> { panic!("no password after a failure") }).unwrap();
+    let warn = warn.unwrap();
+    assert_eq!(c.removed, p(&["a"]), "stops at x: b and r1 untouched");
+    assert!(warn.msg.contains("“x”") && warn.msg.contains("1 of 4"), "{}", warn.msg);
+
+    assert!(batch(&p(&["x", "a"]), false, each, root(), yes).is_err(), "nothing done: a plain error");
+    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, each, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    assert_eq!((c.removed.len(), warn.unwrap().msg.contains("not authenticated")), (1, true), "cancelled password keeps what you did");
+    let (_, u, _) = batch(&p(&["a"]), false, each, None, yes).unwrap();
+    assert!(matches!(u, Some(ops::Undo::MoveBack { .. })), "one item: a plain undo, not a batch of one");
+    assert!(batch(&p(&["r1"]), true, each, root(), yes).is_err(), "already root: no second password");
 }
 
 #[test]
