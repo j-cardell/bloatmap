@@ -247,6 +247,21 @@ fn untilde(s: &str) -> PathBuf {
 
 /// Up to 8 subfolders completing what was typed ("~/Dow" -> "~/Downloads/").
 fn suggest(typed: &str) -> Vec<String> {
+    let mut out = matching_dirs(typed);
+    out.truncate(8);
+    out
+}
+
+/// Tab in the Go to box: extend what's typed as far as every match agrees, like a shell.
+fn complete(typed: &str) -> Option<String> {
+    let m = matching_dirs(typed);
+    let first = m.first()?;
+    let n = m.iter().map(|s| first.chars().zip(s.chars()).take_while(|(a, b)| a == b).count()).min()?;
+    let c: String = first.chars().take(n).collect();
+    (c.chars().count() > typed.chars().count()).then_some(c)
+}
+
+fn matching_dirs(typed: &str) -> Vec<String> {
     let (dir, prefix) = match typed.rfind('/') { Some(k) => (&typed[..=k], &typed[k + 1..]), None => return vec![] };
     let Ok(rd) = std::fs::read_dir(untilde(dir)) else { return vec![] };
     let mut out: Vec<String> = rd.flatten()
@@ -255,7 +270,6 @@ fn suggest(typed: &str) -> Vec<String> {
         .filter(|n| n.to_lowercase().starts_with(&prefix.to_lowercase()) && (prefix.starts_with('.') || !n.starts_with('.')))
         .map(|n| format!("{dir}{n}/")).collect();
     out.sort();
-    out.truncate(8);
     out
 }
 
@@ -851,11 +865,13 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
             Some(r) => {
-                let rest = r.shared + r.linked + r.unchecked;
-                let head = if rest == 0 { format!("Deleting frees {}", human(r.frees)) }
-                    else if r.frees * 100 < r.frees + rest { "Deleting frees almost nothing".into() }
-                    else { format!("Deleting frees at least {}", human(r.frees)) };
-                let col = if rest == 0 { Color32::from_rgb(79, 191, 138) } else if r.frees * 100 < r.frees + rest { Color32::from_rgb(242, 193, 78) } else { Color32::from_rgb(150, 200, 120) };
+                // Unchecked bytes are unknown, not shared, so they never make it "almost nothing".
+                let known = r.shared + r.linked;
+                let almost = known > 0 && r.frees * 100 < r.frees + known;
+                let (head, col) = if known + r.unchecked == 0 { (format!("Deleting frees {}", human(r.frees)), Color32::from_rgb(79, 191, 138)) }
+                    else if r.frees + known == 0 { ("Couldn't check what deleting frees".into(), ui.visuals().weak_text_color()) }
+                    else if almost { ("Deleting frees almost nothing".into(), Color32::from_rgb(242, 193, 78)) }
+                    else { (format!("Deleting frees at least {}", human(r.frees)), Color32::from_rgb(150, 200, 120)) };
                 ui.label(egui::RichText::new(head).color(col));
                 let mut detail = |s: String, why: &str| { ui.label(egui::RichText::new(s).weak().size(12.0)).on_hover_text(why); };
                 if r.shared > 0 { detail(format!("{} shared (snapshot or copy)", human(r.shared)), "Reflink copies and btrfs snapshots point at the same data. It's freed only when nothing else uses it."); }
@@ -963,8 +979,17 @@ impl App {
                 if ui.button(name).on_hover_text(p.display().to_string()).clicked() { open = Some(p); ui.close(); }
             }
         });
-        let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0);
+        // lock_focus keeps Tab in the box instead of moving to the next widget.
+        let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0).lock_focus(true);
         let resp = ui.add(edit);
+        if resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            && let Some(c) = complete(&self.goto) {
+            self.goto = c;
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(self.goto.chars().count()))));
+                st.store(ui.ctx(), resp.id);
+            }
+        }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
             if self.goto.is_empty() { self.goto = tilde(&self.tree.path(self.focus)); }
@@ -1661,6 +1686,10 @@ fn goto_suggests_matching_subfolders() {
     assert_eq!(suggest(&format!("{base}do")), [format!("{base}Documents/"), format!("{base}Downloads/"), format!("{base}docs-old/")]);
     assert_eq!(suggest(&format!("{base}.h")), [format!("{base}.hidden/")], "hidden folders only when asked for");
     assert!(suggest(&format!("{base}zz")).is_empty());
+    assert_eq!(complete(&format!("{base}Mu")), Some(format!("{base}Music/")), "one match: the whole folder");
+    assert_eq!(complete(&format!("{base}Do")), None, "Documents, Downloads and docs-old share nothing more");
+    assert_eq!(complete(&format!("{base}Dow")), Some(format!("{base}Downloads/")));
+    assert_eq!(complete(&format!("{base}zz")), None);
     let home = std::env::var("HOME").unwrap();
     assert_eq!(untilde("~/Downloads"), PathBuf::from(&home).join("Downloads"));
     assert_eq!(tilde(&PathBuf::from(&home).join("a b")), "~/a b");

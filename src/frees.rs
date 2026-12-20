@@ -67,6 +67,8 @@ fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<((u32, u32, u64
             (bytes, bytes - s, s, false, link)
         }
         Ok(_) => (bytes, bytes, 0, false, link), // data inline in metadata: never shared
+        // tmpfs and ramfs keep data in memory and can't share it, they just can't say so.
+        Err(_) if rustix::fs::fstatfs(&fd).is_ok_and(|s| matches!(s.f_type, 0x0102_1994 | 0x8584_58f6)) => (bytes, bytes, 0, false, link),
         Err(_) => (bytes, 0, 0, true, link),
     }
 }
@@ -135,4 +137,17 @@ fn reflinks_and_hardlinks_are_not_counted_as_freed() {
     let all = compute(&tree, 0, &Job::default()).unwrap();
     assert_eq!(all.linked, 0, "{all:?}");
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn tmpfs_files_are_fully_freed() {
+    let d = std::path::Path::new("/dev/shm");
+    if !rustix::fs::statfs(d).is_ok_and(|s| s.f_type == 0x0102_1994) { return; } // no tmpfs here
+    let t = d.join(format!("bloatmap-frees-{}", std::process::id()));
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::write(t.join("f"), vec![7u8; 1 << 20]).unwrap();
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    let r = compute(&tree, 0, &Job::default()).unwrap();
+    std::fs::remove_dir_all(&t).unwrap();
+    assert_eq!((r.unchecked, r.frees), (0, 1 << 20), "{r:?}");
 }
