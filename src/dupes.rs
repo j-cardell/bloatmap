@@ -73,6 +73,9 @@ pub fn find(t: &Tree, root: usize, job: &Job) -> Option<Vec<Group>> {
 /// Physical block layout, or None if it can't be compared (not mapped, inline, delayed allocation…).
 fn layout(p: &Path) -> Option<Vec<(u64, u64)>> {
     let fd = rustix::fs::open(p, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()).ok()?;
+    // Only btrfs, XFS and bcachefs can share blocks between files. Elsewhere the map isn't worth comparing,
+    // and SMB shares report made-up addresses that make every same-size file look like one copy.
+    if !rustix::fs::fstatfs(&fd).is_ok_and(|s| matches!(s.f_type as i64, 0x9123_683E | 0x5846_5342 | 0xCA45_1A4E)) { return None; }
     let m = extent_map(fd.as_raw_fd()).ok()?;
     const UNCOMPARABLE: u32 = 0x2 | 0x4 | 0x200; // UNKNOWN, DELALLOC, DATA_INLINE
     (!m.is_empty() && m.iter().all(|e| e.2 & UNCOMPARABLE == 0)).then(|| m.iter().map(|e| (e.0, e.1)).collect())

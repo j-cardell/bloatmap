@@ -151,14 +151,15 @@ fn remove(path: &Path) -> std::io::Result<()> {
 /// half-written file under the real name, where it would pass for the finished copy.
 fn copy_new(from: &Path, to: &Path) -> Result<()> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
-    if exists(to) { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
+    // Only "not found" means it isn't there: a share that has dropped answers every question with an error.
+    let exists = |p: &Path| std::fs::symlink_metadata(p).map_or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }, |_| Ok(true));
+    if exists(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
     let tmp = to.with_file_name(format!(".bloatmap-part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    if exists(&tmp) { return Err(fail(format!("{} is in the way", tmp.display()))); }
+    if exists(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
     if let Err(e) = copy_all(from, &tmp).and_then(|()| rename_noreplace(&tmp, to)) {
         return match remove(&tmp) {
             Ok(()) => Err(e.into()),
-            Err(_) if !exists(&tmp) => Err(e.into()),
+            Err(_) if exists(&tmp).is_ok_and(|x| !x) => Err(e.into()),
             Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", tmp.display()))),
         };
     }
