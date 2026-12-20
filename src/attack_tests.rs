@@ -221,8 +221,9 @@ fn everyday_operations_on_this_drive() {
     step("copy a folder on the same drive", copy_into(&bx, &dir.join("copies")).map(|_| ()));
     step("copy a folder to another drive", copy_into(&bx, &other).map(|_| ()));
     step("move a folder to another drive, then undo (moves it back)", move_into(&bx, &other.join("m")).and_then(|(_, u)| undo2(u)));
-    // Root on NFS is mapped to "nobody", so there's no trash folder root controls: refusing is right.
-    let squashed = rustix::process::geteuid().is_root() && rustix::fs::statfs(&dir).is_ok_and(|s| s.f_type as i64 == 0x6969);
+    // Root on NFS is mapped to "nobody", and an SMB share mounted for a user shows every file as theirs:
+    // either way there's no trash folder root controls, so refusing is right.
+    let squashed = rustix::process::geteuid().is_root() && rustix::fs::statfs(&dir).is_ok_and(|s| matches!(s.f_type as i64, 0x6969 | 0xFF53_4D42 | 0xFE53_4D42));
     if squashed {
         let r = trash(&a); println!("    root on NFS, trash: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok".into()));
         if let Ok((_, u)) = r { let _ = undo(u); }
@@ -248,7 +249,42 @@ fn everyday_operations_on_this_drive() {
     }
     if links { assert_eq!(std::fs::read_link(bx.join("link")).unwrap(), Path::new("sub/big")); }
     assert!(!dir.join("copies/box").exists() && !other.join("m/box").exists(), "leftovers");
+    for d in [dir.clone(), dir.join("copies"), other.clone(), other.join("m")] {
+        let part = std::fs::read_dir(&d).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".bloatmap-part"));
+        assert!(part.is_none(), "copy temp left behind: {:?}", part.map(|e| e.path()));
+    }
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// Network shares (fs-matrix.sh with FLAKY=1): copy BM_SRC into BM_DEST while the script cuts the share
+/// off. A copy that finishes must be exact; one that fails must leave nothing under the real name, and a
+/// temp file it couldn't clean up must be named in the message. The script touches BM_BACK once the share
+/// is reachable again; BM_FAILED is touched here when the copy fails, so the script can stop waiting.
+#[test] #[ignore]
+fn copy_through_a_share_outage() {
+    let env = |k: &str| PathBuf::from(std::env::var(k).expect(k));
+    let (src, dest) = (env("BM_SRC"), env("BM_DEST"));
+    let to = dest.join(src.file_name().unwrap());
+    let started = std::time::Instant::now();
+    let r = copy_into(&src, &dest);
+    println!("    copy ended after {:.0}s: {}", started.elapsed().as_secs_f64(), r.as_ref().map_or_else(|e| format!("failed ({})", e.msg), |_| "ok".into()));
+    if r.is_err() {
+        std::fs::write(env("BM_FAILED"), "").unwrap();
+        let back = env("BM_BACK");
+        for _ in 0..600 { if back.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(500)); }
+    }
+    match &r {
+        Ok(_) => assert!(std::fs::read(&to).unwrap() == std::fs::read(&src).unwrap(), "the finished copy differs from the original"),
+        Err(e) => {
+            assert!(!exists(to.to_str().unwrap()), "a failed copy left a file under the real name");
+            // A soft mount keeps failing for a while after the share is back.
+            let mut list = std::fs::read_dir(&dest);
+            for _ in 0..120 { if list.is_ok() { break; } std::thread::sleep(std::time::Duration::from_millis(500)); list = std::fs::read_dir(&dest); }
+            let part = list.unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".bloatmap-part"));
+            if let Some(p) = part { assert!(e.msg.contains(".bloatmap-part"), "{} left behind without a word", p.path().display()); }
+        }
+    }
+    if std::env::var("BM_EXPECT").as_deref() == Ok("ok") { assert!(r.is_ok(), "a hard mount should ride out the outage"); }
 }
 
 /// btrfs only, as root (fs-matrix.sh): a subvolume with a snapshot of it. The snapshot isn't scanned or

@@ -274,7 +274,8 @@ fn folder_rows_with_more_than_200_items() {
     let t = crate::test_dir("folder-rows");
     let _ = std::fs::remove_dir_all(&t);
     std::fs::create_dir_all(t.join("big")).unwrap();
-    for k in 0..250 { std::fs::write(t.join("big").join(k.to_string()), "x").unwrap(); }
+    // 4 KB: NTFS keeps tiny files inside its file table, where they take no space and aren't listed.
+    for k in 0..250 { std::fs::write(t.join("big").join(k.to_string()), [b'x'; 4096]).unwrap(); }
     let tree = scan::scan(&t, &Default::default()).unwrap();
     let big = tree.find(&t.join("big")).unwrap();
     let rows = folder_rows(&tree, &[0, big].into_iter().collect());

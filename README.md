@@ -75,7 +75,7 @@ cargo build --release
 
 Runs on Wayland and X11.
 
-Tests run with `cargo test`. The reflink and merge checks only run when the repo sits on btrfs or XFS, and are skipped elsewhere.
+Tests run with `cargo test`. The reflink and merge checks only run when the repo sits on btrfs or XFS, and are skipped elsewhere. The filesystem tests in a VM are described in [vm/README.md](vm/README.md).
 
 ## Controls
 
@@ -111,7 +111,7 @@ Backups get extra care, since they're what you reach for on your worst day. bloa
 
 A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.
 
-The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS and NFS, as root and as a normal user. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, as root and as a normal user, and can make the network shares slow, lossy and drop out mid-copy. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## Files it keeps, and removing it
 
