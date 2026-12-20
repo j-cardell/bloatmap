@@ -30,6 +30,8 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 
 ![Right-click menu](docs/menu.png)
 
+![Several items picked at once](docs/select.png)
+
 ## What it doesn't do yet
 
 It's Linux only. It uses Linux specific calls for scanning and the btrfs/XFS features, so a Mac or Windows port isn't planned.
