@@ -109,7 +109,8 @@ pub struct App {
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
     focus_goto: bool,
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
-    backup_cache: std::collections::HashMap<PathBuf, Option<Found>>, // backups::classify per path, cleared on rescan
+    backups: backups::Lookup, // which paths are in backups, looked up off the UI thread
+    dest_check: (String, bool, Vec<String>), // the Move/Copy box: text, is it a folder, suggestions
 }
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
@@ -224,7 +225,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), fs_network: false, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backup_cache: Default::default(),
+            fs_line: String::new(), fs_network: false, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
         };
         app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
@@ -232,7 +233,7 @@ impl App {
     }
 
     fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
-        self.backup_cache.clear();
+        self.backups.clear();
         if target.is_none() {
             self.settings.last_folder = Some(path.clone());
             let info = scan::fs_info(&path);
@@ -569,15 +570,13 @@ impl App {
         }
     }
 
-    /// Whether `p` is in a backup or snapshot (cached: it takes a few system calls per folder above it).
-    fn backup(&mut self, p: &Path) -> Option<Found> {
-        if self.backup_cache.len() > 4096 { self.backup_cache.clear(); }
-        self.backup_cache.entry(p.to_path_buf()).or_insert_with(|| backups::classify(p)).clone()
-    }
+    /// Whether `p` is in a backup or snapshot. None until the background lookup answers (the window redraws then).
+    fn backup(&mut self, p: &Path) -> Option<Found> { self.backups.get(p).flatten() }
 
     /// Keys act on what's under the pointer: if that's in a locked backup, say so instead.
+    /// Not known yet: go ahead, the operation checks again before changing anything.
     fn backup_blocks(&mut self, p: &Path) -> bool {
-        match backups::check(p) { Ok(()) => false, Err(e) => { self.toast(format!("Not changed: {e}")); true } }
+        match self.backup(p).and_then(|f| backups::refusal(&f)) { None => false, Some(e) => { self.toast(format!("Not changed: {e}")); true } }
     }
 
     fn trash_item(&mut self, i: usize) {
@@ -705,9 +704,11 @@ impl App {
                     ui.add_space(6.0);
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
-                    for s in suggest(dest) { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
-                    let ok = untilde(dest.trim()).is_dir();
-                    let blocked = backups::check(&untilde(dest.trim()).join(path.file_name().unwrap_or_default())).err();
+                    // Once per change of the text, not every frame: on a network share each look can be slow.
+                    if self.dest_check.0 != *dest { self.dest_check = (dest.clone(), untilde(dest.trim()).is_dir(), suggest(dest)); }
+                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
+                    let ok = self.dest_check.1;
+                    let blocked = self.backup(&untilde(dest.trim()).join(path.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f));
                     if let Some(e) = &blocked { ui.colored_label(red, format!("Can't {} there: {e}.", if *copy { "copy" } else { "move" })); }
                     let ok = ok && blocked.is_none();
                     ui.add_space(4.0);
@@ -766,7 +767,7 @@ impl App {
     /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
     fn frees_line(&mut self, ui: &mut egui::Ui, i: usize) {
         // Inside a backup that can't be changed right now, "deleting frees…" is no help.
-        if let Some(f) = self.backup(&self.tree.path(i)) && (f.tier == Tier::Locked || (f.tier == Tier::Guarded && backups::unlocked().is_none_or(|(r, _)| r != f.root))) { return; }
+        if self.backup(&self.tree.path(i)).and_then(|f| backups::refusal(&f)).is_some() { return; }
         let key = (self.tree_version, i);
         if !self.frees.iter().any(|f| f.key == key) {
             if self.frees.len() >= 2 { let old = self.frees.remove(0); old.job.cancel.store(true, Relaxed); }

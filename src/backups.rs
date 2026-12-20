@@ -6,8 +6,10 @@
 //! - `Guarded`: a backup tool's folder made of plain files (Timeshift rsync, Back In Time, rsnapshot).
 //!   Read-only until the user unlocks it on purpose, for 10 minutes at most.
 //! - `Hint`: only the name suggests a backup. Nothing is locked; the card says so.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,13 +151,79 @@ pub fn unlocked() -> Option<(PathBuf, Duration)> {
 }
 
 /// Whether bloatmap may change `path`. The reason, for people, when it may not.
-pub fn check(path: &Path) -> Result<(), String> {
-    match classify(path) {
-        Some(f) if f.tier == Tier::Locked => Err(format!("that's inside {}. It's a backup, so bloatmap won't change anything in it", f.what)),
-        Some(f) if f.tier == Tier::Guarded && unlocked().is_none_or(|(r, _)| r != f.root) =>
-            Err(format!("that's inside {}, which bloatmap keeps read-only. Right-click it and choose Unlock changes if you really mean to", f.what)),
-        _ => Ok(()),
+pub fn check(path: &Path) -> Result<(), String> { classify(path).and_then(|f| refusal(&f)).map_or(Ok(()), Err) }
+
+/// Why nothing inside `f` may change right now, or None if it may.
+pub fn refusal(f: &Found) -> Option<String> {
+    match f.tier {
+        Tier::Locked => Some(format!("that's inside {}. It's a backup, so bloatmap won't change anything in it", f.what)),
+        Tier::Guarded if unlocked().is_none_or(|(r, _)| r != f.root) =>
+            Some(format!("that's inside {}, which bloatmap keeps read-only. Right-click it and choose Unlock changes if you really mean to", f.what)),
+        _ => None,
     }
+}
+
+/// `classify` on a background thread, for the window. On a network share one lookup can take
+/// seconds (a NAS waking a sleeping disk for a file that isn't there), and the window must never
+/// wait for that. Operations still call `check` themselves before changing anything.
+pub struct Lookup {
+    queue: Arc<(Mutex<Vec<PathBuf>>, Condvar)>, // newest last: what's under the pointer now goes first
+    rx: Receiver<(PathBuf, Option<Found>)>,
+    done: HashMap<PathBuf, Option<Found>>,
+    pending: HashSet<PathBuf>,
+}
+
+impl Lookup {
+    /// `wake` is called after each answer, so the window can redraw.
+    pub fn new(wake: impl Fn() + Send + 'static) -> Lookup {
+        let queue: Arc<(Mutex<Vec<PathBuf>>, Condvar)> = Arc::default();
+        let (tx, rx) = channel();
+        let q = queue.clone();
+        std::thread::spawn(move || loop {
+            let p = {
+                let mut v = q.1.wait_while(q.0.lock().unwrap(), |v| v.is_empty()).unwrap();
+                v.pop().unwrap()
+            };
+            let f = classify(&p);
+            if tx.send((p, f)).is_err() { return; }
+            wake();
+        });
+        Lookup { queue, rx, done: HashMap::new(), pending: HashSet::new() }
+    }
+
+    /// The answer for `p`: None while it's still being looked up.
+    pub fn get(&mut self, p: &Path) -> Option<Option<Found>> {
+        for (p, f) in self.rx.try_iter() { self.pending.remove(&p); self.done.insert(p, f); }
+        if let Some(f) = self.done.get(p) { return Some(f.clone()); }
+        if self.pending.insert(p.to_path_buf()) {
+            let mut v = self.queue.0.lock().unwrap();
+            v.push(p.to_path_buf());
+            if v.len() > 64 { let old = v.remove(0); self.pending.remove(&old); } // the pointer moved on long ago
+            self.queue.1.notify_one();
+        }
+        None
+    }
+
+    /// Forget answers (after a rescan, folders may have changed).
+    pub fn clear(&mut self) { self.done.clear(); }
+}
+
+#[test]
+fn lookup_answers_without_blocking() {
+    let mut l = Lookup::new(|| {});
+    let t = std::env::temp_dir().join(format!("bloatmap-lookup-{}", std::process::id()));
+    std::fs::create_dir_all(t.join("borg/data")).unwrap();
+    std::fs::write(t.join("borg/README"), "This is a Borg Backup repository.\n").unwrap();
+    let p = t.join("borg/data");
+    assert_eq!(l.get(&p), None, "the first ask only queues it");
+    let start = Instant::now();
+    let got = loop {
+        if let Some(f) = l.get(&p) { break f; }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(got.map(|f| f.tier), Some(Tier::Locked));
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[test]
