@@ -22,13 +22,14 @@ The script boots a throwaway Fedora VM and runs the file operation tests on real
   | Arch | `sudo pacman -S qemu-base xorriso openssh` |
   | openSUSE | `sudo zypper install qemu-x86 qemu-tools xorriso openssh-clients` |
 
-- About 2 GB of free disk space: 600 MB for the image here, and the rest for the VM's temporary overlay.
+- About 3 GB of free disk space: 600 MB for the Fedora image, 1.2 GB for the prepared copy with the test tools, and the rest for each run's temporary overlay.
+- Internet access on the first run only, to download the image and the test tools. Later runs need no network.
 
 The VM gets 4 GB of memory and 4 CPU cores while it runs.
 
 ## The image
 
-Everyone runs the same image so results match: the Fedora 45 Cloud Base image, `fedora45.qcow2` in this folder.
+Everyone runs the same image so results match: the Fedora 45 Cloud Base image, `fedora45.qcow2` in this folder. Your own distro doesn't matter; it only runs qemu.
 
 The first run downloads it and checks its SHA-256 before using it. To get it yourself instead (behind a proxy, from a mirror, or ahead of time):
 
@@ -40,7 +41,9 @@ echo "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0  fedora45
 
 Any Fedora mirror carrying the same file works. If the checksum doesn't match, don't use the file.
 
-The image is only ever read. Each run boots a copy-on-write overlay in a temporary folder and deletes it when the run ends, even if it fails, so every run starts from the same clean system.
+On the first run the script also boots it once, installs the test tools (filesystem tools, NFS, Samba, netem), and saves the result as `fedora45-tools-<hash>.qcow2`. Every later run boots that copy, so it starts in seconds with the same package versions each time. The hash comes from the package list in the script: change the list and the next run builds a new copy and deletes the old one.
+
+The images are only ever read. Each run boots a copy-on-write overlay in a temporary folder and deletes it when the run ends, even if it fails, so every run starts from the same clean system.
 
 ## Running
 
@@ -58,4 +61,4 @@ Each check prints `ok` or `BROKEN`, and the last line counts the broken ones.
 
 ## Cleaning up
 
-Delete `fedora45.qcow2` at any time to free the space. The next run downloads it again.
+Delete the `.qcow2` files at any time to free the space. The next run downloads and prepares them again.

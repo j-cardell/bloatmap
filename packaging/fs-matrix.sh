@@ -6,10 +6,12 @@
 # POSIX ones. Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
 #   packaging/fs-matrix.sh
 set -euo pipefail
+# Everything the VM needs (plus kernel-modules-extra for its kernel). Changing this list rebuilds vm/fedora45-tools-*.qcow2.
+PKGS="dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux samba cifs-utils iproute-tc nftables"
 
 if [ "${1:-}" = inside ]; then # in the VM, as root
     FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb}
-    dnf -y -q install dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux samba cifs-utils >/dev/null
+    rpm -q $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null || dnf -y -q install $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice
     a=$(id -u alice)
     # Client and server are the same machine here, so recent kernels skip the network for file data
@@ -26,7 +28,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     printf 'smbtest1\nsmbtest1\n' | smbpasswd -s -a smbu >/dev/null; systemctl restart smb
     if [ -n "${FLAKY:-}" ]; then
         # Share traffic goes over loopback (ssh doesn't): make it slow and lossy, and get ready to cut it off.
-        dnf -y -q install "kernel-modules-extra-$(uname -r)" iproute-tc nftables >/dev/null; modprobe sch_netem
+        modprobe sch_netem
         tc qdisc add dev lo root netem delay 30ms 10ms loss 1% rate 40mbit
         nft add table inet flaky; nft add chain inet flaky in '{ type filter hook input priority 0 ; }'
         head -c 100M /dev/urandom > /var/tmp/src.bin; chmod 644 /var/tmp/src.bin
@@ -144,7 +146,8 @@ w=$(mktemp -d); qpid=
 trap '[ -n "$qpid" ] && kill $qpid 2>/dev/null; rm -rf "$w"' EXIT
 FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb} # or pick some: FS="nfs smb" packaging/fs-matrix.sh
 ssh-keygen -q -t ed25519 -N '' -f "$w/key"
-cat > "$w/user-data" <<EOC
+boot() { # base image: start a throwaway overlay of it and wait for ssh
+    cat > "$w/user-data" <<EOC
 #cloud-config
 users:
   - name: tester
@@ -152,17 +155,36 @@ users:
     sudo: ALL=(ALL) NOPASSWD:ALL
     ssh_authorized_keys: [$(cat "$w/key.pub")]
 EOC
-printf 'instance-id: bloatmap-fs\nlocal-hostname: bloatmap-fs\n' > "$w/meta-data"
-xorriso -as mkisofs -quiet -o "$w/seed.iso" -V cidata -J -r "$w/user-data" "$w/meta-data"
-qemu-img create -q -f qcow2 -F qcow2 -b "$img" "$w/disk.qcow2" 20G # changes go here; the image stays clean
-port=$((20000 + RANDOM % 20000))
-qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 -display none -serial "file:$w/console.log" \
-    -drive "file=$w/disk.qcow2,if=virtio" -drive "file=$w/seed.iso,media=cdrom" \
-    -nic "user,model=virtio,hostfwd=tcp:127.0.0.1:$port-:22" </dev/null &
-qpid=$!
-ssh=(ssh -q -p "$port" -i "$w/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 tester@127.0.0.1)
-for i in $(seq 60); do "${ssh[@]}" true 2>/dev/null && break; sleep 3; done
-"${ssh[@]}" true || { echo "VM didn't come up; console log:"; tail -20 "$w/console.log"; exit 1; }
+    # A new instance id every boot, so cloud-init sets up the user and key again on a prepared image.
+    printf 'instance-id: bloatmap-fs-%s\nlocal-hostname: bloatmap-fs\n' "$RANDOM$RANDOM" > "$w/meta-data"
+    rm -f "$w/seed.iso" "$w/disk.qcow2"
+    xorriso -as mkisofs -quiet -o "$w/seed.iso" -V cidata -J -r "$w/user-data" "$w/meta-data"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$1" "$w/disk.qcow2" 20G # changes go here; the image stays clean
+    port=$((20000 + RANDOM % 20000))
+    qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 4 -display none -serial "file:$w/console.log" \
+        -drive "file=$w/disk.qcow2,if=virtio" -drive "file=$w/seed.iso,media=cdrom" \
+        -nic "user,model=virtio,hostfwd=tcp:127.0.0.1:$port-:22" </dev/null &
+    qpid=$!
+    ssh=(ssh -q -p "$port" -i "$w/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 tester@127.0.0.1)
+    for i in $(seq 60); do "${ssh[@]}" true 2>/dev/null && break; sleep 3; done
+    "${ssh[@]}" true || { echo "VM didn't come up; console log:"; tail -20 "$w/console.log"; exit 1; }
+}
+
+# The tools are installed once into a copy of the image, then every run boots that copy: no downloads,
+# and the same package versions each time.
+tools=$cache/fedora45-tools-$(echo "$PKGS" | sha256sum | cut -c1-8).qcow2
+if [ ! -f "$tools" ]; then
+    echo "Installing the test tools into vm/$(basename "$tools") (first run only)"
+    boot "$img"
+    "${ssh[@]}" "sudo dnf -y -q install $PKGS \"kernel-modules-extra-\$(uname -r)\" >/dev/null && sudo dnf clean all >/dev/null"
+    "${ssh[@]}" "sudo poweroff" || true
+    for i in $(seq 60); do kill -0 $qpid 2>/dev/null || break; sleep 2; done
+    if kill -0 $qpid 2>/dev/null; then echo "the VM didn't shut down; not saving the prepared image"; exit 1; fi
+    qpid=
+    qemu-img convert -O qcow2 "$w/disk.qcow2" "$tools.part" && mv "$tools.part" "$tools"
+    for f in "$cache"/fedora45-tools-*.qcow2; do [ "$f" = "$tools" ] || rm -f "$f"; done # older package lists
+fi
+boot "$tools"
 "${ssh[@]}" "sudo tee /t >/dev/null && sudo chmod 755 /t" < "$bin"
 "${ssh[@]}" "sudo tee /attack.sh >/dev/null" < packaging/attack.sh
 "${ssh[@]}" "sudo tee /fs-matrix.sh >/dev/null" < packaging/fs-matrix.sh
