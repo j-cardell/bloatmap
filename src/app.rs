@@ -112,7 +112,7 @@ pub struct App {
     focus_goto: bool,
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
     backups: backups::Lookup, // which paths are in backups, looked up off the UI thread
-    dest_check: (String, bool, Vec<String>), // the Move/Copy box: text, is it a folder, suggestions
+    dest_check: (String, bool, Vec<String>, Option<Instant>), // the Move/Copy box: text, is it a folder, suggestions, when checked
     selected: Vec<usize>, // Ctrl+click picks; indices of `tree`, valid only while tree_version == sel_version
     sel_version: u64,
     sel_anchor: Option<usize>, // last row picked in the Folders panel, for Shift+click ranges
@@ -935,7 +935,13 @@ impl App {
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     // Once per change of the text, not every frame: on a network share each look can be slow.
-                    if self.dest_check.0 != *dest { let d = untilde(dest.trim()); self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest)); }
+                    // Not a folder yet: look again every 2 s, so a share that comes back is noticed without retyping.
+                    let stale = !self.dest_check.1 && self.dest_check.3.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+                    if self.dest_check.0 != *dest || stale {
+                        let d = untilde(dest.trim());
+                        self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest), Some(Instant::now()));
+                    }
+                    if !self.dest_check.1 { ui.ctx().request_repaint_after(Duration::from_secs(2)); }
                     for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
                     let ok = self.dest_check.1;
                     let to = untilde(dest.trim());
