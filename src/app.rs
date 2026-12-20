@@ -166,6 +166,38 @@ fn places() -> Vec<(String, PathBuf)> {
     out
 }
 
+const MAX_KIDS: usize = 200;
+
+/// The Folders panel's visible rows: (node, depth). `usize::MAX - folder` stands for "… N more" under that folder.
+fn folder_rows(t: &Tree, expanded: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
+    let mut rows = vec![];
+    let mut stack = vec![(0usize, 0usize)];
+    while let Some((i, d)) = stack.pop() {
+        rows.push((i, d));
+        if i >= t.nodes.len() { continue; } // a "… N more" row, not a node
+        if t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0 && expanded.contains(&i) {
+            let kids: Vec<usize> = t.children(i).filter(|&c| t.nodes[c].size > 0).collect();
+            if kids.len() > MAX_KIDS { stack.push((usize::MAX - i, d + 1)); }
+            for &c in kids.iter().take(MAX_KIDS).rev() { stack.push((c, d + 1)); }
+        }
+    }
+    rows
+}
+
+#[test]
+fn folder_rows_with_more_than_200_items() {
+    let t = crate::test_dir("folder-rows");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("big")).unwrap();
+    for k in 0..250 { std::fs::write(t.join("big").join(k.to_string()), "x").unwrap(); }
+    let tree = scan::scan(&t, &Default::default()).unwrap();
+    let big = tree.find(&t.join("big")).unwrap();
+    let rows = folder_rows(&tree, &[0, big].into_iter().collect());
+    assert_eq!(rows.len(), 1 + 1 + MAX_KIDS + 1, "root, big, 200 items, then one '… 50 more' row");
+    assert_eq!(rows.last().unwrap().0, usize::MAX - big);
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
 fn tilde(p: &Path) -> String {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap().display()).trim_end_matches('/').to_string(),
@@ -930,23 +962,12 @@ impl App {
         let follow = self.panel_focus != self.focus;
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
         self.expanded.insert(0);
-        const MAX_KIDS: usize = 200;
-        // Visible rows: (node, depth); usize::MAX marks "…N more" under the previous folder.
-        let mut rows: Vec<(usize, usize, usize)> = vec![];
-        let mut stack = vec![(0usize, 0usize)];
-        while let Some((i, d)) = stack.pop() {
-            rows.push((i, d, 0));
-            if t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0 && self.expanded.contains(&i) {
-                let kids: Vec<usize> = t.children(i).filter(|&c| t.nodes[c].size > 0).collect();
-                if kids.len() > MAX_KIDS { stack.push((usize::MAX - i, d + 1)); }
-                for &c in kids.iter().take(MAX_KIDS).rev() { stack.push((c, d + 1)); }
-            }
-        }
+        let rows = folder_rows(&t, &self.expanded);
         let font = egui::FontId::proportional(13.0);
         let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
         let (mut toggle, mut go) = (None, None);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (i, d, _) in rows {
+            for (i, d) in rows {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::click());
                 let painter = ui.painter_at(rect);
                 let x = rect.left() + 6.0 + d as f32 * 14.0;
