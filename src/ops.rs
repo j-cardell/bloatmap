@@ -23,10 +23,13 @@ impl Undo {
 
 /// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
 #[derive(Debug)]
-pub struct Fail { pub msg: String, pub partial: bool }
-impl From<Error> for Fail { fn from(e: Error) -> Self { Fail { msg: e.to_string(), partial: false } } }
-fn fail(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: false } }
-fn partial(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: true } }
+/// `denied`: refused by file permissions and nothing was changed, so it can be retried as root.
+pub struct Fail { pub msg: String, pub partial: bool, pub denied: bool }
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self { Fail { denied: e.kind() == std::io::ErrorKind::PermissionDenied, msg: e.to_string(), partial: false } }
+}
+fn fail(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: false, denied: false } }
+fn partial(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: true, denied: false } }
 pub type Result<T> = std::result::Result<T, Fail>;
 
 /// Device and mount id. A btrfs subvolume changes the device; a bind mount on the same drive only
@@ -99,10 +102,24 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// FAT and exFAT don't store owners: everything belongs to whoever mounted the drive.
-fn has_owners(p: &Path) -> bool {
-    const MSDOS: i64 = 0x4d44;
-    const EXFAT: i64 = 0x2011_BAB0;
-    rustix::fs::statfs(p).map_or(true, |s| !matches!(s.f_type as i64, MSDOS | EXFAT))
+const MSDOS: i64 = 0x4d44;
+const EXFAT: i64 = 0x2011_BAB0;
+fn fs_type(p: &Path) -> i64 { rustix::fs::statfs(p).map_or(0, |s| s.f_type as i64) }
+fn has_owners(p: &Path) -> bool { !matches!(fs_type(p), MSDOS | EXFAT) }
+
+/// FAT (most USB sticks) can't hold a file of 4 GiB or more. Say so before copying, not after an hour.
+fn fits_on(path: &Path, dir: &Path) -> Result<()> {
+    if fs_type(dir) != MSDOS || fs_type(path) == MSDOS { return Ok(()); }
+    fn biggest(p: &Path) -> Option<(u64, PathBuf)> {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        if m.is_dir() { std::fs::read_dir(p).ok()?.flatten().filter_map(|e| biggest(&e.path())).max() } else { m.is_file().then(|| (m.len(), p.into())) }
+    }
+    match biggest(path) {
+        Some((len, p)) if len > u32::MAX as u64 => Err(fail(format!(
+            "“{}” is {:.1} GB, and this drive is FAT, which can't hold a single file of 4 GiB (4.29 GB) or more. Reformatting the drive as exFAT would fit it",
+            p.file_name().unwrap_or_default().to_string_lossy(), len as f64 / 1e9))),
+        _ => Ok(()),
+    }
 }
 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
@@ -208,7 +225,8 @@ pub fn delete(path: &Path) -> Result<Change> {
     not_backup(path)?;
     guard(path)?;
     no_mounts_inside(path)?;
-    remove(path).map_err(|e| partial(e.to_string()))?;
+    // Stopped by permissions partway: finishing as root is still what was asked for.
+    remove(path).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })?;
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
 
@@ -226,6 +244,7 @@ pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
     not_backup(path)?;
     not_backup(&to)?;
+    fits_on(path, dir)?;
     move_path(path, &to)?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
@@ -234,6 +253,7 @@ pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
     let to = dir.join(name_of(path)?);
     not_backup(&to)?; // copying out of a backup is how people restore files: allowed
     if real(&to).starts_with(real(path)) { return Err(fail("can't copy a folder into itself")); }
+    fits_on(path, dir)?;
     copy_new(path, &to)?;
     Ok(Change { removed: vec![], added: vec![to] })
 }
@@ -379,6 +399,66 @@ fn trash_rename_move_copy_and_undo() {
     assert!(delete(Path::new("/proc")).unwrap_err().msg.contains("mount"));
     delete(&t).unwrap();
     assert!(!t.exists());
+}
+
+/// An operation to run as root (`bloatmap --as-root …` under pkexec) when the user's own permissions aren't enough.
+/// Root runs the same checked functions, so mounts, backups and overwrites are refused the same way.
+#[derive(Clone, Debug)]
+pub enum AsRoot { Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
+
+impl AsRoot {
+    pub fn args(&self) -> Vec<OsString> {
+        let (verb, path, arg): (&str, &Path, Option<&OsStr>) = match self {
+            AsRoot::Delete(p) => ("delete", p, None),
+            AsRoot::Rename(p, n) => ("rename", p, Some(OsStr::new(n))),
+            AsRoot::Move(p, d) => ("move", p, Some(d.as_os_str())),
+            AsRoot::Copy(p, d) => ("copy", p, Some(d.as_os_str())),
+        };
+        [OsStr::new("--as-root"), OsStr::new(verb), path.as_os_str()].into_iter().chain(arg).map(OsStr::to_os_string).collect()
+    }
+
+    /// Parse what `args` made (after the program name).
+    pub fn parse(a: &[OsString]) -> Option<AsRoot> {
+        let [flag, verb, path, rest @ ..] = a else { return None };
+        if flag != "--as-root" { return None; }
+        let path = PathBuf::from(path);
+        Some(match (verb.to_str()?, rest) {
+            ("delete", []) => AsRoot::Delete(path),
+            ("rename", [n]) => AsRoot::Rename(path, n.to_str()?.to_string()),
+            ("move", [d]) => AsRoot::Move(path, d.into()),
+            ("copy", [d]) => AsRoot::Copy(path, d.into()),
+            _ => return None,
+        })
+    }
+
+    pub fn run(&self) -> Result<Change> {
+        match self {
+            AsRoot::Delete(p) => delete(p),
+            AsRoot::Rename(p, n) => rename(p, n).map(|r| r.0),
+            AsRoot::Move(p, d) => move_into(p, d).map(|r| r.0),
+            AsRoot::Copy(p, d) => copy_into(p, d),
+        }
+    }
+
+    /// What changed, for the window that asked (it can't get root's `Change` back).
+    pub fn change(&self) -> Change {
+        let to = |p: &Path, d: &Path| d.join(p.file_name().unwrap_or_default());
+        match self {
+            AsRoot::Delete(p) => Change { removed: vec![p.clone()], added: vec![] },
+            AsRoot::Rename(p, n) => Change { removed: vec![p.clone()], added: vec![p.with_file_name(n)] },
+            AsRoot::Move(p, d) => Change { removed: vec![p.clone()], added: vec![to(p, d)] },
+            AsRoot::Copy(p, d) => Change { removed: vec![], added: vec![to(p, d)] },
+        }
+    }
+}
+
+#[test]
+fn as_root_args_round_trip() {
+    for op in [AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
+        assert_eq!(format!("{:?}", AsRoot::parse(&op.args())), format!("{:?}", Some(op)));
+    }
+    assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
+    assert!(AsRoot::parse(&["--as-root".into(), "delete".into(), "/etc".into(), "extra".into()]).is_none());
 }
 
 #[cfg(test)]

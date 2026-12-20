@@ -227,8 +227,15 @@ pub fn fs_info(path: &Path) -> Option<(String, String, String)> {
     Some((fstype.into(), source.into(), notable.join(", ")))
 }
 
+/// Filesystems that live on another machine: every file read is a network round trip.
+pub fn is_network(fstype: &str) -> bool {
+    matches!(fstype, "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "glusterfs" | "davfs" | "afs" | "lustre")
+        || ["fuse.sshfs", "fuse.rclone", "fuse.gvfsd-fuse", "fuse.s3fs", "fuse.davfs2"].contains(&fstype)
+}
+
 #[test]
 fn fs_info_reads_root_mount() {
+    assert!(is_network("nfs4") && is_network("fuse.sshfs") && !is_network("btrfs") && !is_network("fuse.ntfs-3g"));
     let (fstype, _, _) = fs_info(Path::new("/")).unwrap();
     assert!(!fstype.is_empty());
 }

@@ -31,6 +31,12 @@ fn main() -> eframe::Result {
         // SAFETY: first thing in main, before any other thread exists.
         unsafe { std::env::remove_var(k) }
     }
+    // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(op) = ops::AsRoot::parse(&args) {
+        if let Err(e) = op.run() { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
+        return Ok(());
+    }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let last = settings::load();
     let last = last.last_folder.filter(|p| last.reopen_last && p.is_dir());

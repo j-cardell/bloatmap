@@ -71,7 +71,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_TESTDIR=$d HOME=$(eval echo ~$u) \
                     /t --ignored --exact ops::attack::features_degrade_honestly --nocapture --test-threads=1 2>&1) \
                && grep -q '1 passed' <<<"$out"; then echo "  ok      duplicates and frees as $u"; else echo "  BROKEN  duplicates and frees as $u"; fails=$((fails+1)); fi
-            grep -E '^    (merge|frees|scanned)|assert|panicked' <<<"$out" | sed 's/^ */            /' || true
+            grep -E '^    (merge|frees|scanned|4 GiB)|assert|panicked' <<<"$out" | sed 's/^ */            /' || true
         done
         umount $m
     done
