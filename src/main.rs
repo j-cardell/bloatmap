@@ -27,6 +27,7 @@ fn main() -> eframe::Result {
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.
     if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
+    let extracted = own_extraction();
     for k in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "APPIMAGE_EXTRACT_AND_RUN"] {
         // SAFETY: first thing in main, before any other thread exists.
         unsafe { std::env::remove_var(k) }
@@ -34,7 +35,9 @@ fn main() -> eframe::Result {
     // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(op) = ops::AsRoot::parse(&args) {
-        if let Err(e) = op.run() { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
+        let r = op.run();
+        if let Some(d) = &extracted { let _ = std::fs::remove_dir_all(d); }
+        if let Err(e) = r { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
         return Ok(());
     }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
@@ -74,5 +77,16 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/bloatmap.png")).expect("icon")),
         ..Default::default()
     };
-    eframe::run_native("bloatmap", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, root)))))
+    let r = eframe::run_native("bloatmap", opts, Box::new(move |cc| Ok(Box::new(app::App::new(cc, root)))));
+    if let Some(d) = extracted { let _ = std::fs::remove_dir_all(d); }
+    r
+}
+
+/// The AppImage runtime's extract-and-run mode (used for root, and where FUSE is missing) unpacks to
+/// $TMPDIR/appimage_extracted_<hash> and never removes it; as root that leaves a root-owned copy in /tmp.
+/// It's ours to delete only if we're running from inside it.
+fn own_extraction() -> Option<PathBuf> {
+    let d = std::fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
+    let named = d.file_name()?.to_str()?.starts_with("appimage_extracted_");
+    (named && std::env::current_exe().ok()?.starts_with(&d)).then_some(d)
 }
