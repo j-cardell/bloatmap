@@ -1,7 +1,7 @@
 name: Release
 
 # A version tag (v0.1.0) builds both CPUs and publishes a GitHub release.
-# A tag with a dash (v0.1.0-beta.1) is published as a pre-release.
+# Betas (v0.1.0-beta.2) are normal releases too, so the newest one shows on the repo page.
 # Pull requests that touch packaging only build, to check it still works.
 on:
   push:
@@ -62,5 +62,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum * > SHA256SUMS
-          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes $pre
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
