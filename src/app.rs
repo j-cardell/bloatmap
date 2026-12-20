@@ -166,6 +166,71 @@ fn places() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The deepest folder whose rectangle holds all of `view`.
+fn container(t: &Tree, rects: &[[f32; 4]], view: [f32; 4]) -> usize {
+    let e = view[2].max(view[3]) * 1e-3; // float slack: a view fitted to a folder is "inside" it
+    let holds = |r: [f32; 4]| r[0] <= view[0] + e && r[1] <= view[1] + e && r[0] + r[2] >= view[0] + view[2] - e && r[1] + r[3] >= view[1] + view[3] - e;
+    let mut i = 0;
+    'down: loop {
+        for c in t.children(i) {
+            if t.is_dir(c) && t.nodes[c].flags & SKIPPED == 0 && rects[c][2] > 0.0 && holds(rects[c]) { i = c; continue 'down; }
+        }
+        return i;
+    }
+}
+
+#[test]
+fn container_follows_the_view() {
+    let t = crate::test_dir("container");
+    let _ = std::fs::remove_dir_all(&t);
+    for d in ["a/deep", "b"] { std::fs::create_dir_all(t.join(d)).unwrap(); }
+    std::fs::write(t.join("a/deep/f"), vec![0u8; 300_000]).unwrap();
+    std::fs::write(t.join("b/g"), vec![0u8; 100_000]).unwrap();
+    let tree = scan::scan(&t, &Default::default()).unwrap();
+    let l = layout::compute(&tree, [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [1.0, 1.0], 0);
+    let r = &l.rects;
+    let (a, deep) = (tree.find(&t.join("a")).unwrap(), tree.find(&t.join("a/deep")).unwrap());
+    assert_eq!(container(&tree, r, [0.0, 0.0, 1000.0, 1000.0]), 0, "everything in view: the top folder");
+    assert_eq!(container(&tree, r, r[a]), deep, "a holds only deep, which fills it");
+    let inside = [r[deep][0] + 1.0, r[deep][1] + 1.0, r[deep][2] / 2.0, r[deep][3] / 2.0];
+    assert_eq!(container(&tree, r, inside), deep);
+    let across = [r[a][0], r[a][1], 1000.0, 1000.0];
+    assert_eq!(container(&tree, r, across), 0, "spanning a and b: their parent");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+const MAX_KIDS: usize = 200;
+
+/// The Folders panel's visible rows: (node, depth). `usize::MAX - folder` stands for "… N more" under that folder.
+fn folder_rows(t: &Tree, expanded: &std::collections::HashSet<usize>) -> Vec<(usize, usize)> {
+    let mut rows = vec![];
+    let mut stack = vec![(0usize, 0usize)];
+    while let Some((i, d)) = stack.pop() {
+        rows.push((i, d));
+        if i >= t.nodes.len() { continue; } // a "… N more" row, not a node
+        if t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0 && expanded.contains(&i) {
+            let kids: Vec<usize> = t.children(i).filter(|&c| t.nodes[c].size > 0).collect();
+            if kids.len() > MAX_KIDS { stack.push((usize::MAX - i, d + 1)); }
+            for &c in kids.iter().take(MAX_KIDS).rev() { stack.push((c, d + 1)); }
+        }
+    }
+    rows
+}
+
+#[test]
+fn folder_rows_with_more_than_200_items() {
+    let t = crate::test_dir("folder-rows");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("big")).unwrap();
+    for k in 0..250 { std::fs::write(t.join("big").join(k.to_string()), "x").unwrap(); }
+    let tree = scan::scan(&t, &Default::default()).unwrap();
+    let big = tree.find(&t.join("big")).unwrap();
+    let rows = folder_rows(&tree, &[0, big].into_iter().collect());
+    assert_eq!(rows.len(), 1 + 1 + MAX_KIDS + 1, "root, big, 200 items, then one '… 50 more' row");
+    assert_eq!(rows.last().unwrap().0, usize::MAX - big);
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
 fn tilde(p: &Path) -> String {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap().display()).trim_end_matches('/').to_string(),
@@ -930,23 +995,12 @@ impl App {
         let follow = self.panel_focus != self.focus;
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
         self.expanded.insert(0);
-        const MAX_KIDS: usize = 200;
-        // Visible rows: (node, depth); usize::MAX marks "…N more" under the previous folder.
-        let mut rows: Vec<(usize, usize, usize)> = vec![];
-        let mut stack = vec![(0usize, 0usize)];
-        while let Some((i, d)) = stack.pop() {
-            rows.push((i, d, 0));
-            if t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0 && self.expanded.contains(&i) {
-                let kids: Vec<usize> = t.children(i).filter(|&c| t.nodes[c].size > 0).collect();
-                if kids.len() > MAX_KIDS { stack.push((usize::MAX - i, d + 1)); }
-                for &c in kids.iter().take(MAX_KIDS).rev() { stack.push((c, d + 1)); }
-            }
-        }
+        let rows = folder_rows(&t, &self.expanded);
         let font = egui::FontId::proportional(13.0);
         let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
         let (mut toggle, mut go) = (None, None);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (i, d, _) in rows {
+            for (i, d) in rows {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::click());
                 let painter = ui.painter_at(rect);
                 let x = rect.left() + 6.0 + d as f32 * 14.0;
@@ -1207,6 +1261,10 @@ impl eframe::App for App {
                 self.upload = Some(Arc::new(l.instances));
                 self.layout_version = v;
                 if refit { self.view = self.clamp_view(self.rects[self.focus]); self.anim = None; } // clamp: never a zero-size view
+                // Deeper folders may only now have rectangles: let the current folder catch up with a hand-moved view.
+                else if self.anim.is_none() && self.pending_zoom.is_none() && self.rects.len() == self.tree.nodes.len() {
+                    self.focus = container(&self.tree, &self.rects, self.view);
+                }
             }
         }
         if let Some(p) = self.pending_zoom && self.layout_version == self.tree_version && self.layout_applied == self.layout_seq {
@@ -1447,7 +1505,12 @@ impl eframe::App for App {
                 self.view[1] -= d.y / rect.height() * self.view[3];
                 self.view = self.clamp_view(self.view);
             }
-            if self.view != v { self.last_view_change = Instant::now(); }
+            if self.view != v {
+                self.last_view_change = Instant::now();
+                // Scrolled or dragged by hand: the current folder is whatever now holds the whole view,
+                // so the path, Backspace and double-click match what's on screen.
+                if ready { self.focus = container(&self.tree, &self.rects, self.view); }
+            }
             // Zoomed or panned away from what the current layout was detailed for: refine once the view settles.
             let lv = self.layout_view;
             let v = self.view;
