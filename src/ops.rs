@@ -147,14 +147,19 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
+/// Copied under a hidden name and renamed once complete, so a crash or a kill never leaves a
+/// half-written file under the real name, where it would pass for the finished copy.
 fn copy_new(from: &Path, to: &Path) -> Result<()> {
-    if let Err(e) = copy_all(from, to) {
-        let created = std::fs::symlink_metadata(to).is_ok();
-        if e.kind() == ErrorKind::AlreadyExists && !created { return Err(e.into()); }
-        return match remove(to) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    if exists(to) { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
+    let tmp = to.with_file_name(format!(".bloatmap-part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if exists(&tmp) { return Err(fail(format!("{} is in the way", tmp.display()))); }
+    if let Err(e) = copy_all(from, &tmp).and_then(|()| rename_noreplace(&tmp, to)) {
+        return match remove(&tmp) {
             Ok(()) => Err(e.into()),
-            Err(_) if !created => Err(e.into()),
-            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", to.display()))),
+            Err(_) if !exists(&tmp) => Err(e.into()),
+            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", tmp.display()))),
         };
     }
     Ok(())
@@ -393,6 +398,7 @@ fn trash_rename_move_copy_and_undo() {
     assert_eq!(std::fs::read(t.join("dir/sub/f")).unwrap(), vec![7u8; 300_000]);
     assert_eq!(std::fs::read_link(t.join("dir/link")).unwrap(), Path::new("sub/f"));
     assert!(copy_into(&work.join("dir"), &t).unwrap_err().msg.contains("exists"));
+    assert!(std::fs::read_dir(&t).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("bloatmap-part")), "no temp left behind");
     assert!(copy_into(&work.join("dir"), &work.join("dir/sub")).is_err());
     assert!(move_into(&work.join("dir"), &work.join("dir/sub")).is_err());
     assert!(work.join("dir/sub/f").is_file(), "failed ops leave the original alone");

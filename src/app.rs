@@ -125,6 +125,13 @@ struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpR
 /// A dialog waiting for the user before an operation.
 enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 } }
 
+/// "Copied 2 items to ~/x" while it's still going: "Copying 2 items to ~/x…".
+fn running(done: &str) -> String {
+    const VERBS: [(&str, &str); 6] = [("Moved", "Moving"), ("Copied", "Copying"), ("Deleted", "Deleting"),
+        ("Renamed", "Renaming"), ("Restored", "Restoring"), ("Undone:", "Undoing:")];
+    VERBS.iter().find_map(|(d, r)| done.strip_prefix(d).map(|rest| format!("{r}{rest}…"))).unwrap_or_else(|| format!("{done}…"))
+}
+
 /// The work of `App::run_batch`, apart from the window so tests can run it. `as_root` asks for the password.
 pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
          root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> Result<bool, ops::Fail>) -> Done {
@@ -1611,7 +1618,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("Scroll to zoom · right-click for actions · Ctrl+click to pick several\nAll keys: Help > Keyboard shortcuts").weak().size(11.5));
             if let Some(op) = &self.op {
                 ui.separator();
-                ui.horizontal(|ui| { ui.spinner(); ui.label(format!("{}…", op.done)); });
+                ui.horizontal(|ui| { ui.spinner(); ui.label(running(&op.done)); });
             }
             if let Some((msg, t, good)) = self.toast.clone() {
                 let undoable = good && self.undo.last().is_some_and(|(l, _)| *l == msg);
@@ -1830,6 +1837,12 @@ impl eframe::App for App {
             if home { self.zoom_to(0); }
         });
     }
+}
+
+#[test]
+fn running_messages_say_what_is_happening() {
+    assert_eq!(running("Copied 2 items to ~/x"), "Copying 2 items to ~/x…");
+    assert_eq!(running("Undone: Moved “a” to the trash"), "Undoing: Moved “a” to the trash…");
 }
 
 #[test]
