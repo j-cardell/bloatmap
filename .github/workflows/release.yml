@@ -62,4 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          # GitHub's list of merged pull requests, without "by @name" on every line or a "New Contributors" section.
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body \
+            | sed -E 's# by @[^ ]+ in https://github.com/[^ ]+/pull/([0-9]+)# (\#\1)#' | sed '/^## New Contributors/,/^$/d' > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
