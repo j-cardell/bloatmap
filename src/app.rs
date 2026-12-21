@@ -1339,14 +1339,16 @@ impl App {
         v
     }
 
-    /// "Images + Video in Games + Caches", and the color of its first part.
-    fn filter_label(&self) -> (String, u32) {
+    /// "Images + Video in Games + Caches", and the color of its first part. `place`: name the scanned
+    /// folder when no collection is picked, so it reads "files in ~/Downloads not changed in 1 year".
+    fn filter_label(&self, place: bool) -> (String, u32) {
         let f = self.filter;
         let kinds: Vec<usize> = (0..KINDS.len()).filter(|&k| f.kinds & 1 << k != 0).collect();
         let colls: Vec<usize> = (0..self.collections.len()).filter(|&k| f.colls & 1 << k != 0).collect();
         let join = |v: Vec<&str>| v.join(" + ");
         let k = join(kinds.iter().map(|&k| KINDS[k].0).collect());
-        let c = join(colls.iter().map(|&k| self.collections[k].name).collect());
+        let mut c = join(colls.iter().map(|&k| self.collections[k].name).collect());
+        if c.is_empty() && place { c = self.full_rel_root(); }
         let mut label = match (k.is_empty(), c.is_empty()) { (false, false) => format!("{k} in {c}"), (true, _) => c, (_, true) => k };
         if f.age > 0 {
             let age = format!("not changed in {}", AGES[f.age as usize - 1].0);
@@ -1367,8 +1369,7 @@ impl App {
 
     fn rel_path(&self, i: usize) -> String {
         if i == 0 && !self.filter.is_all() {
-            let (label, _) = self.filter_label();
-            return if self.filter.colls == 0 { format!("{label} in {}", self.full_rel_root()) } else { label };
+            return self.filter_label(true).0;
         }
         let p = self.tree.path(i);
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1594,7 +1595,7 @@ impl eframe::App for App {
                 if self.is_root { ui.label(egui::RichText::new("ROOT").strong().color(Color32::WHITE)); ui.separator(); }
                 if unlocked.is_some() { ui.label(egui::RichText::new("BACKUP UNLOCKED").strong().color(Color32::WHITE)); ui.separator(); }
                 // While filtered, say so loudly, with a one-click way back.
-                let active = (!self.filter.is_all()).then(|| self.filter_label());
+                let active = (!self.filter.is_all()).then(|| self.filter_label(false));
                 if let Some((name, col)) = active {
                     let total = self.full.nodes.first().map_or(0, |n| n.size);
                     egui::Frame::NONE.fill(color(col).gamma_multiply(0.3)).stroke(egui::Stroke::new(1.0, color(col)))
@@ -1630,7 +1631,7 @@ impl eframe::App for App {
                 ui.add_space(6.0);
             }
             let files = self.file_count; // counted once per view change, never per frame
-            ui.label(egui::RichText::new(format!("{} · {files} files · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), self.scan_secs)).weak());
+            ui.label(egui::RichText::new(format!("{} · {files} file{} · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), if files == 1 { "" } else { "s" }, self.scan_secs)).weak());
             let [snap, other, unread] = self.skipped;
             if snap + other + unread > 0 {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
