@@ -68,6 +68,12 @@ install -Dm644 bloatmap.svg ~/.local/share/icons/hicolor/scalable/apps/bloatmap.
 
 On NixOS, run the AppImage with `appimage-run`. On musl distros like Alpine, build it from source.
 
+## Updates
+
+bloatmap doesn't go online unless you let it. The first time it runs it asks whether to check for new versions at startup, and if you'd rather not, whether to tell you about security fixes only. You can change that in Edit > Preferences, or check yourself with Help > Check for updates.
+
+A check asks GitHub for this project's list of releases (with `curl`) and sends nothing about you or your files. GitHub sees your IP address, like it does when you open the page. bloatmap never downloads or installs anything by itself, and never checks when running as root.
+
 ## Building
 
 You need a recent stable Rust (1.88 or newer) and a GPU that supports Vulkan or OpenGL.

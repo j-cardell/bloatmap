@@ -4,6 +4,7 @@ use crate::tree::*;
 use crate::collections::{self, Collection};
 use crate::{actions, layout, ops};
 use crate::settings::{Settings, ThemeMode};
+use crate::updates::{self, Check, Update};
 use crate::backups::{self, Found, Tier};
 use eframe::egui::{self, Color32, Pos2, Rect};
 use eframe::egui_wgpu;
@@ -128,6 +129,9 @@ pub struct App {
     menu_target: Option<(usize, u64)>, // node and the tree_version it belongs to: an index from another view is meaningless
     toast: Option<(String, Instant, bool)>, // message, when it appeared, whether it's good news
     failures: Vec<String>, // operations that failed, on screen until dismissed: a long copy can fail while nobody's looking
+    update_rx: Option<(Receiver<updates::Answer>, bool)>, // a running check, and whether you asked for it
+    update: Option<Update>, // on offer in the strip
+    asked_all: bool, // said no to hearing about every version: ask about security ones
     frees: Vec<FreesCheck>,
     dupes: Option<Dupes>,
     theme: crate::theme::Theme,
@@ -430,13 +434,73 @@ impl App {
             layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
-            menu_target: None, toast: None, failures: vec![], frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
+            menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
             fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
         app.start_scan(root, None);
+        if matches!(app.settings.updates, Check::All | Check::Security) { app.check_updates(false); }
         app
+    }
+
+    /// Look for a newer version on a thread. Never as root: that window is for one job.
+    fn check_updates(&mut self, asked: bool) {
+        if self.is_root || self.update_rx.is_some() { return; }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || { let _ = tx.send(updates::check()); });
+        self.update_rx = Some((rx, asked));
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let Some((rx, asked)) = &self.update_rx else { return };
+        let asked = *asked;
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint_after(Duration::from_millis(200)); return; }
+            Err(_) => Err("the check stopped unexpectedly".into()),
+        };
+        self.update_rx = None;
+        match r {
+            Ok(Some(u)) if asked || updates::worth_saying(&u, self.settings.updates, &self.settings.skipped) => self.update = Some(u),
+            Ok(None) if asked => self.done(format!("bloatmap {} is the newest version", env!("CARGO_PKG_VERSION"))),
+            Err(e) => { // being offline at startup is nothing to bother you with
+                log(&format!("Couldn't check for updates: {e}"));
+                if asked { self.failures.push(format!("{}  Couldn't check for updates: {e}. You can look at {}", &ops::local_time()[11..16], updates::PAGE)); }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    /// The strip about updates: the question at first, later a new version.
+    fn updates_strip(&mut self, ui: &mut egui::Ui) {
+        if self.is_root { return; }
+        let ask = self.settings.updates == Check::Ask;
+        if !ask && self.update.is_none() { return; }
+        egui::Panel::bottom("updates").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| if let Some(u) = &self.update {
+                let (text, col) = if u.security { (format!("bloatmap {} is out, with a security fix", u.version), Color32::from_rgb(242, 193, 78)) }
+                    else { (format!("bloatmap {} is out", u.version), ui.visuals().strong_text_color()) };
+                ui.colored_label(col, text);
+                let open = ui.button("See what's new").on_hover_text("Opens the download page on GitHub").clicked();
+                let skip = ui.button("Skip this version").on_hover_text("Don't mention it again. You'll still hear about the next one.").clicked();
+                if skip { self.settings.skipped = u.version.clone(); }
+                if skip || ui.button("Later").clicked() { self.update = None; }
+                if open && let Err(e) = actions::open(Path::new(updates::PAGE)) { self.toast(format!("Couldn't open the browser: {e}")); }
+            } else if !self.asked_all {
+                ui.strong("Check for new versions when bloatmap starts?");
+                ui.label("It asks GitHub for the list of releases, and sends nothing about you or your files.");
+                if ui.button("Yes").clicked() { self.settings.updates = Check::All; self.check_updates(false); }
+                if ui.button("No").clicked() { self.asked_all = true; }
+            } else {
+                ui.strong("Only tell you about security fixes?");
+                ui.label("It still asks GitHub at startup, but says nothing unless an update fixes a security problem.");
+                if ui.button("Yes").clicked() { self.settings.updates = Check::Security; self.check_updates(false); }
+                if ui.button("No, never check").clicked() { self.settings.updates = Check::Never; }
+            });
+            ui.add_space(4.0);
+        });
     }
 
     fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
@@ -613,6 +677,7 @@ impl App {
                     if let Err(e) = actions::open(Path::new("https://github.com/j-cardell/bloatmap/issues")) { self.toast(format!("Couldn't open the browser: {e}")); }
                     ui.close();
                 }
+                if !self.is_root && ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Check for updates")).clicked() { self.check_updates(true); ui.close(); }
                 ui.separator();
                 if ui.button("About bloatmap").clicked() { self.windows[2] = true; ui.close(); }
             });
@@ -654,6 +719,13 @@ impl App {
                 ui.end_row();
                 ui.label("Trash");
                 ui.checkbox(&mut s.confirm_trash, "Ask before moving things to the trash");
+                ui.end_row();
+                ui.label("Updates");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s.updates, Check::All, "Tell me at startup");
+                    ui.selectable_value(&mut s.updates, Check::Security, "Security fixes only");
+                    ui.selectable_value(&mut s.updates, Check::Never, "Never check");
+                });
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -1501,6 +1573,7 @@ impl eframe::App for App {
         while let Ok(t) = self.theme_rx.try_recv() { self.theme = t; self.apply_settings(&ctx); }
         self.dupes_window(&ctx);
         self.poll_op(&ctx);
+        self.poll_updates(&ctx);
         self.ask_dialog(&ctx);
         self.windows(&ctx);
         if !ctx.egui_wants_keyboard_input() && self.ask.is_none() {
@@ -1643,6 +1716,7 @@ impl eframe::App for App {
         });
         if clear_filter { self.focus = 0; self.show(Filter::default()); }
 
+        self.updates_strip(ui);
         if !self.failures.is_empty() { egui::Panel::bottom("failures").show(ui, |ui| {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {

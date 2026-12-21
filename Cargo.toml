@@ -12,6 +12,7 @@ bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 libc = "0.2"
 rayon = "1"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [profile.release]
