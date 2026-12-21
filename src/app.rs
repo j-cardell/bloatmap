@@ -33,6 +33,12 @@ impl Filter {
     }
 }
 
+/// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders,
+/// and no folder while a type or age filter hides some of its files (moving or deleting it takes those too).
+fn editable(t: &Tree, f: Filter, i: usize) -> bool {
+    i != 0 && i < t.nodes.len() && t.nodes[i].flags & SKIPPED == 0 && !(f.hides_files() && t.is_dir(i))
+}
+
 /// Bytes not changed in each of AGES, over files of the filter's types (any age), reachable from the root.
 fn age_totals(t: &Tree, f: Filter, today: u16) -> [u64; AGES.len()] {
     let mut out = [0; AGES.len()];
@@ -322,12 +328,6 @@ fn folder_rows_with_more_than_200_items() {
     assert_eq!(rows.len(), 1 + 1 + MAX_KIDS + 1, "root, big, 200 items, then one '… 50 more' row");
     assert_eq!(rows.last().unwrap().0, usize::MAX - big);
     std::fs::remove_dir_all(&t).unwrap();
-}
-
-/// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders,
-/// and no folder while a type or age filter hides some of its files (moving or deleting it takes those too).
-fn editable(t: &Tree, f: Filter, i: usize) -> bool {
-    i != 0 && i < t.nodes.len() && t.nodes[i].flags & SKIPPED == 0 && !(f.hides_files() && t.is_dir(i))
 }
 
 fn tilde(p: &Path) -> String {
