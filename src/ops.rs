@@ -111,19 +111,48 @@ const EXFAT: i64 = 0x2011_BAB0;
 fn fs_type(p: &Path) -> i64 { rustix::fs::statfs(p).map_or(0, |s| s.f_type as i64) }
 fn has_owners(p: &Path) -> bool { !matches!(fs_type(p), MSDOS | EXFAT) }
 
-/// FAT (most USB sticks) can't hold a file of 4 GiB or more. Say so before copying, not after an hour.
+const BTRFS: i64 = 0x9123_683E;
+const BCACHEFS: i64 = 0xca45_1a4e;
+const EXT4: i64 = 0xEF53; // ext2/3/4 share it
+
+/// Say before copying, not after an hour, when it can't work: FAT (most USB sticks) can't hold a file of
+/// 4 GiB or more, and a copy to another drive needs that much free space there. Hardlinked files are
+/// counted once per name, because the copy makes each one a separate file.
 fn fits_on(path: &Path, dir: &Path) -> Result<()> {
-    if fs_type(dir) != MSDOS || fs_type(path) == MSDOS { return Ok(()); }
-    fn biggest(p: &Path) -> Option<(u64, PathBuf)> {
-        let m = std::fs::symlink_metadata(p).ok()?;
-        if m.is_dir() { std::fs::read_dir(p).ok()?.flatten().filter_map(|e| biggest(&e.path())).max() } else { m.is_file().then(|| (m.len(), p.into())) }
+    #[derive(Default)]
+    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64 }
+    fn walk(p: &Path, w: &mut Walk) {
+        let Ok(m) = std::fs::symlink_metadata(p) else { return };
+        if m.is_dir() {
+            for e in std::fs::read_dir(p).into_iter().flatten().flatten() { walk(&e.path(), w); }
+        } else if m.is_file() {
+            w.total += m.len(); // apparent size: a sparse file is written out in full
+            w.linked += (m.nlink() > 1) as u64;
+            if w.biggest.as_ref().is_none_or(|b| m.len() > b.0) { w.biggest = Some((m.len(), p.into())); }
+        }
     }
-    match biggest(path) {
-        Some((len, p)) if len > u32::MAX as u64 => Err(fail(format!(
+    let (from, to) = (fs_type(path), fs_type(dir));
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    // Same drive: a rename or a reflink, no new space. btrfs/bcachefs subvolumes show as different
+    // devices but still reflink. shortcut: two separate btrfs drives skip the space check too; the copy
+    // then fails when full and cleans up, as before.
+    let same = dev(path) == dev(dir) || (from == to && matches!(to, BTRFS | BCACHEFS));
+    let fat = to == MSDOS && from != MSDOS;
+    if same && !fat { return Ok(()); }
+    let mut w = Walk::default();
+    walk(path, &mut w);
+    if let Some((len, p)) = w.biggest.filter(|b| fat && b.0 > u32::MAX as u64) {
+        return Err(fail(format!(
             "“{}” is {:.1} GB, and this drive is FAT, which can't hold a single file of 4 GiB (4.29 GB) or more. Reformatting the drive as exFAT would fit it",
-            p.file_name().unwrap_or_default().to_string_lossy(), len as f64 / 1e9))),
-        _ => Ok(()),
+            p.file_name().unwrap_or_default().to_string_lossy(), len as f64 / 1e9)));
     }
+    if same { return Ok(()); }
+    let Ok(s) = rustix::fs::statvfs(dir) else { return Ok(()) }; // can't tell: let the copy find out
+    // Root may use ext4's reserved blocks; btrfs's raw free count includes space nobody can use.
+    let free = if to == EXT4 && rustix::process::geteuid().is_root() { s.f_bfree } else { s.f_bavail } * s.f_frsize;
+    if w.total <= free { return Ok(()); }
+    let links = if w.linked > 0 { format!(" That counts {} hardlinked files once per name, since copies of them are separate files.", w.linked) } else { String::new() };
+    Err(fail(format!("this needs {:.1} GB and the drive has {:.1} GB free.{links}", w.total as f64 / 1e9, free as f64 / 1e9)))
 }
 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
@@ -183,7 +212,14 @@ fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-// shortcut: hardlinks inside a copied folder become separate files and times aren't kept; add if people ask.
+/// The original's times, for the copy. Setting them is best effort: FAT rounds to 2 s and some shares
+/// refuse, and a lost timestamp isn't worth failing a copy over.
+fn times(st: &rustix::fs::Stat) -> rustix::fs::Timestamps {
+    let ts = |s: i64, n: i64| rustix::fs::Timespec { tv_sec: s, tv_nsec: n as _ };
+    rustix::fs::Timestamps { last_access: ts(st.st_atime as _, st.st_atime_nsec as _), last_modification: ts(st.st_mtime as _, st.st_mtime_nsec as _) }
+}
+
+// shortcut: hardlinks inside a copied folder become separate files (fits_on counts the space); keep them if people ask.
 fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> std::io::Result<()> {
     use rustix::fs::{fchmod, fchown, fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid};
     let root = rustix::process::geteuid().is_root();
@@ -194,6 +230,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
         let target = rustix::fs::readlinkat(src, sname, Vec::new()).map_err(|_| changed())?;
         rustix::fs::symlinkat(target.as_c_str(), dst, dname)?;
         if root { rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW)?; }
+        let _ = rustix::fs::utimensat(dst, dname, &times(&st), AtFlags::SYMLINK_NOFOLLOW);
         return Ok(());
     }
     if kind != FileType::Directory && kind != FileType::RegularFile {
@@ -222,6 +259,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
         }
         own(out.as_fd())?; // before the mode: chown clears setuid/setgid
         fchmod(&out, mode)?;
+        let _ = rustix::fs::futimens(&out, &times(&st)); // last: filling the folder changed its time
     } else {
         let out = openat(dst, dname, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?;
         own(out.as_fd())?;
@@ -232,6 +270,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
         // SAFETY: both fds are open for the duration of the call.
         if unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut out)?; }
         fchmod(&out, mode)?;
+        let _ = rustix::fs::futimens(&out, &times(&st));
     }
     Ok(())
 }
@@ -377,6 +416,12 @@ fn trash_rename_move_copy_and_undo() {
     std::fs::write(work.join("a b.txt"), "one").unwrap();
     std::fs::write(work.join("dir/sub/f"), vec![7u8; 300_000]).unwrap();
     std::os::unix::fs::symlink("sub/f", work.join("dir/link")).unwrap();
+    // An old date on a file and a folder: copies and moves to another drive keep it.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::new(1_500_000_000, 123_456_789);
+    let set_old = |p: &Path| std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    let mtime = |p: &Path| std::fs::symlink_metadata(p).unwrap().modified().unwrap();
+    set_old(&work.join("dir/sub/f"));
+    set_old(&work.join("dir/sub"));
 
     // Trash twice under the same name: second gets ".2"; the info file has the encoded original path.
     let (c, u1) = trash_with(&work.join("a b.txt"), &home_trash).unwrap();
@@ -403,6 +448,7 @@ fn trash_rename_move_copy_and_undo() {
     assert_eq!(c.added, [t.join("dir")]);
     assert_eq!(std::fs::read(t.join("dir/sub/f")).unwrap(), vec![7u8; 300_000]);
     assert_eq!(std::fs::read_link(t.join("dir/link")).unwrap(), Path::new("sub/f"));
+    assert_eq!((mtime(&t.join("dir/sub/f")), mtime(&t.join("dir/sub"))), (old, old), "copy kept the times");
     assert!(copy_into(&work.join("dir"), &t).unwrap_err().msg.contains("exists"));
     assert!(std::fs::read_dir(&t).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("bloatmap-part")), "no temp left behind");
     assert!(copy_into(&work.join("dir"), &work.join("dir/sub")).is_err());
@@ -416,9 +462,18 @@ fn trash_rename_move_copy_and_undo() {
         let (c, u) = move_into(&work.join("dir"), &other).unwrap();
         assert_eq!(c.added, [other.join("dir")]);
         assert!(!work.join("dir").exists() && other.join("dir/sub/f").is_file());
+        assert_eq!((mtime(&other.join("dir/sub/f")), mtime(&other.join("dir/sub"))), (old, old), "move kept the times");
         undo(u).unwrap();
         assert_eq!(std::fs::read(work.join("dir/sub/f")).unwrap().len(), 300_000);
         assert!(!other.join("dir").exists());
+        // A copy that can't fit is refused before anything is written; hardlinks count once per name.
+        let big = work.join("big");
+        std::fs::create_dir(&big).unwrap();
+        std::fs::File::create(big.join("a")).unwrap().set_len(1 << 40).unwrap(); // sparse: no real space
+        std::fs::hard_link(big.join("a"), big.join("b")).unwrap();
+        let e = copy_into(&big, &other).unwrap_err().msg;
+        assert!(e.contains("2199.0 GB") && e.contains("2 hardlinked files"), "{e}");
+        assert!(std::fs::read_dir(&other).unwrap().next().is_none(), "nothing written");
     }
     std::fs::remove_dir_all(&other).unwrap();
 
