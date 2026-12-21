@@ -247,7 +247,7 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
     match rename_noreplace(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             no_mounts_inside(from)?;
-            copy_new(from, to)?;
+            copy_new(from, to, true)?;
             remove(from).map_err(|e| partial(format!("copied to {}, but couldn't remove all of the original: {e}", to.display())))
         }
         r => Ok(r?),
@@ -261,14 +261,15 @@ fn remove(path: &Path) -> std::io::Result<()> {
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
 /// Copied under a hidden name and renamed once complete, so a crash or a kill never leaves a
 /// half-written file under the real name, where it would pass for the finished copy.
-fn copy_new(from: &Path, to: &Path) -> Result<()> {
+/// `moving`: the original goes away after this, so keep its group too (a copy gets the group new files get there).
+fn copy_new(from: &Path, to: &Path, moving: bool) -> Result<()> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     // Only "not found" means it isn't there: a share that has dropped answers every question with an error.
     let exists = |p: &Path| std::fs::symlink_metadata(p).map_or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }, |_| Ok(true));
     if exists(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
     let tmp = to.with_file_name(format!(".bloatmap-part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if exists(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
-    if let Err(e) = copy_all(from, &tmp).and_then(|()| rename_noreplace(&tmp, to)) {
+    if let Err(e) = copy_all(from, &tmp, moving).and_then(|()| rename_noreplace(&tmp, to)) {
         return match remove(&tmp) {
             Ok(()) => Err(e.into()),
             Err(_) if exists(&tmp).is_ok_and(|x| !x) => Err(e.into()),
@@ -281,13 +282,13 @@ fn copy_new(from: &Path, to: &Path) -> Result<()> {
 /// Copy `from` to `to`, which must not exist yet. After the two parent folders are opened, everything
 /// goes through open folder handles and never follows a symlink, so nobody can redirect the copy by
 /// swapping a folder for a symlink partway through, on either side.
-fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_all(from: &Path, to: &Path, moving: bool) -> std::io::Result<()> {
     use rustix::fs::{open, Mode, OFlags};
     let parent = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     let name = |p: &Path| p.file_name().map(|n| n.to_os_string()).ok_or_else(|| Error::other("no file name"));
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let (src, dst) = (open(parent(from), flags, Mode::empty())?, open(parent(to), flags, Mode::empty())?);
-    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?)?;
+    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?, moving)?;
     // Written data can still fail to reach the drive after write() said yes (a share that stalls, a stick
     // pulled out), and closing a file doesn't report it. syncfs reports any such failure on this drive
     // since `dst` was opened, so a copy that didn't really land is never renamed into place as finished.
@@ -302,8 +303,26 @@ fn times(st: &rustix::fs::Stat) -> rustix::fs::Timestamps {
     rustix::fs::Timestamps { last_access: ts(st.st_atime as _, st.st_atime_nsec as _), last_modification: ts(st.st_mtime as _, st.st_mtime_nsec as _) }
 }
 
+/// Tags, access lists (ACLs) and, if the copy kept its owner, a program's capabilities. Best effort, like
+/// times: FAT, exFAT and most shares can't hold them. Call before setting the mode: a read-only file
+/// doesn't take tags. Security labels (SELinux) are left out: they depend on where a file is.
+fn copy_xattrs(from: BorrowedFd, to: BorrowedFd, owned: bool) {
+    use rustix::fs::{fgetxattr, flistxattr, fsetxattr, XattrFlags};
+    let mut names = vec![0u8; 64 << 10]; // the most the kernel gives, for the list and for one value
+    let mut value = names.clone();
+    let Ok(n) = flistxattr(from, &mut names[..]) else { return };
+    let mut names: Vec<&[u8]> = names[..n].split(|&b| b == 0).filter(|n| {
+        n.starts_with(b"user.") || n.starts_with(b"system.posix_acl_") || (owned && (n.starts_with(b"trusted.") || *n == b"security.capability"))
+    }).collect();
+    names.sort_by_key(|n| n.starts_with(b"system.")); // last: an access list can take away your own right to write
+    for name in names {
+        let name = OsStr::from_bytes(name);
+        if let Ok(n) = fgetxattr(from, name, &mut value[..]) { let _ = fsetxattr(to, name, &value[..n], XattrFlags::empty()); }
+    }
+}
+
 // shortcut: hardlinks inside a copied folder become separate files (fits_on counts the space); keep them if people ask.
-fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> std::io::Result<()> {
+fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, moving: bool) -> std::io::Result<()> {
     use rustix::fs::{fchmod, fchown, fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid};
     let root = rustix::process::geteuid().is_root();
     let st = statat(src, sname, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -316,10 +335,12 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
             Error::other(format!("this drive can't store symlinks, like “{}”", sname.to_string_lossy()))
         } else { e })?;
         // Where owners can't be set (root on NFS with root_squash), the link keeps the copier's, like files do.
-        match if root { rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW) } else { Ok(()) } {
-            Err(rustix::io::Errno::PERM) | Ok(()) => {}
-            Err(e) => return Err(e.into()),
-        }
+        if root {
+            match rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::PERM) | Ok(()) => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else if moving { let _ = rustix::fs::chownat(dst, dname, None, owner.1, AtFlags::SYMLINK_NOFOLLOW); }
         let _ = rustix::fs::utimensat(dst, dname, &times(&st), AtFlags::SYMLINK_NOFOLLOW);
         return Ok(());
     }
@@ -333,8 +354,21 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
     // setuid copy, and a user's files moved across drives would end up belonging to root. Where the
     // owner can't be set (FAT, or root on NFS), the copy keeps the mode minus setuid/setgid.
     let mut mode = Mode::from_raw_mode(st.st_mode & 0o7777);
-    let mut own = |fd: BorrowedFd| match if root { fchown(fd, owner.0, owner.1) } else { Ok(()) } {
-        Err(rustix::io::Errno::PERM) => { mode = Mode::from_raw_mode(mode.as_raw_mode() & 0o1777); Ok(()) }
+    let mut own = |fd: BorrowedFd| {
+        let drop = |mode: &mut Mode, bits: u32| *mode = Mode::from_raw_mode(mode.as_raw_mode() & !bits);
+        if root {
+            return match fchown(fd, owner.0, owner.1) {
+                Err(rustix::io::Errno::PERM) => { drop(&mut mode, 0o6000); Ok(false) }
+                r => r.map(|()| true),
+            };
+        }
+        // You can give a file to any group you're in. If that fails, setgid would now mean the wrong group.
+        if moving && fchown(fd, None, owner.1).is_err() { drop(&mut mode, 0o2000); }
+        Ok(false)
+    };
+    // FAT and exFAT refuse setuid, setgid and sticky (a shared folder's mode) instead of ignoring them.
+    let chmod = |fd: BorrowedFd, mode: Mode| match fchmod(fd, mode) {
+        Err(rustix::io::Errno::PERM) if mode.as_raw_mode() & 0o7000 != 0 => fchmod(fd, Mode::from_raw_mode(mode.as_raw_mode() & 0o777)),
         r => r,
     };
     if kind == FileType::Directory {
@@ -345,21 +379,23 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
         for e in Dir::read_from(&fd)? {
             let e = e?;
             let n = OsStr::from_bytes(e.file_name().to_bytes());
-            if n != "." && n != ".." { copy_at(fd.as_fd(), n, out.as_fd(), n)?; }
+            if n != "." && n != ".." { copy_at(fd.as_fd(), n, out.as_fd(), n, moving)?; }
         }
-        own(out.as_fd())?; // before the mode: chown clears setuid/setgid
-        fchmod(&out, mode)?;
+        let owned = own(out.as_fd())?; // before the mode: chown clears setuid/setgid
+        copy_xattrs(fd.as_fd(), out.as_fd(), owned);
+        chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st)); // last: filling the folder changed its time
     } else {
         let out = openat(dst, dname, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?;
-        own(out.as_fd())?;
+        let owned = own(out.as_fd())?;
         let (mut src, mut out) = (std::fs::File::from(fd), std::fs::File::from(out));
         // Reflink when the filesystem can (btrfs, XFS, bcachefs on one drive): instant, no extra space.
         use std::os::fd::AsRawFd;
         const FICLONE: libc::c_ulong = 0x40049409;
         // SAFETY: both fds are open for the duration of the call.
         if unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut out)?; }
-        fchmod(&out, mode)?;
+        copy_xattrs(src.as_fd(), out.as_fd(), owned); // after the contents: writing clears capabilities
+        chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st));
     }
     Ok(())
@@ -402,7 +438,7 @@ pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
         not_backup(to)?; // copying out of a backup is how people restore files: allowed
         if real(to).starts_with(real(p)) { return Err(fail("can't copy a folder into itself")); }
         fits_on(p, to.parent().unwrap())?;
-        copy_new(p, to)
+        copy_new(p, to, false)
     })?;
     Ok(Change { removed: vec![], added: vec![to] })
 }
@@ -747,4 +783,49 @@ fn as_root_only_trusted_symlinks_are_followed() {
     let e = pinned([&t.join("file")], |[p]| Err::<(), _>(fail(format!("{} is odd", p.display())))).unwrap_err();
     assert_eq!(e.msg, format!("{} is odd", t.join("file").display()));
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn copies_and_moves_keep_tags_and_access_lists() {
+    use rustix::fs::{getxattr, setxattr, XattrFlags};
+    use std::os::unix::fs::PermissionsExt;
+    let get = |p: &Path, n: &str| { let mut b = vec![0; 4096]; getxattr(p, n, &mut b[..]).ok().map(|k| b[..k].to_vec()) };
+    let set = |p: &Path, n: &str, v: &[u8]| setxattr(p, n, v, XattrFlags::empty()).is_ok();
+    // An access list: owner rw, user 1 read, group read, others nothing.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 1), (4, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+        acl.extend(tag.to_le_bytes()); acl.extend(perm.to_le_bytes()); acl.extend(id.to_le_bytes());
+    }
+    let mut cap = 0x0200_0001u32.to_le_bytes().to_vec(); // may open raw sockets, like ping
+    cap.extend((1u32 << 13).to_le_bytes()); cap.extend([0; 12]);
+    let t = crate::test_dir("xattrs");
+    let other = std::env::temp_dir().join(format!("bloatmap-xattrs-{}", std::process::id()));
+    for d in [&t, &other] { let _ = std::fs::remove_dir_all(d); std::fs::create_dir_all(d).unwrap(); }
+    let dir = t.join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    for f in ["tagged", "listed", "tool"] { std::fs::write(dir.join(f), "x").unwrap(); }
+    let all = [("", "user.note", &b"folder"[..]), ("", "system.posix_acl_default", &acl), ("tagged", "user.note", b"hello"), ("listed", "system.posix_acl_access", &acl), ("tool", "security.capability", &cap)];
+    let kept: Vec<_> = all.into_iter().filter(|(f, n, v)| set(&dir.join(f), n, v)).collect();
+    std::fs::set_permissions(dir.join("tagged"), std::fs::Permissions::from_mode(0o444)).unwrap(); // read-only files too
+    let check = |d: &Path| {
+        for (f, n, v) in &kept {
+            // What this drive can hold, tried on a new file or folder of its own.
+            let probe = d.with_file_name("probe");
+            if f.is_empty() { std::fs::create_dir(&probe).unwrap() } else { std::fs::write(&probe, "x").unwrap() }
+            let holds = set(&probe, n, v);
+            remove(&probe).unwrap();
+            if holds { assert_eq!(get(&d.join(f), n).as_deref(), Some(*v), "{n} on {f:?} in {}", d.display()); }
+        }
+        if has_owners(d) { assert!(get(&d.join("tool"), "system.posix_acl_access").is_none(), "the folder's default list isn't applied to files that had none"); }
+    };
+    std::fs::create_dir(t.join("copy")).unwrap();
+    copy_into(&dir, &t.join("copy")).unwrap();
+    check(&t.join("copy/dir"));
+    let (_, u) = move_into(&dir, &other).unwrap();
+    check(&other.join("dir"));
+    undo(u).unwrap();
+    // A shared folder's mode (setgid, sticky) must not stop a copy to a drive that can't hold it.
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o3775)); // FAT refuses: nothing to test from there
+    copy_into(&dir, &other).unwrap();
+    for d in [&t, &other] { std::fs::remove_dir_all(d).unwrap(); }
 }
