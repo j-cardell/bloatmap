@@ -56,7 +56,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     outage() { # fs hard|soft [stall seconds]
         local port=2049 log=/tmp/outage-$1-$2${3:+-$3}.log out=$m/outage-$1-$2${3:+-$3}; [ $1 = smb ] && port=445
         umount $m; net_mount $1 $([ $2 = hard ] && echo hard || { [ $1 = smb ] && echo soft,echo_interval=2 || echo soft,timeo=20,retrans=1; })
-        runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back
+        runuser -u alice -- rm -rf $out; runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back # alice's: root is squashed on NFS
         (cd / && runuser -u alice -- env BM_SRC=/var/tmp/src.bin BM_DEST=$out BM_FAILED=/tmp/failed BM_BACK=/tmp/back BM_EXPECT=$([ $2 = hard ] && echo ok) \
             timeout 900 /t --ignored --exact ops::attack::copy_through_a_share_outage --nocapture --test-threads=1 > $log 2>&1 && echo 0 > $log.rc || echo 1 > $log.rc) &
         for _ in $(seq 200); do [ -n "$(find $out -name '.bloatmap-part-*' -size +1M 2>/dev/null)" ] && break; sleep 0.1; done # cut off mid-copy, not before or after
@@ -142,7 +142,7 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             done
         fi
         if [ -n "${FLAKY:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard; outage $fs soft; fi
-        if [ -n "${STALL:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard 45; outage $fs soft 45; fi
+        if [ -n "${STALL:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard 45; for _ in $(seq ${STALL:-1}); do outage $fs soft 45; done; fi
         umount $m
     done
     for fs in $FS; do # the attack suite, with /data on this filesystem or share

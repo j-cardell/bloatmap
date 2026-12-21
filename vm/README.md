@@ -60,7 +60,7 @@ STALL=1 FS="nfs nfs3 smb" packaging/fs-matrix.sh
 
 `FLAKY=1` makes the network shares slow and unreliable: about 30 ms of delay with jitter, 1% packet loss and a 40 Mbit/s cap. On top of that, it cuts each share off in the middle of a 100 MB copy, once on a hard mount (the copy has to wait and finish) and once on a soft mount (the copy has to fail cleanly and say what it left behind).
 
-`STALL=1` cuts each share off for 45 seconds in the middle of a 100 MB copy and then lets it answer again, like a NAS that stops responding for a while. On a hard mount the copy has to wait and finish intact; on a soft mount it may finish or fail, but a failure has to be clean.
+`STALL=1` cuts each share off for 45 seconds in the middle of a 100 MB copy and then lets it answer again, like a NAS that stops responding for a while. On a hard mount the copy has to wait and finish intact; on a soft mount it may finish or fail, but a failure has to be clean. Whether a soft mount finishes or fails depends on timing, so `STALL=3` runs the soft-mount stall three times.
 
 Each check prints `ok` or `BROKEN`, and the last line counts the broken ones.
 
