@@ -184,6 +184,7 @@ fn copy_while_the_source_is_swapped_for_symlinks() {
     println!("    copies: {ok} done, {refused} refused");
     let leak = (0..400).find_map(|k| holds_secret(Path::new(&format!("/data/race/out{k}"))));
     assert!(leak.is_none(), "copied the secret through a swapped-in symlink: {leak:?}");
+    for k in 0..400 { std::fs::remove_dir_all(format!("/data/race/out{k}")).unwrap(); } // the test drive is small
 }
 
 #[test] #[ignore]
@@ -203,6 +204,7 @@ fn copy_while_the_destination_is_swapped_for_a_symlink() {
     }
     let n = std::fs::read_dir("/data/target").unwrap().count();
     assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
+    for i in 0..400 { std::fs::remove_dir_all(format!("/data/drop{i}")).unwrap(); }
 }
 
 /// Run `op` on <base>/realp/target 1000 times while mallory keeps swapping `realp` for their symlink to a
@@ -231,6 +233,7 @@ fn with_a_swapped_parent(name: &str, other: &Path, op: impl Fn(&Path, &Path) -> 
     assert!(ok > 0 && refused > 0, "the race never happened: {ok} done, {refused} refused");
     assert_eq!(std::fs::read_to_string(base.join("offlimits/target")).unwrap_or_default(), "SECRET", "root's file was changed");
     for d in [&base.join("out"), other] { assert_eq!(holds_secret(d), None, "root's file got out"); }
+    for d in [&base, other] { std::fs::remove_dir_all(d).unwrap(); } // the test drive is small, and other tests need it
 }
 
 #[test] #[ignore]
