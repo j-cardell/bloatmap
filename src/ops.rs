@@ -313,24 +313,41 @@ pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
 }
 
 pub fn undo(u: Undo) -> Result<Change> {
-    match u {
-        Undo::Restore { item, info } => {
-            not_backup(&trash::original(&info)?)?;
-            let dest = trash::restore(&item, &info)?;
-            Ok(Change { removed: vec![item], added: vec![dest] })
-        }
-        Undo::MoveBack { now, was } => { not_backup(&now)?; not_backup(&was)?; move_path(&now, &was)?; Ok(Change { removed: vec![now], added: vec![was] }) }
-        // Newest first. Stops at the first failure; anything already put back makes it partial.
-        Undo::Batch(us) => {
-            let mut all = Change { removed: vec![], added: vec![] };
-            for u in us.into_iter().rev() {
-                match undo(u) {
-                    Ok(c) => { all.removed.extend(c.removed); all.added.extend(c.added); }
-                    Err(e) => return Err(Fail { partial: e.partial || !all.removed.is_empty() || !all.added.is_empty(), ..e }),
-                }
+    match undo_some(u) {
+        (c, None, _) => Ok(c),
+        // Anything already put back makes it partial.
+        (c, Some(e), _) => Err(Fail { partial: e.partial || !c.removed.is_empty() || !c.added.is_empty(), ..e }),
+    }
+}
+
+/// Undo newest first, stopping at the first failure. Returns what was undone, why it stopped, and what is
+/// still left to undo: the failed step too, unless it changed something itself (then it can't be retried).
+pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
+    let r: Result<Change> = match &u {
+        Undo::Restore { item, info } => (|| {
+            not_backup(&trash::original(info)?)?;
+            let dest = trash::restore(item, info)?;
+            Ok(Change { removed: vec![item.clone()], added: vec![dest] })
+        })(),
+        Undo::MoveBack { now, was } => (|| {
+            not_backup(now)?; not_backup(was)?; move_path(now, was)?;
+            Ok(Change { removed: vec![now.clone()], added: vec![was.clone()] })
+        })(),
+        Undo::Batch(_) => {
+            let Undo::Batch(mut us) = u else { unreachable!() };
+            let mut all = Change::default();
+            while let Some(u) = us.pop() {
+                let (c, e, left) = undo_some(u);
+                all.removed.extend(c.removed);
+                all.added.extend(c.added);
+                if e.is_some() { us.extend(left); return (all, e, (!us.is_empty()).then_some(Undo::Batch(us))); }
             }
-            Ok(all)
+            return (all, None, None);
         }
+    };
+    match r {
+        Ok(c) => (c, None, None),
+        Err(e) => { let left = (!e.partial).then_some(u); (Change::default(), Some(e), left) }
     }
 }
 
@@ -568,3 +585,29 @@ fn as_root_args_round_trip() {
 #[cfg(test)]
 #[path = "attack_tests.rs"]
 mod attack;
+
+#[test]
+fn undo_keeps_what_it_could_not_do() {
+    let t = crate::test_dir("undo-left");
+    let _ = std::fs::remove_dir_all(&t);
+    let (home_trash, work) = (t.join("Trash"), t.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    for n in ["a", "b"] { std::fs::write(work.join(n), n).unwrap(); }
+    let (_, ua) = trash_with(&work.join("a"), &home_trash).unwrap();
+    let (_, ub) = trash_with(&work.join("b"), &home_trash).unwrap();
+    // Something new sits where "a" was: "b" (newest) comes back, "a" stays on the list.
+    std::fs::write(work.join("a"), "new").unwrap();
+    let (c, e, left) = undo_some(Undo::Batch(vec![ua, ub]));
+    assert_eq!(c.added, [work.join("b")]);
+    assert!(e.unwrap().msg.contains("already exists"));
+    assert!(matches!(left, Some(Undo::Batch(ref v)) if v.len() == 1), "{left:?}");
+    // Once the way is clear, the rest undoes.
+    std::fs::rename(work.join("a"), work.join("a-new")).unwrap();
+    undo(left.unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "a");
+    // A single step that fails without changing anything is kept whole.
+    let (_, u) = trash_with(&work.join("a"), &home_trash).unwrap();
+    std::fs::write(work.join("a"), "new").unwrap();
+    assert!(matches!(undo_some(u), (_, Some(_), Some(Undo::Restore { .. }))));
+    std::fs::remove_dir_all(&t).unwrap();
+}

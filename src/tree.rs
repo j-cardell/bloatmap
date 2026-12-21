@@ -82,6 +82,8 @@ pub fn kind_of(name: &[u8]) -> u8 {
 
 impl Tree {
     pub fn children(&self, i: usize) -> std::ops::Range<usize> {
+        // An empty tree (nothing scanned yet) has no root either: no children, so `find` finds nothing.
+        if self.nodes.is_empty() { return 0..0; }
         let n = &self.nodes[i];
         n.first as usize..(n.first + n.count) as usize
     }
@@ -320,6 +322,11 @@ fn kinds_from_names() {
     assert_eq!(kind_of(b"model.SafeTensors"), KIND_MODEL);
     assert_eq!(kind_of(b".zcompdump"), KIND_OTHER, "a leading dot is not an extension");
     assert_eq!(kind_of(b"9f86d081884c7d659a2feaa0c55ad015"), KIND_OTHER);
+}
+
+#[test]
+fn nothing_scanned_finds_nothing() {
+    assert_eq!(Tree::default().find(Path::new("/home/a")), None, "after the first scan was cancelled");
 }
 
 #[test]

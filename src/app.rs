@@ -17,7 +17,7 @@ const ANIM: f32 = 0.15;
 
 /// What's on screen. Selected collections are OR'd, selected file types are OR'd, and the two are AND'd:
 /// "Images in Games", "Images + Video in Games + Caches". An empty set means no restriction.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 struct Filter { colls: u32, kinds: u32, age: u8 } // age: 0 = any, else 1 + an index into AGES
 
 /// "Not changed in": by last modified time, since many systems (btrfs with noatime) never record opens.
@@ -25,10 +25,18 @@ const AGES: [(&str, u16); 4] = [("6 months", 183), ("1 year", 365), ("2 years", 
 
 impl Filter {
     fn is_all(self) -> bool { self.colls == 0 && self.kinds == 0 && self.age == 0 }
+    /// Type and age filters hide files inside folders (collections show whole folders).
+    fn hides_files(self) -> bool { self.kinds != 0 || self.age != 0 }
     /// Whether a file passes the type and age parts (collections pick the subtree instead).
     fn keeps(self, n: &Node, today: u16) -> bool {
         (self.kinds == 0 || self.kinds & 1 << n.kind != 0) && (self.age == 0 || n.days <= today.saturating_sub(AGES[self.age as usize - 1].1))
     }
+}
+
+/// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders,
+/// and no folder while a type or age filter hides some of its files (moving or deleting it takes those too).
+fn editable(t: &Tree, f: Filter, i: usize) -> bool {
+    i != 0 && i < t.nodes.len() && t.nodes[i].flags & SKIPPED == 0 && !(f.hides_files() && t.is_dir(i))
 }
 
 /// Bytes not changed in each of AGES, over files of the filter's types (any age), reachable from the root.
@@ -156,7 +164,8 @@ pub struct App {
 /// The last `Fail` is set when a batch stopped partway: what got done is applied, then the error is shown.
 type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, Option<ops::Fail>), ops::Fail>;
 type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
-struct Op { done: String, fail: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+// `label`: what an undo it returns is listed as (Ctrl+Z puts back what it couldn't undo under the old name).
+struct Op { done: String, fail: String, label: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// A dialog waiting for the user before an operation.
 enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 } }
@@ -475,6 +484,7 @@ impl App {
     /// `show`, keeping `focus_path` (or the nearest folder above it that still exists) as the focus.
     fn show_at(&mut self, filter: Filter, focus_path: Option<PathBuf>) {
         self.filter = filter;
+        if self.full.nodes.is_empty() { return; } // nothing scanned yet (the first scan was cancelled)
         let base = if filter.colls == 0 { self.full.clone() } else {
             let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
                 .flat_map(|k| self.collections[k].roots.iter().copied()).collect();
@@ -489,7 +499,7 @@ impl App {
         self.view_kinds = if filter.colls == 0 { self.full_kinds } else { kind_totals(&base) };
         let today = crate::tree::today();
         self.view_ages = age_totals(&base, filter, today);
-        self.tree = if filter.kinds == 0 && filter.age == 0 { base } else { Arc::new(base.filtered(|n| filter.keeps(n, today))) }; // ~25 ms
+        self.tree = if !filter.hides_files() { base } else { Arc::new(base.filtered(|n| filter.keeps(n, today))) }; // ~25 ms
         self.tree_version += 1;
         self.pending_zoom = None;
         self.expanded.clear();
@@ -684,8 +694,7 @@ impl App {
 
     fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
 
-    /// Map items that can be changed: not the view's own root, not snapshots, other mounts or unreadable folders.
-    fn editable(&self, i: usize) -> bool { i != 0 && i < self.tree.nodes.len() && self.tree.nodes[i].flags & SKIPPED == 0 }
+    fn editable(&self, i: usize) -> bool { editable(&self.tree, self.filter, i) }
 
     fn run_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>,
               f: impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static) {
@@ -704,7 +713,7 @@ impl App {
             });
             let _ = tx.send(r);
         });
-        self.op = Some(Op { done, fail, involved, rx });
+        self.op = Some(Op { label: done.clone(), done, fail, involved, rx });
     }
 
     /// `each` on every path in order, stopping at the first failure. Paths your own permissions stop
@@ -747,8 +756,8 @@ impl App {
         let op = self.op.take().unwrap();
         match r {
             Ok((removed, added, undo, warn)) => {
-                self.apply(&removed, added);
-                if let Some(u) = undo { self.undo.push((op.done.clone(), u)); }
+                if !removed.is_empty() || !added.is_empty() { self.apply(&removed, added); }
+                if let Some(u) = undo { self.undo.push((op.label.clone(), u)); }
                 match warn { None => self.done(op.done), Some(e) => self.failed(&op, e) }
             }
             Err(e) => self.failed(&op, e),
@@ -902,7 +911,13 @@ impl App {
         if self.busy() { return; }
         let Some((label, u)) = self.undo.pop() else { return self.toast("Nothing to undo".into()) };
         let involved = u.paths();
-        self.run_op(format!("Undone: {label}"), "Couldn't undo".into(), involved, move || ops::undo(u).map(|c| (c, None)));
+        // What couldn't be undone goes back on the list, so Ctrl+Z can try again once the way is clear.
+        self.spawn_op(format!("Undone: {label}"), "Couldn't undo".into(), involved, move || Ok(match ops::undo_some(u) {
+            (c, None, _) => (c, None, None),
+            (c, Some(e), None) => (c, None, Some(e)),
+            (c, Some(e), left) => (c, left, Some(ops::Fail { msg: format!("{}. Ctrl+Z tries again", e.msg), ..e })),
+        }));
+        if let Some(op) = &mut self.op { op.label = label; }
     }
 
     fn ask_dialog(&mut self, ctx: &egui::Context) {
@@ -1039,6 +1054,7 @@ impl App {
 
     /// Menu line: how much deleting `i` would give back, started on first show and cached per view.
     fn frees_line(&mut self, ui: &mut egui::Ui, i: usize) {
+        if !self.editable(i) { return; } // can't be deleted from here, or its size here isn't all of it
         // Inside a backup that can't be changed right now, "deleting frees…" is no help.
         if self.backup(&self.tree.path(i)).and_then(|f| backups::refusal(&f)).is_some() { return; }
         let key = (self.tree_version, i);
@@ -1427,6 +1443,10 @@ impl App {
             let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
             if del.clicked() { self.ask_delete(&[i]); ui.close(); }
         }
+        if !locked && i != 0 && is_dir && self.filter.hides_files() {
+            ui.separator();
+            ui.label(egui::RichText::new("Filtered view: Show everything to move or delete it").weak());
+        }
         if let Some((item, info)) = crate::trash::item(&path) {
             ui.separator();
             let label = if item == path { "Restore to original location".to_string() }
@@ -1470,6 +1490,14 @@ impl App {
         if cancel { self.cancel_scan(); }
     }
 
+    /// Back to the map from before the scan. Opening a new folder already reset the filter: show the old map that way.
+    fn give_up_scan(&mut self, msg: &str) {
+        let Some(s) = self.scan.take() else { return };
+        if s.prev_root != self.root && !self.full.nodes.is_empty() { self.show(self.filter); }
+        self.root = s.prev_root;
+        self.toast(msg.into());
+    }
+
     fn cancel_scan(&mut self) {
         if let Some(s) = &mut self.scan { s.progress.cancel.store(true, Relaxed); s.cancelled.get_or_insert_with(Instant::now); }
     }
@@ -1502,13 +1530,12 @@ impl eframe::App for App {
 
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
+                // Cancelled: what came back is half a scan, with unreached folders marked as skipped. Keep the old map.
+                Ok(_) if s.cancelled.is_some() => self.give_up_scan("Scan cancelled"),
                 Ok(r) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(r, st, tg); }
                 // Stuck inside one call to a share that's gone: stop waiting, the thread ends when it answers.
-                Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) => {
-                    self.root = s.prev_root.clone();
-                    self.scan = None;
-                    self.toast("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down.".into());
-                }
+                Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) =>
+                    self.give_up_scan("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down."),
                 Err(_) if s.target.is_none() => return self.scanning_screen(ui),
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(50)),
             }
@@ -2042,4 +2069,10 @@ fn age_filter() {
     t.nodes.extend([file(0, today), file(0, today - 400), file(1, today - 2000)]);
     assert_eq!(age_totals(&t, Filter::default(), today), [20, 20, 10, 10]);
     assert_eq!(age_totals(&t, Filter { kinds: 1, age: 4, ..Filter::default() }, today), [10, 10, 0, 0], "of the chosen types, at every age");
+    // A filtered folder shows only some of its files, so it can't be moved or deleted from there; files can.
+    t.nodes[1].flags = DIR;
+    let year_video = Filter { kinds: 1, ..year };
+    for (f, folder) in [(Filter::default(), true), (Filter { colls: 1, ..Filter::default() }, true), (year, false), (year_video, false), (Filter { kinds: 1, ..Filter::default() }, false)] {
+        assert_eq!((editable(&t, f, 0), editable(&t, f, 1), editable(&t, f, 2)), (false, folder, true), "{f:?}");
+    }
 }
