@@ -96,14 +96,14 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | F2 | Rename |
 | Ctrl+Z | Undo |
 | Ctrl+L | Go to a folder |
-| Esc | Clear the selection, then the filter |
+| Esc | Clear the selection, then the filter. During a scan, cancel it |
 | F5 | Rescan |
 | Ctrl+, | Preferences |
 | Ctrl+Q | Quit |
 
 ## Safety
 
-bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default.
+bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. A copy is written under a temporary name and only gets its real name once it's complete, so one that fails partway (a full drive, a share that drops out) never leaves a half-written file looking like the real thing. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default.
 
 Backups get extra care, since they're what you reach for on your worst day. bloatmap checks the real location of everything it's about to change, through symlinks and bind mounts and every folder above it:
 
@@ -113,7 +113,7 @@ Backups get extra care, since they're what you reach for on your worst day. bloa
 
 A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.
 
-The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, as root and as a normal user, and can make the network shares slow, lossy and drop out mid-copy. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, as root and as a normal user. It also fills a btrfs drive past 95% and runs everything again, and can make the network shares slow and lossy, drop out mid-copy, or stop answering for 45 seconds the way a busy NAS does. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## Files it keeps, and removing it
 
@@ -146,4 +146,4 @@ Bundles the Inter font, which is under the SIL Open Font License (see `assets/In
 
 ## Development
 
-Built with AI assistance. The design, decisions and testing are mine, and every change was run and checked on real hardware before it went in. Found a bug? Open an issue.
+Built with AI assistance. The design, decisions and testing are mine. Every change is tested before it goes in: day to day on my own machine, and anything that moves or deletes files in a throwaway VM, across ten filesystems and network shares, including ones that stall or drop out mid-copy. Found a bug? Open an issue.

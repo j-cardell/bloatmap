@@ -287,6 +287,47 @@ fn copy_through_a_share_outage() {
     if std::env::var("BM_EXPECT").as_deref() == Ok("ok") { assert!(r.is_ok(), "a hard mount should ride out the outage"); }
 }
 
+/// A drive over 95% full (fs-matrix.sh, btrfs-full): BM_DIR is on it, BM_SRC is a file on another drive
+/// bigger than the space left. Scanning works; copies and moves that don't fit fail with the original
+/// intact and nothing left behind, not even the space; small everyday changes and merges still work.
+#[test] #[ignore]
+fn nearly_full_drive() {
+    let env = |k: &str| PathBuf::from(std::env::var(k).expect(k));
+    let (dir, src) = (env("BM_DIR"), env("BM_SRC"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let free = || { rustix::fs::sync(); let s = rustix::fs::statvfs(&dir).unwrap(); (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize) };
+    let (avail, total) = free();
+    println!("    drive {:.1}% full, {} MB free; copying {} MB onto it", 100.0 - avail as f64 * 100.0 / total as f64, avail >> 20, std::fs::metadata(&src).unwrap().len() >> 20);
+    let top = dir.parent().unwrap();
+    let started = std::time::Instant::now();
+    let tree = crate::scan::scan(top, &Default::default()).expect("scan of a full drive");
+    println!("    scanned {} items in {:.2}s", tree.nodes.len(), started.elapsed().as_secs_f64());
+    assert!(tree.nodes.len() > 1000, "the filler files weren't seen");
+    let original = std::fs::read(&src).unwrap();
+    let to = dir.join(src.file_name().unwrap());
+    let leftovers = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".bloatmap-part")).count();
+    for (what, r) in [("copy", copy_into(&src, &dir).map(|_| ())), ("move", move_into(&src, &dir).map(|_| ()))] {
+        println!("    {what} that doesn't fit: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok?".into()));
+        assert!(r.is_err(), "{what} of a file bigger than the free space succeeded");
+        assert!(!exists(to.to_str().unwrap()) && leftovers() == 0, "{what} left something behind");
+        assert!(std::fs::read(&src).unwrap() == original, "the original changed after a failed {what}");
+    }
+    let (after, _) = free();
+    println!("    free space before {} MB, after the failures {} MB", avail >> 20, after >> 20);
+    assert!(after + (16 << 20) >= avail, "space went missing after the failed copies");
+    // Small changes still work when the drive is this full.
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::write(&a, vec![5u8; 1 << 20]).unwrap();
+    rename(&a, "a2").and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("rename and undo");
+    trash(&a).and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("trash and restore");
+    std::fs::copy(&a, &b).unwrap();
+    let g = crate::dupes::Group { size: 1 << 20, copies: vec![vec![a.clone()], vec![b.clone()]] };
+    println!("    merge: {}", crate::dupes::merge(&g).map_or_else(|e| format!("refused: {e}"), |n| format!("merged, {n} bytes back")));
+    for p in [&a, &b] { assert_eq!(std::fs::read(p).unwrap(), vec![5u8; 1 << 20], "{} changed", p.display()); }
+    delete(&b).map_err(|e| e.msg).expect("delete");
+    delete(&a).map_err(|e| e.msg).expect("delete");
+}
+
 /// btrfs only, as root (fs-matrix.sh): a subvolume with a snapshot of it. The snapshot isn't scanned or
 /// touched, the subvolume's data counts as shared rather than freed, and neither can be deleted or trashed.
 #[test] #[ignore]

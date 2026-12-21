@@ -3,14 +3,16 @@
 # we're real root and can format and mount them: ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS (v4.2 and v3)
 # and SMB. The network shares are served by the VM to itself over 127.0.0.1, so nothing leaves it.
 # Everyday operations run on each one as root and as a normal user, and so does the attack suite
-# (on FAT, exFAT and SMB, minus the attacks that need symlinks or a setuid bit). Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
+# (on FAT, exFAT and SMB, minus the attacks that need symlinks or a setuid bit). btrfs-full is btrfs
+# filled past 95% before the tests run. FLAKY=1 makes the shares slow and lossy and cuts them off
+# mid-copy; STALL=1 cuts them off for 45 s mid-copy, like a NAS that stops answering for a while. Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
 #   packaging/fs-matrix.sh
 set -euo pipefail
 # Everything the VM needs (plus kernel-modules-extra for its kernel). Changing this list rebuilds vm/fedora45-tools-*.qcow2.
 PKGS="dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux samba cifs-utils iproute-tc nftables"
 
 if [ "${1:-}" = inside ]; then # in the VM, as root
-    FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb}
+    FS=${FS:-ext4 xfs btrfs btrfs-full f2fs vfat exfat ntfs3 nfs nfs3 smb}
     rpm -q $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null || dnf -y -q install $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice
     a=$(id -u alice)
@@ -28,12 +30,17 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     printf '[global]\n  server min protocol = SMB3\n[t]\n  path = /srv/smb\n  writable = yes\n  valid users = smbu\n' > /etc/samba/smb.conf
     id smbu >/dev/null 2>&1 || useradd -M -s /sbin/nologin smbu
     printf 'smbtest1\nsmbtest1\n' | smbpasswd -s -a smbu >/dev/null; systemctl restart smb
-    if [ -n "${FLAKY:-}" ]; then
-        # Share traffic goes over loopback (ssh doesn't): make it slow and lossy, and get ready to cut it off.
-        modprobe sch_netem
-        tc qdisc add dev lo root netem delay 30ms 10ms loss 1% rate 40mbit
+    if [ -n "${FLAKY:-}${STALL:-}" ]; then # get ready to cut the shares off
         nft add table inet flaky; nft add chain inet flaky in '{ type filter hook input priority 0 ; }'
         head -c 100M /dev/urandom > /var/tmp/src.bin; chmod 644 /var/tmp/src.bin
+    fi
+    if [ -n "${STALL:-}" ] && [ -z "${FLAKY:-}" ]; then # NAS speed, so the 100 MB copy is still going when the share stalls
+        modprobe sch_netem; tc qdisc add dev lo root netem rate 40mbit
+    fi
+    if [ -n "${FLAKY:-}" ]; then
+        # Share traffic goes over loopback (ssh doesn't): make it slow and lossy.
+        modprobe sch_netem
+        tc qdisc add dev lo root netem delay 30ms 10ms loss 1% rate 40mbit
         echo "share traffic: $(tc qdisc show dev lo | grep -o 'delay.*')"
     fi
     net_mount() { # fs [extra mount options]
@@ -44,19 +51,22 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     }
     # Copy 100 MB onto the share and cut it off a few seconds in. Hard mounts wait out a 20 s outage and
     # must finish; soft mounts give up, and then nothing may be left under the real name.
-    outage() { # fs hard|soft
-        local port=2049 log=/tmp/outage-$1-$2.log out=$m/outage-$1-$2; [ $1 = smb ] && port=445
+    # With a third argument, the share is cut off for exactly that many seconds instead, like a NAS that
+    # stalls: a hard mount must still finish; a soft one may finish or fail, but cleanly.
+    outage() { # fs hard|soft [stall seconds]
+        local port=2049 log=/tmp/outage-$1-$2${3:+-$3}.log out=$m/outage-$1-$2${3:+-$3}; [ $1 = smb ] && port=445
         umount $m; net_mount $1 $([ $2 = hard ] && echo hard || { [ $1 = smb ] && echo soft,echo_interval=2 || echo soft,timeo=20,retrans=1; })
-        runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back
+        runuser -u alice -- rm -rf $out; runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back # alice's: root is squashed on NFS
         (cd / && runuser -u alice -- env BM_SRC=/var/tmp/src.bin BM_DEST=$out BM_FAILED=/tmp/failed BM_BACK=/tmp/back BM_EXPECT=$([ $2 = hard ] && echo ok) \
             timeout 900 /t --ignored --exact ops::attack::copy_through_a_share_outage --nocapture --test-threads=1 > $log 2>&1 && echo 0 > $log.rc || echo 1 > $log.rc) &
         for _ in $(seq 200); do [ -n "$(find $out -name '.bloatmap-part-*' -size +1M 2>/dev/null)" ] && break; sleep 0.1; done # cut off mid-copy, not before or after
         nft add rule inet flaky in iif lo tcp dport $port drop; nft add rule inet flaky in iif lo tcp sport $port drop
-        if [ $2 = hard ]; then sleep 20; else for _ in $(seq 300); do [ -e /tmp/failed ] && break; sleep 1; done; fi
+        if [ -n "${3:-}" ]; then sleep $3; elif [ $2 = hard ]; then sleep 20; else for _ in $(seq 300); do [ -e /tmp/failed ] && break; sleep 1; done; fi
         nft flush chain inet flaky in; touch /tmp/back; wait
-        if [ "$(cat $log.rc)" = 0 ] && grep -q '1 passed' $log; then echo "  ok      $2 mount, share cut off mid-copy"
-        else echo "  BROKEN  $2 mount, share cut off mid-copy"; fails=$((fails+1)); fi
-        grep -oE 'copy ended.*|assert.*|panicked.*' $log | sed 's/^/            /' || true
+        local what="$2 mount, share cut off mid-copy${3:+ for $3 s}"
+        if [ "$(cat $log.rc)" = 0 ] && grep -q '1 passed' $log; then echo "  ok      $what"
+        else echo "  BROKEN  $what"; fails=$((fails+1)); fi
+        grep -A1 -E 'copy ended|assert|panicked' $log | grep -v '^--$' | sed 's/^ */            /' || true
     }
     fails=0
     mkfs() { # fs image
@@ -71,13 +81,18 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         if [ $fs = nfs ] || [ $fs = nfs3 ] || [ $fs = smb ]; then
             net_mount $fs || { echo "== $fs: couldn't mount (test setup problem)"; fails=$((fails+1)); continue; }
         else
-            truncate -s 512M /var/tmp/$fs.img; mkfs $fs /var/tmp/$fs.img
+            truncate -s $([ $fs = btrfs-full ] && echo 2G || echo 512M) /var/tmp/$fs.img; mkfs ${fs%-full} /var/tmp/$fs.img
             case $fs in # like a desktop (udisks) mounts a stick
                 vfat) opts=loop,uid=$a,gid=$a,shortname=mixed,utf8=1,showexec,flush ;;
                 exfat|ntfs3) opts=loop,uid=$a,gid=$a,iocharset=utf8 ;; *) opts=loop ;;
             esac
-            mount -t $fs -o $opts /var/tmp/$fs.img $m
+            mount -t ${fs%-full} -o $opts /var/tmp/$fs.img $m
             if [ $opts = loop ]; then chown alice: $m; fi
+            if [ $fs = btrfs-full ]; then # over 95% full: 5000 small files, then one big one for nearly all the rest
+                mkdir $m/filler; for i in $(seq 5000); do echo "$i" > $m/filler/f$i; done; sync
+                fallocate -l $(( $(df -B1 --output=avail $m | tail -1) - 64 * 1024 * 1024 )) $m/filler/big; sync
+                chmod -R a+rX $m/filler
+            fi
         fi
         echo "== $fs ($(findmnt -no FSTYPE,OPTIONS $m | cut -c1-70))"
         for u in root alice; do # the whole normal test suite with its files on this filesystem (it needs hardlinks and symlinks)
@@ -87,12 +102,12 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
                 echo "  ok      test suite as $u: $(grep -o '[0-9]* passed' <<<"$out")"
             else echo "  BROKEN  test suite as $u"; fails=$((fails+1)); grep -E 'panicked|^---- |assert' <<<"$out" | head -8 | sed 's/^ */            /'; fi
         done
-        if [ $fs = btrfs ]; then
+        if [ ${fs%-full} = btrfs ]; then
             if out=$(cd / && BM_TESTDIR=$m/snaps /t --ignored --exact ops::attack::btrfs_subvolumes_and_snapshots --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
             then echo "  ok      snapshots and subvolumes"; else echo "  BROKEN  snapshots and subvolumes"; fails=$((fails+1)); fi
             grep -E '^    |assert' <<<"$out" | sed 's/^ */            /'
         fi
-        if [ $fs = btrfs ]; then # snapshots in every form, and a rolled-back system running from one
+        if [ ${fs%-full} = btrfs ]; then # snapshots in every form, and a rolled-back system running from one
             b=$m/bk; mkdir -p $b; btrfs -q subvolume create $b/vol; echo data > $b/vol/data
             btrfs -q subvolume snapshot $b/vol $b/snapw; btrfs -q subvolume snapshot -r $b/vol $b/snapr
             btrfs -q subvolume snapshot $b/vol $b/live
@@ -116,7 +131,18 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
                && grep -q '1 passed' <<<"$out"; then echo "  ok      duplicates and frees as $u"; else echo "  BROKEN  duplicates and frees as $u"; fails=$((fails+1)); fi
             grep -E '^    (merge|frees|scanned|4 GiB)|assert|panicked' <<<"$out" | sed 's/^ */            /' || true
         done
+        if [ $fs = btrfs-full ]; then
+            echo "  drive is $(df --output=pcent $m | tail -1 | tr -d ' ') full"
+            head -c 200M /dev/urandom > /tmp/toobig; chmod 644 /tmp/toobig
+            for u in root alice; do
+                if out=$(cd / && timeout 600 runuser -u $u -- env BM_DIR=$m/$u-full BM_SRC=/tmp/toobig HOME=$(eval echo ~$u) \
+                        /t --ignored --exact ops::attack::nearly_full_drive --nocapture --test-threads=1 2>&1) \
+                   && grep -q '1 passed' <<<"$out"; then echo "  ok      nearly full drive as $u"; else echo "  BROKEN  nearly full drive as $u"; fails=$((fails+1)); fi
+                grep -E '^    |assert|panicked' <<<"$out" | sed 's/^ */            /' || true
+            done
+        fi
         if [ -n "${FLAKY:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard; outage $fs soft; fi
+        if [ -n "${STALL:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard 45; for _ in $(seq ${STALL:-1}); do outage $fs soft 45; done; fi
         umount $m
     done
     for fs in $FS; do # the attack suite, with /data on this filesystem or share
@@ -126,7 +152,10 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
                       data="mount -t nfs -o vers=$v 127.0.0.1:/srv/nfsa/$fs /data" ;;
             smb) mkdir -p /srv/smb/attack && chmod 1777 /srv/smb/attack; no_links=1
                  data="mount -t cifs -o username=smbu,password=smbtest1,uid=$a,gid=$a //127.0.0.1/t/attack /data" ;;
-            *) truncate -s 512M /var/tmp/a-$fs.img; mkfs $fs /var/tmp/a-$fs.img
+            *) truncate -s $([ $fs = btrfs-full ] && echo 2G || echo 512M) /var/tmp/a-$fs.img; mkfs ${fs%-full} /var/tmp/a-$fs.img
+               if [ $fs = btrfs-full ]; then # the attacks on a drive over 95% full too
+                   mount -o loop /var/tmp/a-$fs.img /mnt; fallocate -l $(( $(df -B1 --output=avail /mnt | tail -1) - 64 * 1024 * 1024 )) /mnt/filler; umount /mnt
+               fi
                case $fs in # mounted like a desktop mounts a stick, as for the everyday tests
                    vfat) no_links=1; data="mount -t vfat -o loop,uid=$a,gid=$a,shortname=mixed,utf8=1,showexec,flush /var/tmp/a-$fs.img /data" ;;
                    exfat) no_links=1; data="mount -t exfat -o loop,uid=$a,gid=$a,iocharset=utf8 /var/tmp/a-$fs.img /data" ;;
@@ -158,7 +187,7 @@ bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n '
 
 w=$(mktemp -d); qpid=
 trap '[ -n "$qpid" ] && kill $qpid 2>/dev/null; rm -rf "$w"' EXIT
-FS=${FS:-ext4 xfs btrfs f2fs vfat exfat ntfs3 nfs nfs3 smb} # or pick some: FS="nfs smb" packaging/fs-matrix.sh
+FS=${FS:-ext4 xfs btrfs btrfs-full f2fs vfat exfat ntfs3 nfs nfs3 smb} # or pick some: FS="nfs smb" packaging/fs-matrix.sh
 ssh-keygen -q -t ed25519 -N '' -f "$w/key"
 boot() { # base image: start a throwaway overlay of it and wait for ssh
     cat > "$w/user-data" <<EOC
@@ -203,5 +232,5 @@ boot "$tools"
 "${ssh[@]}" "sudo tee /attack.sh >/dev/null" < packaging/attack.sh
 "${ssh[@]}" "sudo tee /fs-matrix.sh >/dev/null" < packaging/fs-matrix.sh
 echo "VM: $("${ssh[@]}" 'uname -r; grep PRETTY /etc/os-release' | tr '\n' ' ')"
-"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo FS='$FS' FLAKY='${FLAKY:-}' bash /fs-matrix.sh inside" || {
+"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo FS='$FS' FLAKY='${FLAKY:-}' STALL='${STALL:-}' bash /fs-matrix.sh inside" || {
     r=$?; echo "-- VM console, last lines:"; tail -25 "$w/console.log"; exit $r; }
