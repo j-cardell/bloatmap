@@ -129,11 +129,17 @@ impl Tree {
                 queue.push_back((t.nodes.len() - 1, c));
             }
         }
-        for i in (0..t.nodes.len()).rev() {
-            let n = &t.nodes[i];
-            if n.count > 0 { t.nodes[i].kind = t.nodes[n.first as usize].kind; }
-        }
+        t.color_folders();
         t
+    }
+
+    /// A folder takes the color of its largest child (children are sorted largest first, and come after
+    /// their parents in the arena, so one backwards pass does it).
+    pub fn color_folders(&mut self) {
+        for i in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[i];
+            if n.count > 0 && n.flags & SKIPPED == 0 { self.nodes[i].kind = self.nodes[n.first as usize].kind; }
+        }
     }
 
     /// A new tree whose root holds copies of the given subtrees, e.g. "all games".
@@ -179,8 +185,14 @@ impl Tree {
 
     /// Node at an absolute `path`, walking names down from the root (None if it wasn't scanned).
     pub fn find(&self, path: &Path) -> Option<usize> {
-        let rel = path.strip_prefix(&self.root_path).ok()?;
-        let mut i = 0;
+        // A subset's top items are named by their full path: start at the one holding `path`.
+        let (mut i, rel) = if self.root_path.as_os_str().is_empty() {
+            let top = |k| Path::new(OsStr::from_bytes(self.name_bytes(k)));
+            let k = self.children(0).find(|&k| path.starts_with(top(k)))?;
+            (k, path.strip_prefix(top(k)).ok()?)
+        } else {
+            (0, path.strip_prefix(&self.root_path).ok()?)
+        };
         for c in rel.components() {
             let name = c.as_os_str().as_bytes();
             i = self.children(i).find(|&k| self.name_bytes(k) == name)?;
@@ -350,5 +362,24 @@ fn remove_and_add_match_a_fresh_scan() {
         assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "children of {} sorted", p.display());
     }
     assert!(tree.find(&t.join("c")).is_none() && tree.find(&t.join("a/big")).is_none());
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn find_in_a_subset() {
+    let t = crate::test_dir("subset-find");
+    let _ = std::fs::remove_dir_all(&t);
+    for f in ["games/a/save", "cache/b/blob", "other/c"] {
+        std::fs::create_dir_all(t.join(f).parent().unwrap()).unwrap();
+        std::fs::write(t.join(f), vec![1u8; 50_000]).unwrap();
+    }
+    let full = crate::scan::scan(&t, &Default::default()).unwrap();
+    let sub = full.subset(&[full.find(&t.join("games")).unwrap(), full.find(&t.join("cache")).unwrap()]);
+    for p in ["games", "games/a/save", "cache/b/blob"] {
+        assert_eq!(sub.find(&t.join(p)).map(|i| sub.path(i)), Some(t.join(p)), "{p}");
+    }
+    assert_eq!(sub.find(&t.join("other/c")), None, "not in the subset");
+    let filtered = sub.filtered(|n| n.flags & DIR == 0); // a type filter on a collection keeps the full-path names
+    assert_eq!(filtered.find(&t.join("cache/b/blob")).map(|i| filtered.path(i)), Some(t.join("cache/b/blob")));
     std::fs::remove_dir_all(&t).unwrap();
 }

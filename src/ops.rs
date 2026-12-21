@@ -26,8 +26,8 @@ impl Undo {
 }
 
 /// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
-#[derive(Debug)]
 /// `denied`: refused by file permissions and nothing was changed, so it can be retried as root.
+#[derive(Debug)]
 pub struct Fail { pub msg: String, pub partial: bool, pub denied: bool }
 impl From<Error> for Fail {
     fn from(e: Error) -> Self { Fail { denied: e.kind() == std::io::ErrorKind::PermissionDenied, msg: e.to_string(), partial: false } }
