@@ -22,7 +22,8 @@ pub fn detect() -> Theme { detect_in(&config_dir(), std::env::var("XDG_CURRENT_D
 
 fn detect_in(conf: &Path, kde: bool) -> Theme {
     let mut t = Theme::default();
-    let sources: [(&'static str, fn(&Path) -> Option<Theme>); 3] = [("KDE colors", kde_colors), ("GTK colors", gtk_colors), ("Kvantum", kvantum_colors)];
+    type Reader = fn(&Path) -> Option<Theme>;
+    let sources: [(&str, Reader); 3] = [("KDE colors", kde_colors), ("GTK colors", gtk_colors), ("Kvantum", kvantum_colors)];
     let order: &[usize] = if kde { &[0, 1, 2] } else { &[1, 2, 0] };
     for &k in order {
         if let Some(found) = (sources[k].1)(conf) { t = Theme { source: sources[k].0, ..found }; break; }
@@ -74,8 +75,7 @@ fn watch_files(conf: &Path, poke: Sender<()>) {
         for d in theme_dirs(conf) { let _ = inotify::add_watch(&fd, &d, flags); }
         let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
         let mut events = inotify::Reader::new(&fd, &mut buf);
-        loop {
-            let Ok(e) = events.next() else { break };
+        while let Ok(e) = events.next() {
             let in_top = Some(e.wd()) == top;
             if in_top && !e.file_name().is_some_and(|n| matches!(n.to_bytes(), b"kdeglobals" | b"gtk-4.0" | b"gtk-3.0" | b"Kvantum")) { continue; }
             if poke.send(()).is_err() { return; }

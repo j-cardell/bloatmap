@@ -30,8 +30,8 @@ fn squarify(s: &[u64], rect: [f32; 4], out: &mut Vec<[f32; 4]>) {
             }
             let thick = sum / side;
             let mut off = 0.0;
-            for k in i..j {
-                let len = s[k] as f64 * scale / thick;
+            for &size in &s[i..j] {
+                let len = size as f64 * scale / thick;
                 out.push(if w >= h { [x, y + off, thick, len] } else { [x + off, y, len, thick] }.map(|v| v as f32));
                 off += len;
             }

@@ -68,7 +68,7 @@ fn main() -> eframe::Result {
         let v = tree.filtered(|n| n.kind == 0);
         println!("video filter: {} nodes, {} bytes in {:.3}s", v.nodes.len(), v.nodes[0].size, t4.elapsed().as_secs_f64());
         println!("games subset: {} nodes in {:.3}s", sub.nodes.len(), t3.elapsed().as_secs_f64());
-        println!("layout {:.3}s, {} instances ({} MB)", t.elapsed().as_secs_f64(), l.instances.len(), l.instances.len() * std::mem::size_of::<render::Instance>() >> 20);
+        println!("layout {:.3}s, {} instances ({} MB)", t.elapsed().as_secs_f64(), l.instances.len(), (l.instances.len() * std::mem::size_of::<render::Instance>()) >> 20);
         return Ok(());
     }
 

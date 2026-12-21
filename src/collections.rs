@@ -73,9 +73,8 @@ pub fn homes() -> Vec<std::path::PathBuf> {
     let mut v: Vec<std::path::PathBuf> = std::env::var_os("HOME").map(Into::into).into_iter().collect();
     for line in std::fs::read_to_string("/etc/passwd").unwrap_or_default().lines() {
         let f: Vec<&str> = line.split(':').collect();
-        if let (Some(uid), Some(home)) = (f.get(2).and_then(|u| u.parse::<u32>().ok()), f.get(5)) {
-            if uid == 0 || (1000..60000).contains(&uid) { v.push(home.into()); }
-        }
+        if let (Some(uid), Some(home)) = (f.get(2).and_then(|u| u.parse::<u32>().ok()), f.get(5))
+            && (uid == 0 || (1000..60000).contains(&uid)) { v.push(home.into()); }
     }
     v.sort();
     v.dedup();
@@ -140,8 +139,8 @@ pub fn classify(t: &Tree, places: &Places) -> Vec<Collection> {
     let mut stack = vec![(0usize, 0u32)];
     while let Some((i, mut mask)) = stack.pop() {
         if i != 0 {
-            for k in 0..META.len() {
-                if mask & 1 << k == 0 && !blocks(k, mask) && dir_matches(t, places, i, k) { roots[k].push(i); mask |= 1 << k; }
+            for (k, r) in roots.iter_mut().enumerate() {
+                if mask & 1 << k == 0 && !blocks(k, mask) && dir_matches(t, places, i, k) { r.push(i); mask |= 1 << k; }
             }
         }
         if mask == all || t.nodes[i].flags & SKIPPED != 0 { continue; }
@@ -208,7 +207,7 @@ mod tests {
         fs::write(d.join("dev/rs/target/CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55").unwrap();
 
         let t = crate::scan::scan(&d, &crate::scan::Progress::default()).unwrap();
-        let c = classify(&t, &Places::new(&t, &[d.clone()]));
+        let c = classify(&t, &Places::new(&t, std::slice::from_ref(&d)));
         let names = |k: usize| { let mut v: Vec<String> = c[k].roots.iter().map(|&r| t.name(r)).collect(); v.sort(); v };
         assert_eq!(names(GAMES), ["Crimson Desert", "Hades", "default", "mygame"]);
         assert_eq!(names(MODELS), ["models--org--llm", "sdxl.safetensors"]);
@@ -227,7 +226,7 @@ mod tests {
         for p in [".cache/pip", "Games/Celeste", "projects/.cache"] { fs::create_dir_all(alice.join(p)).unwrap(); }
         fs::write(alice.join(".cache/pip/x"), b"x").unwrap();
         let t = crate::scan::scan(&d, &crate::scan::Progress::default()).unwrap(); // scan above the home folder
-        let c = classify(&t, &Places::new(&t, &[alice.clone()]));
+        let c = classify(&t, &Places::new(&t, std::slice::from_ref(&alice)));
         let paths = |k: usize| c[k].roots.iter().map(|&r| t.path(r)).collect::<Vec<_>>();
         assert_eq!(paths(CACHES), [alice.join(".cache")], "~/.cache found from a scan of its grandparent; projects/.cache is not it");
         assert_eq!(paths(GAMES), [alice.join("Games/Celeste")]);

@@ -313,7 +313,7 @@ impl Tree {
     fn resort_children(&mut self, p: usize, track: usize) -> usize {
         let r = self.children(p);
         let mut moved: Vec<(usize, Node)> = self.nodes[r.clone()].iter().cloned().enumerate().map(|(k, n)| (r.start + k, n)).collect();
-        moved.sort_by(|a, b| b.1.size.cmp(&a.1.size));
+        moved.sort_by_key(|(_, n)| std::cmp::Reverse(n.size));
         let mut out = track;
         for (k, (old, n)) in moved.into_iter().enumerate() {
             if old == track { out = r.start + k; }
