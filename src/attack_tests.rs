@@ -308,7 +308,7 @@ fn nearly_full_drive() {
     let leftovers = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".bloatmap-part")).count();
     for (what, r) in [("copy", copy_into(&src, &dir).map(|_| ())), ("move", move_into(&src, &dir).map(|_| ()))] {
         println!("    {what} that doesn't fit: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok?".into()));
-        assert!(r.is_err(), "{what} of a file bigger than the free space succeeded");
+        assert!(r.as_ref().is_err_and(|e| e.msg.contains("GB free")), "{what} of a file bigger than the free space wasn't refused up front");
         assert!(!exists(to.to_str().unwrap()) && leftovers() == 0, "{what} left something behind");
         assert!(std::fs::read(&src).unwrap() == original, "the original changed after a failed {what}");
     }
