@@ -36,15 +36,22 @@ tar -C dist -czf dist/$name-linux.tar.gz $name
 app=dist/AppDir
 mkdir -p $app/usr/bin $app/usr/share/applications $app/usr/share/icons/hicolor/scalable/apps $app/usr/share/icons/hicolor/256x256/apps
 cp $bin $app/usr/bin/
-cp assets/bloatmap.desktop $app/ && cp assets/bloatmap.desktop $app/usr/share/applications/
+sed "/^Exec=/a X-AppImage-Version=$version" assets/bloatmap.desktop > $app/bloatmap.desktop && cp assets/bloatmap.desktop $app/usr/share/applications/
 cp assets/bloatmap.svg $app/usr/share/icons/hicolor/scalable/apps/
 cp assets/bloatmap.png $app/usr/share/icons/hicolor/256x256/apps/ && cp assets/bloatmap.png $app/
 ln -s bloatmap.png $app/.DirIcon
 ln -s usr/bin/bloatmap $app/AppRun
 curl -sSfL -o dist/runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch
 echo "$sum  dist/runtime" | sha256sum -c --quiet
+# Where Gear Lever, AppImageUpdate and the like find new versions: the runtime has an empty section for it.
+# They look for the .zsync file, which release.yml makes.
+update="gh-releases-zsync|j-cardell|bloatmap|latest|bloatmap-*-$arch.AppImage.zsync"
+read -r offset size < <(readelf -SW dist/runtime | sed -n 's/.* \.upd_info *[A-Z]* *[0-9a-f]* *\([0-9a-f]*\) *\([0-9a-f]*\) .*/\1 \2/p')
+if [ -z "${size:-}" ] || [ ${#update} -ge $((16#$size)) ]; then echo "no room for the update address in the AppImage runtime" >&2; exit 1; fi
+printf %s "$update" | dd of=dist/runtime bs=1 seek=$((16#$offset)) conv=notrunc status=none
 mksquashfs $app dist/app.squashfs -root-owned -noappend -comp gzip >/dev/null
 cat dist/runtime dist/app.squashfs > dist/$name.AppImage
 chmod +x dist/$name.AppImage
+readelf --string-dump=.upd_info dist/$name.AppImage | grep -F "$update"
 rm -rf $app dist/$name dist/runtime dist/app.squashfs
 ls -l dist

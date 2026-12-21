@@ -61,6 +61,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # For Gear Lever and AppImageUpdate (packaging/build.sh puts the address in the AppImage).
+          sudo apt-get update -q && sudo apt-get install -y -q zsync
+          for f in *.AppImage; do zsyncmake -u "$f" "$f"; done
           sha256sum * > SHA256SUMS
           # GitHub's list of merged pull requests, without "by @name" on every line or a "New Contributors" section.
           gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body \
