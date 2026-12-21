@@ -88,11 +88,11 @@ struct Dupes {
     groups: Vec<(crate::dupes::Group, MergeState)>,
     done: bool,
     open: bool,
-    merging: Option<Receiver<(usize, std::io::Result<u64>)>>,
+    merging: Option<Receiver<(usize, crate::dupes::Merged)>>,
 }
 
 #[derive(Clone, PartialEq)]
-enum MergeState { Pending, Merging, Merged(u64), Failed(String) }
+enum MergeState { Pending, Merging, Merged(u64), Failed(u64, String) } // bytes freed at most
 
 // `prev_root`: where to go back to if the scan is given up. `cancelled`: when Cancel was pressed.
 struct Scan { progress: Arc<Progress>, rx: Receiver<std::io::Result<Tree>>, started: Instant, target: Option<usize>, prev_root: PathBuf, cancelled: Option<Instant> }
@@ -463,7 +463,7 @@ impl App {
         match target {
             // `i` indexes `full` (callers map view indices to `full` first). It still does: operations, which
             // move nodes around, and scans never run at the same time (`busy`).
-            Some(i) => { Arc::make_mut(&mut self.full).splice(i, t); }
+            Some(i) => { let full = Arc::make_mut(&mut self.full); full.splice(i, t); full.settle_links(); }
             None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); self.scanned_root(); }
         }
         self.reclassify();
@@ -728,6 +728,7 @@ impl App {
                 full.add_child(d, std::os::unix::ffi::OsStrExt::as_bytes(name), sub);
             }
         }
+        full.settle_links();
         self.reclassify();
         self.show_at(self.filter, focus);
         if self.focus != 0 { self.pending_zoom = Some(self.focus); }
@@ -1065,12 +1066,14 @@ impl App {
                 // Unchecked bytes are unknown, not shared, so they never make it "almost nothing".
                 let known = r.shared + r.linked;
                 let almost = known > 0 && r.frees * 100 < r.frees + known;
-                let (head, col) = if known + r.unchecked == 0 { (format!("Deleting frees {}", human(r.frees)), Color32::from_rgb(79, 191, 138)) }
+                let upto = if r.compressed { "up to " } else { "" };
+                let (head, col) = if known + r.unchecked == 0 { (format!("Deleting frees {upto}{}", human(r.frees)), Color32::from_rgb(79, 191, 138)) }
                     else if r.frees + known == 0 { ("Couldn't check what deleting frees".into(), ui.visuals().weak_text_color()) }
                     else if almost { ("Deleting frees almost nothing".into(), Color32::from_rgb(242, 193, 78)) }
-                    else { (format!("Deleting frees at least {}", human(r.frees)), Color32::from_rgb(150, 200, 120)) };
+                    else { (format!("Deleting frees {} {}", if r.compressed { "around" } else { "at least" }, human(r.frees)), Color32::from_rgb(150, 200, 120)) };
                 ui.label(egui::RichText::new(head).color(col));
                 let mut detail = |s: String, why: &str| { ui.label(egui::RichText::new(s).weak().size(12.0)).on_hover_text(why); };
+                if r.compressed { detail("compressed on disk".into(), "This drive stores these files compressed, so they take up less than their size, and deleting them gives back less."); }
                 if r.shared > 0 { detail(format!("{} shared (snapshot or copy)", human(r.shared)), "Reflink copies and btrfs snapshots point at the same data. It's freed only when nothing else uses it."); }
                 if r.linked > 0 { detail(format!("{} hardlinked elsewhere", human(r.linked)), "Those files also exist under another name outside this folder, so deleting here frees nothing."); }
                 if r.unchecked > 0 { detail(format!("{} couldn't be checked", human(r.unchecked)), "No permission to open these files, or the filesystem can't report sharing."); }
@@ -1095,7 +1098,7 @@ impl App {
         }
         if let Some(rx) = &d.merging {
             while let Ok((k, r)) = rx.try_recv() {
-                d.groups[k].1 = match r { Ok(b) => MergeState::Merged(b), Err(e) => MergeState::Failed(e.to_string()) };
+                d.groups[k].1 = match r { (b, None) => MergeState::Merged(b), (b, Some(e)) => MergeState::Failed(b, e.to_string()) };
             }
             if !d.groups.iter().any(|g| g.1 == MergeState::Merging) { d.merging = None; }
         }
@@ -1114,16 +1117,17 @@ impl App {
             }
             let pending: Vec<usize> = (0..d.groups.len()).filter(|&k| d.groups[k].1 == MergeState::Pending).collect();
             let waste: u64 = pending.iter().map(|&k| d.groups[k].0.wasted()).sum();
-            let freed: u64 = d.groups.iter().map(|g| if let MergeState::Merged(b) = g.1 { b } else { 0 }).sum();
+            let freed: u64 = d.groups.iter().map(|g| if let MergeState::Merged(b) | MergeState::Failed(b, _) = g.1 { b } else { 0 }).sum();
             if d.groups.is_empty() { ui.label("No duplicates of 1 MB or more."); return; }
             ui.horizontal(|ui| {
                 let head = match pending.len() {
-                    0 => "All merged".to_string(),
+                    0 if d.merging.is_some() => "Merging…".to_string(),
+                    0 => match d.groups.iter().filter(|g| matches!(g.1, MergeState::Failed(..))).count() { 0 => "All merged".to_string(), n => format!("Done, {n} not merged") },
                     1 => format!("1 group · merging frees up to {}", human(waste)),
                     n => format!("{n} groups · merging frees up to {}", human(waste)),
                 };
                 ui.label(egui::RichText::new(head).strong());
-                if freed > 0 { ui.label(egui::RichText::new(format!("· merged {}", human(freed))).color(Color32::from_rgb(79, 191, 138))); }
+                if freed > 0 { ui.label(egui::RichText::new(format!("· freed up to {}", human(freed))).color(Color32::from_rgb(79, 191, 138))); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!pending.is_empty() && d.merging.is_none(), egui::Button::new("Merge all"))
                         .on_hover_text(MERGE_HELP).clicked() { merge = pending.clone(); }
@@ -1132,16 +1136,18 @@ impl App {
             ui.label(egui::RichText::new("Merging keeps every file where it is. The copies just share one set of blocks on disk. The kernel checks the bytes match first.").weak().size(11.5));
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let red = Color32::from_rgb(242, 120, 92);
                 for (k, (g, st)) in d.groups.iter().enumerate().take(500) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("{} copies · {} each", g.copies.len(), human(g.size))).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match st {
-                            MergeState::Pending => { if ui.add_enabled(d.merging.is_none(), egui::Button::new(format!("Merge · frees {}", human(g.wasted())))).on_hover_text(MERGE_HELP).clicked() { merge = vec![k]; } }
+                            MergeState::Pending => { if ui.add_enabled(d.merging.is_none(), egui::Button::new(format!("Merge · frees up to {}", human(g.wasted())))).on_hover_text(MERGE_HELP).clicked() { merge = vec![k]; } }
                             MergeState::Merging => { ui.spinner(); }
                             MergeState::Merged(b) => { ui.colored_label(Color32::from_rgb(79, 191, 138), format!("Merged · freed up to {}", human(*b))); }
-                            MergeState::Failed(e) => { ui.colored_label(Color32::from_rgb(242, 120, 92), format!("Not merged: {e}")); }
+                            MergeState::Failed(b, _) => { ui.colored_label(red, if *b > 0 { format!("Partly merged · freed up to {}", human(*b)) } else { "Not merged".into() }); }
                         });
                     });
+                    if let MergeState::Failed(_, e) = st { ui.colored_label(red, e); } // its own line: it can be long
                     for copy in &g.copies {
                         for (n, p) in copy.iter().enumerate() {
                             let shown = tilde(p);

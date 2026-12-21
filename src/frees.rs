@@ -1,7 +1,7 @@
 //! "Frees if deleted": how much of a folder's size deleting it would actually give back.
 //! Data shared with a snapshot or a reflink copy stays on disk (the kernel flags those extents SHARED via
 //! FIEMAP, no root needed), and a file with hardlinks outside the folder isn't removed at all.
-use crate::tree::{Tree, DIR, SKIPPED};
+use crate::tree::{FileId, Tree, DIR, SKIPPED};
 use rayon::prelude::*;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags, CWD};
 use std::collections::HashMap;
@@ -13,6 +13,7 @@ pub struct Frees {
     pub frees: u64,     // certainly freed
     pub shared: u64,    // shared with snapshots or copies: freed only if nothing else uses it
     pub linked: u64,    // files with hardlinks outside the folder: not freed
+    pub compressed: bool, // some of it is stored compressed, so the drive gives back less than these sizes
     pub unchecked: u64, // couldn't open or map (no permission, or the filesystem can't say)
 }
 
@@ -29,13 +30,14 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
         if n.flags & DIR != 0 { stack.extend(t.children(i)); } else { files.push(i); }
     }
     // Per file: (bytes, frees, shared, unchecked, hardlink key + link count)
+    let compressed = AtomicBool::new(false);
     let per: Vec<_> = files.par_iter().map(|&i| {
         if job.cancel.load(Relaxed) { return None; }
         job.files.fetch_add(1, Relaxed);
-        Some(check(&t.path(i)))
+        Some(check(&t.path(i), &compressed))
     }).collect::<Option<_>>()?;
 
-    let mut out = Frees::default();
+    let mut out = Frees { compressed: compressed.into_inner(), ..Default::default() };
     let mut links: HashMap<FileId, (u32, u32, u64, u64, u64)> = HashMap::new(); // seen here, nlink, bytes, frees, shared
     for (bytes, frees, shared, unchecked, link) in per {
         if unchecked { out.unchecked += bytes; continue; }
@@ -50,11 +52,8 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
     Some(out)
 }
 
-/// Device (major, minor) and inode: the same for every hardlink of a file.
-type FileId = (u32, u32, u64);
-
-/// One file: (bytes on disk, freed, shared, unchecked, hardlink identity).
-fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<(FileId, u32)>) {
+/// One file: (bytes on disk, freed, shared, unchecked, hardlink identity). Sets `compressed` if it is.
+fn check(path: &std::path::Path, compressed: &AtomicBool) -> (u64, u64, u64, bool, Option<(FileId, u32)>) {
     let Ok(st) = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::INO | StatxFlags::BLOCKS) else {
         return (0, 0, 0, true, None);
     };
@@ -65,7 +64,8 @@ fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<(FileId, u32)>)
         return (bytes, 0, 0, true, link);
     };
     match extents(fd.as_raw_fd()) {
-        Ok((total, shared)) if total > 0 => {
+        Ok((total, shared, packed)) if total > 0 => {
+            if packed { compressed.store(true, Relaxed); }
             let s = (bytes as u128 * shared.min(total) as u128 / total as u128) as u64; // scale to the size the map shows
             (bytes, bytes - s, s, false, link)
         }
@@ -78,21 +78,23 @@ fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<(FileId, u32)>)
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Extent { logical: u64, physical: u64, length: u64, reserved64: [u64; 2], flags: u32, reserved: [u32; 3] }
+pub struct Extent { pub logical: u64, pub physical: u64, pub length: u64, reserved64: [u64; 2], pub flags: u32, reserved: [u32; 3] }
 #[repr(C)]
 struct Fiemap { start: u64, length: u64, flags: u32, mapped: u32, count: u32, reserved: u32, extents: [Extent; 64] }
 const FS_IOC_FIEMAP: u64 = 0xC020_660B; // _IOWR('f', 11, struct fiemap)
 const EXTENT_LAST: u32 = 0x1;
 const EXTENT_SHARED: u32 = 0x2000;
+/// Compressed. (Encrypted files on ext4 are ENCODED too, 0x8, but say so with 0x80 and are stored full size.)
+fn is_compressed(flags: u32) -> bool { flags & (0x8 | 0x80) == 0x8 }
 
-/// (mapped bytes, of which shared) for an open file.
-fn extents(fd: i32) -> std::io::Result<(u64, u64)> {
+/// (mapped bytes, of which shared, any compressed) for an open file.
+fn extents(fd: i32) -> std::io::Result<(u64, u64, bool)> {
     let m = extent_map(fd)?;
-    Ok((m.iter().map(|e| e.1).sum(), m.iter().filter(|e| e.2 & EXTENT_SHARED != 0).map(|e| e.1).sum()))
+    Ok((m.iter().map(|e| e.length).sum(), m.iter().filter(|e| e.flags & EXTENT_SHARED != 0).map(|e| e.length).sum(), m.iter().any(|e| is_compressed(e.flags))))
 }
 
-/// Every extent of an open file: (physical address, length, flags).
-pub fn extent_map(fd: i32) -> std::io::Result<Vec<(u64, u64, u32)>> {
+/// Every extent of an open file.
+pub fn extent_map(fd: i32) -> std::io::Result<Vec<Extent>> {
     let (mut out, mut start) = (vec![], 0u64);
     loop {
         // SAFETY: plain-old-data struct, all-zero is valid.
@@ -104,7 +106,7 @@ pub fn extent_map(fd: i32) -> std::io::Result<Vec<(u64, u64, u32)>> {
         if unsafe { libc::ioctl(fd, FS_IOC_FIEMAP as _, &mut m) } < 0 { return Err(std::io::Error::last_os_error()); }
         if m.mapped == 0 { return Ok(out); }
         for e in &m.extents[..m.mapped as usize] {
-            out.push((e.physical, e.length, e.flags));
+            out.push(*e);
             if e.flags & EXTENT_LAST != 0 { return Ok(out); }
             start = e.logical + e.length;
         }
