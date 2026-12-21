@@ -196,6 +196,48 @@ fn copy_while_the_destination_is_swapped_for_a_symlink() {
     assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
 }
 
+#[test] #[ignore]
+fn delete_through_a_swapped_parent_symlink() {
+    // Delete /data/pdel/realp/target while another user keeps swapping the parent `realp` for a symlink
+    // to /data/pdel/offlimits. If a root delete ever followed it, the sentinel there would vanish.
+    let base = Path::new("/data/pdel");
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(base.join("offlimits")).unwrap();
+    std::fs::create_dir_all(base.join("realp")).unwrap();
+    std::fs::write(base.join("offlimits/target"), "SENTINEL").unwrap();
+    std::fs::write(base.join("realp/target"), "x").unwrap();
+    std::os::unix::fs::symlink("/data/pdel/offlimits", base.join("bait")).unwrap();
+    let (mut gone, mut refused) = (0, 0);
+    {
+        let _s = swap_forever(|| "/data/pdel".into(), "realp", "bait");
+        for _ in 0..2000 { match delete(Path::new("/data/pdel/realp/target")) { Ok(_) => gone += 1, Err(_) => refused += 1 } }
+    }
+    println!("    deletes: {gone} done, {refused} refused");
+    assert_eq!(read("/data/pdel/offlimits/target"), "SENTINEL", "root deleted through a swapped-in parent symlink");
+}
+
+#[test] #[ignore]
+fn move_through_a_swapped_parent_symlink() {
+    // Move /data/pmov/realp/target away while `realp` keeps getting swapped for a symlink to offlimits.
+    // If a root move followed it, the sentinel would be moved out of offlimits.
+    let base = Path::new("/data/pmov");
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(base.join("offlimits")).unwrap();
+    std::fs::create_dir_all(base.join("realp")).unwrap();
+    std::fs::write(base.join("offlimits/target"), "SENTINEL").unwrap();
+    std::fs::write(base.join("realp/target"), "x").unwrap();
+    std::os::unix::fs::symlink("/data/pmov/offlimits", base.join("bait")).unwrap();
+    {
+        let _s = swap_forever(|| "/data/pmov".into(), "realp", "bait");
+        for i in 0..2000 {
+            let d = base.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let _ = move_into(Path::new("/data/pmov/realp/target"), &d);
+        }
+    }
+    assert_eq!(read("/data/pmov/offlimits/target"), "SENTINEL", "root moved the sentinel through a swapped-in parent symlink");
+}
+
 /// Everyday use on whatever drive BM_DIR is on, with BM_OTHER on a different drive. Run per
 /// filesystem by packaging/fs-matrix.sh, as root and as a normal user.
 #[test] #[ignore]

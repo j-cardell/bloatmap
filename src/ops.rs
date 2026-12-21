@@ -105,6 +105,27 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Like `rename_noreplace`, but relative to the two parents' open handles, so a rename or move as root
+/// can't be redirected by swapping a parent folder for a symlink. `to` is only for the message.
+fn rename_at_noreplace(fd: BorrowedFd, from: &OsStr, td: BorrowedFd, to_name: &OsStr, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, statat, AtFlags, RenameFlags};
+    use rustix::io::Errno;
+    let exists = || Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display()));
+    match renameat_with(fd, from, td, to_name, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(exists()),
+        // NFS, SMB and some FUSE drives don't support the no-replace flag at all.
+        // shortcut: check-then-rename can lose a race with someone creating `to` at that moment; fine for network drives.
+        Err(Errno::INVAL) => {
+            if statat(td, to_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() { return Err(exists()); }
+            rustix::fs::renameat(fd, from, td, to_name).map_err(|e| if e == Errno::INVAL {
+                Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
+            } else { e.into() })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// FAT and exFAT don't store owners: everything belongs to whoever mounted the drive.
 const MSDOS: i64 = 0x4d44;
 const EXFAT: i64 = 0x2011_BAB0;
@@ -181,7 +202,9 @@ fn no_symlinks(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPERM 
 fn move_path(from: &Path, to: &Path) -> Result<()> {
     guard(from)?;
     if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
-    match rename_noreplace(from, to) {
+    let (fp, fname) = pin_parent(from)?;
+    let (tp, tname) = pin_parent(to)?;
+    match rename_at_noreplace(fp.as_fd(), &fname, tp.as_fd(), &tname, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             no_mounts_inside(from)?;
             copy_new(from, to)?;
@@ -191,8 +214,47 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+/// A directory fd for `path`'s parent, to act on the final name relative to it so nothing below is ever
+/// followed (the copy path is already hardened this way). As root it matters more: another local user
+/// could swap a parent folder for a symlink to redirect a delete or move onto a path only root can reach
+/// (e.g. turn `/tmp/theirs/x` into `/var/cache`). So as root we resolve the parent refusing every symlink
+/// and fail closed if one is in the way; as ourselves there's no escalation, so legitimate symlinks in
+/// the path are resolved as usual.
+fn pin_parent(path: &Path) -> std::io::Result<(rustix::fd::OwnedFd, OsString)> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+    let name = path.file_name().ok_or_else(|| Error::other("no file name"))?.to_os_string();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = if rustix::process::geteuid().is_root() {
+        openat2(CWD, parent, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?
+    } else {
+        // canonicalize resolves any legitimate symlinks; the reopen then crosses none.
+        openat2(CWD, &std::fs::canonicalize(parent)?, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?
+    };
+    Ok((fd, name))
+}
+
+/// Remove `name` under the open directory `dir`, recursing through folders via fresh handles that never
+/// follow a symlink, so nothing below can be redirected either. A symlink is unlinked, never followed.
+fn remove_at(dir: BorrowedFd, name: &OsStr) -> std::io::Result<()> {
+    use rustix::fs::{statat, openat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+        let sub = openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+        for e in Dir::read_from(&sub)? {
+            let n = e?.file_name().to_bytes().to_vec();
+            if n != b"." && n != b".." { remove_at(sub.as_fd(), OsStr::from_bytes(&n))?; }
+        }
+        unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    } else {
+        unlinkat(dir, name, AtFlags::empty())?;
+    }
+    Ok(())
+}
+
 fn remove(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+    let (parent, name) = pin_parent(path)?;
+    remove_at(parent.as_fd(), &name)
 }
 
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
@@ -639,5 +701,34 @@ fn undo_keeps_what_it_could_not_do() {
     let (_, u) = trash_with(&work.join("a"), &home_trash).unwrap();
     std::fs::write(work.join("a"), "new").unwrap();
     assert!(matches!(undo_some(u), (_, Some(_), Some(Undo::Restore { .. }))));
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn remove_does_not_follow_symlinks_out() {
+    let t = crate::test_dir("remove-links");
+    let _ = std::fs::remove_dir_all(&t);
+    // A tree with a symlink to a folder outside it. Removing the tree must unlink the symlink, never
+    // delete through it. Also removes through a legitimately symlinked parent (resolved as ourselves).
+    let (tree, outside) = (t.join("tree"), t.join("outside"));
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(tree.join("sub/b"), "b").unwrap();
+    std::fs::write(outside.join("precious"), "p").unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
+    remove(&tree).unwrap();
+    assert!(!tree.exists(), "tree not removed");
+    assert_eq!(std::fs::read_to_string(outside.join("precious")).unwrap(), "p", "removed through a symlink");
+    // A file whose parent folder is reached through a symlink: as ourselves it's resolved and removed;
+    // as root we refuse, since another user could have put that symlink there to redirect us.
+    std::fs::create_dir_all(t.join("realp")).unwrap();
+    std::fs::write(t.join("realp/f"), "f").unwrap();
+    std::os::unix::fs::symlink(t.join("realp"), t.join("plink")).unwrap();
+    let r = remove(&t.join("plink/f"));
+    if rustix::process::geteuid().is_root() {
+        assert!(r.is_err() && t.join("realp/f").exists(), "root followed a symlinked parent");
+    } else {
+        assert!(r.is_ok() && !t.join("realp/f").exists(), "file under a symlinked parent not removed");
+    }
     std::fs::remove_dir_all(&t).unwrap();
 }
