@@ -74,6 +74,8 @@ bloatmap doesn't go online unless you let it. The first time it runs it asks whe
 
 A check asks GitHub for this project's list of releases (with `curl`) and sends nothing about you or your files. GitHub sees your IP address, like it does when you open the page. bloatmap never downloads or installs anything by itself, and never checks when running as root.
 
+If you keep your AppImages in [Gear Lever](https://github.com/mijorus/gearlever), or use [AppImageUpdate](https://github.com/AppImage/AppImageUpdate), they find new versions of bloatmap and can install them for you.
+
 ## Building
 
 You need a recent stable Rust (1.88 or newer) and a GPU that supports Vulkan or OpenGL.
