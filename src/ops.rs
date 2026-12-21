@@ -175,7 +175,12 @@ fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     let name = |p: &Path| p.file_name().map(|n| n.to_os_string()).ok_or_else(|| Error::other("no file name"));
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let (src, dst) = (open(parent(from), flags, Mode::empty())?, open(parent(to), flags, Mode::empty())?);
-    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?)
+    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?)?;
+    // Written data can still fail to reach the drive after write() said yes (a share that stalls, a stick
+    // pulled out), and closing a file doesn't report it. syncfs reports any such failure on this drive
+    // since `dst` was opened, so a copy that didn't really land is never renamed into place as finished.
+    rustix::fs::syncfs(&dst)?;
+    Ok(())
 }
 
 // shortcut: hardlinks inside a copied folder become separate files and times aren't kept; add if people ask.
