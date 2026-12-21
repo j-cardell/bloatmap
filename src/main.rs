@@ -24,6 +24,10 @@ pub fn test_dir(name: &str) -> PathBuf {
 }
 
 fn main() -> eframe::Result {
+    // The scanner recurses once per folder level, so a very deep tree needs a deep stack. 64 MiB (reserved,
+    // only touched as it's used) covers ~40k levels; shortcut: deeper than that still overflows, but no real
+    // filesystem is. The worker threads that scan sibling folders in parallel need it too.
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.
     if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
@@ -42,15 +46,20 @@ fn main() -> eframe::Result {
     }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let last = settings::load();
-    let last = last.last_folder.filter(|p| last.reopen_last && p.is_dir());
+    let last = last.last_folder.filter(|p| {
+        let p = p.clone();
+        last.reopen_last && app::within(move || p.is_dir()) != Some(false) // not answering: open the window, where the scan can be cancelled
+    });
     let root = arg.or(last).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let r = root.clone();
+    let root = app::within(move || std::fs::canonicalize(r)).and_then(Result::ok).unwrap_or(root);
 
     // Headless timing: `bloatmap --bench PATH` scans and prints, no window.
     if root.as_os_str() == "--bench" {
         let path = std::env::args_os().nth(2).map(PathBuf::from).expect("--bench PATH");
         let t = std::time::Instant::now();
-        let tree = scan::scan(&path, &scan::Progress::default()).expect("scan");
+        let tree = std::thread::Builder::new().stack_size(64 << 20).spawn(move || scan::scan(&path, &scan::Progress::default()))
+            .unwrap().join().unwrap().expect("scan");
         println!("{} nodes, {} bytes in {:.3}s", tree.nodes.len(), tree.nodes[0].size, t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
         let l = layout::compute(&tree, [1600.0, 1000.0], [0.0, 0.0, 1600.0, 1000.0], [1.6, 1.4], 0);
