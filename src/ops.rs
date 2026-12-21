@@ -2,7 +2,7 @@
 //! (removed, added) so the app can patch its tree in place, and how to undo it where that's possible.
 //! Nothing here ever overwrites: an existing destination is an error, not a replacement.
 use crate::trash;
-use rustix::fd::{AsFd, BorrowedFd};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::io::{Error, ErrorKind};
@@ -45,13 +45,76 @@ fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
 }
 
 /// Snapshots and backups are never changed (see backups.rs); copying out of them is fine.
-fn not_backup(p: &Path) -> Result<()> { crate::backups::check(p).map_err(fail) }
+pub(crate) fn not_backup(p: &Path) -> Result<()> { crate::backups::check(p).map_err(fail) }
+
+/// Run `f` on `paths` with each one's parent folder opened first: `f` gets `/proc/self/fd/N/name`, which
+/// always leads into that open folder. So the checks and the change are certain to be about the same
+/// item, even if someone swaps a folder above it for a symlink in between.
+pub(crate) fn pinned<T, const N: usize>(paths: [&Path; N], f: impl FnOnce([&Path; N]) -> Result<T>) -> Result<T> {
+    let mut pins = Vec::with_capacity(N);
+    for p in paths {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Err(fail("that's the top of the filesystem")) };
+        let fd = open_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?;
+        let at = proc_path(&fd);
+        pins.push((fd, at.join(name), at, dir));
+    }
+    f(std::array::from_fn(|i| pins[i].1.as_path())).map_err(|mut e| {
+        for (_, _, at, dir) in &pins { e.msg = e.msg.replace(&format!("{}/", at.display()), &format!("{}/", dir.display().to_string().trim_end_matches('/'))); }
+        e
+    })
+}
+
+pub(crate) fn proc_path(fd: &OwnedFd) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    format!("/proc/self/fd/{}", fd.as_raw_fd()).into()
+}
+
+/// Open a folder to act in. As root, a symlink on the way is only followed if root or the person who gave
+/// the password made it (`/home` -> `/var/home` is fine): anyone else could be pointing us at a folder
+/// only root can change.
+pub(crate) fn open_dir(dir: &Path) -> Result<OwnedFd> {
+    let id = |k| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    if !rustix::process::geteuid().is_root() {
+        use rustix::fs::{open, Mode, OFlags};
+        return Ok(open(dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(Error::from)?);
+    }
+    open_dir_trusting(dir, &[Some(0), id("PKEXEC_UID"), id("SUDO_UID")])
+}
+
+fn open_dir_trusting(dir: &Path, trusted: &[Option<u32>]) -> Result<OwnedFd> {
+    use rustix::fs::{fstat, open, openat, readlinkat, FileType, Mode, OFlags};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let top = || open("/", flags | OFlags::DIRECTORY, Mode::empty()).map_err(Error::from);
+    let parts = |p: &Path| p.components().rev().map(|c| c.as_os_str().to_os_string()).collect::<Vec<_>>();
+    let (mut at, mut left, mut links) = (top()?, parts(&std::path::absolute(dir)?), 0);
+    while let Some(name) = left.pop() {
+        if name == "/" { at = top()?; continue; }
+        // DIRECTORY: also mounts an automount folder, like walking into it by path would.
+        match openat(&at, &name, flags | OFlags::DIRECTORY, Mode::empty()) {
+            Ok(fd) => at = fd,
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                let link = openat(&at, &name, flags, Mode::empty()).map_err(Error::from)?;
+                let st = fstat(&link).map_err(Error::from)?;
+                if FileType::from_raw_mode(st.st_mode) != FileType::Symlink { return Err(Error::from(ErrorKind::NotADirectory).into()); }
+                links += 1;
+                if links > 40 { return Err(fail("too many symlinks in that path")); }
+                if !trusted.contains(&Some(st.st_uid)) {
+                    return Err(fail(format!("“{}” in that path is a symlink another user made; bloatmap won't follow it as root", name.to_string_lossy())));
+                }
+                let target = readlinkat(&link, "", Vec::new()).map_err(Error::from)?;
+                left.extend(parts(Path::new(OsStr::from_bytes(target.as_bytes()))));
+            }
+            Err(e) => return Err(Error::from(e).into()),
+        }
+    }
+    Ok(at)
+}
 
 /// Mount points and btrfs subvolumes/snapshots are never moved or deleted.
 fn guard(path: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| fail("that's the top of the filesystem"))?;
-    if md.is_dir() && where_(parent)? != where_(path)? {
+    if md.is_dir() && where_(&parent.join("."))? != where_(path)? { // "/.": the folder itself, if `parent` is a link to it
         return Err(fail("that's a separate mount or btrfs subvolume; bloatmap won't move or delete those"));
     }
     Ok(())
@@ -100,27 +163,6 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
             std::fs::rename(from, to).map_err(|e| if e.raw_os_error() == Some(libc::EINVAL) {
                 Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
             } else { e })
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Like `rename_noreplace`, but relative to the two parents' open handles, so a rename or move as root
-/// can't be redirected by swapping a parent folder for a symlink. `to` is only for the message.
-fn rename_at_noreplace(fd: BorrowedFd, from: &OsStr, td: BorrowedFd, to_name: &OsStr, to: &Path) -> std::io::Result<()> {
-    use rustix::fs::{renameat_with, statat, AtFlags, RenameFlags};
-    use rustix::io::Errno;
-    let exists = || Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display()));
-    match renameat_with(fd, from, td, to_name, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(Errno::EXIST) => Err(exists()),
-        // NFS, SMB and some FUSE drives don't support the no-replace flag at all.
-        // shortcut: check-then-rename can lose a race with someone creating `to` at that moment; fine for network drives.
-        Err(Errno::INVAL) => {
-            if statat(td, to_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() { return Err(exists()); }
-            rustix::fs::renameat(fd, from, td, to_name).map_err(|e| if e == Errno::INVAL {
-                Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
-            } else { e.into() })
         }
         Err(e) => Err(e.into()),
     }
@@ -202,9 +244,7 @@ fn no_symlinks(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPERM 
 fn move_path(from: &Path, to: &Path) -> Result<()> {
     guard(from)?;
     if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
-    let (fp, fname) = pin_parent(from)?;
-    let (tp, tname) = pin_parent(to)?;
-    match rename_at_noreplace(fp.as_fd(), &fname, tp.as_fd(), &tname, to) {
+    match rename_noreplace(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             no_mounts_inside(from)?;
             copy_new(from, to)?;
@@ -214,47 +254,8 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// A directory fd for `path`'s parent, to act on the final name relative to it so nothing below is ever
-/// followed (the copy path is already hardened this way). As root it matters more: another local user
-/// could swap a parent folder for a symlink to redirect a delete or move onto a path only root can reach
-/// (e.g. turn `/tmp/theirs/x` into `/var/cache`). So as root we resolve the parent refusing every symlink
-/// and fail closed if one is in the way; as ourselves there's no escalation, so legitimate symlinks in
-/// the path are resolved as usual.
-fn pin_parent(path: &Path) -> std::io::Result<(rustix::fd::OwnedFd, OsString)> {
-    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
-    let name = path.file_name().ok_or_else(|| Error::other("no file name"))?.to_os_string();
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let fd = if rustix::process::geteuid().is_root() {
-        openat2(CWD, parent, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?
-    } else {
-        // canonicalize resolves any legitimate symlinks; the reopen then crosses none.
-        openat2(CWD, &std::fs::canonicalize(parent)?, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?
-    };
-    Ok((fd, name))
-}
-
-/// Remove `name` under the open directory `dir`, recursing through folders via fresh handles that never
-/// follow a symlink, so nothing below can be redirected either. A symlink is unlinked, never followed.
-fn remove_at(dir: BorrowedFd, name: &OsStr) -> std::io::Result<()> {
-    use rustix::fs::{statat, openat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
-    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-        let sub = openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
-        for e in Dir::read_from(&sub)? {
-            let n = e?.file_name().to_bytes().to_vec();
-            if n != b"." && n != b".." { remove_at(sub.as_fd(), OsStr::from_bytes(&n))?; }
-        }
-        unlinkat(dir, name, AtFlags::REMOVEDIR)?;
-    } else {
-        unlinkat(dir, name, AtFlags::empty())?;
-    }
-    Ok(())
-}
-
 fn remove(path: &Path) -> std::io::Result<()> {
-    let (parent, name) = pin_parent(path)?;
-    remove_at(parent.as_fd(), &name)
+    if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
 }
 
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
@@ -365,11 +366,13 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
 }
 
 pub fn delete(path: &Path) -> Result<Change> {
-    not_backup(path)?;
-    guard(path)?;
-    no_mounts_inside(path)?;
-    // Stopped by permissions partway: finishing as root is still what was asked for.
-    remove(path).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })?;
+    pinned([path], |[p]| {
+        not_backup(p)?;
+        guard(p)?;
+        no_mounts_inside(p)?;
+        // Stopped by permissions partway: finishing as root is still what was asked for.
+        remove(p).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })
+    })?;
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
 
@@ -378,26 +381,29 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
         return Err(fail("names can't be empty or contain /"));
     }
     let to = path.with_file_name(new_name);
-    not_backup(path)?;
-    move_path(path, &to)?;
+    pinned([path], |[p]| { not_backup(p)?; move_path(p, &p.with_file_name(new_name)) })?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
-    not_backup(path)?;
-    not_backup(&to)?;
-    fits_on(path, dir)?;
-    move_path(path, &to)?;
+    pinned([path, &to], |[p, to]| {
+        not_backup(p)?;
+        not_backup(to)?;
+        fits_on(p, to.parent().unwrap())?;
+        move_path(p, to)
+    })?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
     let to = dir.join(name_of(path)?);
-    not_backup(&to)?; // copying out of a backup is how people restore files: allowed
-    if real(&to).starts_with(real(path)) { return Err(fail("can't copy a folder into itself")); }
-    fits_on(path, dir)?;
-    copy_new(path, &to)?;
+    pinned([path, &to], |[p, to]| {
+        not_backup(to)?; // copying out of a backup is how people restore files: allowed
+        if real(to).starts_with(real(p)) { return Err(fail("can't copy a folder into itself")); }
+        fits_on(p, to.parent().unwrap())?;
+        copy_new(p, to)
+    })?;
     Ok(Change { removed: vec![], added: vec![to] })
 }
 
@@ -414,12 +420,11 @@ pub fn undo(u: Undo) -> Result<Change> {
 pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
     let r: Result<Change> = match &u {
         Undo::Restore { item, info } => (|| {
-            not_backup(&trash::original(info)?)?;
             let dest = trash::restore(item, info)?;
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
         Undo::MoveBack { now, was } => (|| {
-            not_backup(now)?; not_backup(was)?; move_path(now, was)?;
+            pinned([now, was], |[now, was]| { not_backup(now)?; not_backup(was)?; move_path(now, was) })?;
             Ok(Change { removed: vec![now.clone()], added: vec![was.clone()] })
         })(),
         Undo::Batch(_) => {
@@ -446,10 +451,15 @@ pub fn trash(path: &Path) -> Result<(Change, Undo)> {
 }
 
 fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
-    not_backup(path)?;
-    guard(path)?;
     let path = &std::path::absolute(path)?;
-    let dev = std::fs::symlink_metadata(path)?.dev();
+    pinned([path], |[p]| trash_pinned(path, p, home_trash))
+}
+
+/// `from` is `path`, pinned.
+fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
+    not_backup(from)?;
+    guard(from)?;
+    let dev = std::fs::symlink_metadata(from)?.dev();
     let uid = rustix::process::geteuid().as_raw();
     // Home trash if it's on the same drive; otherwise the drive's own trash, which stores paths relative to the drive.
     let near = home_trash.ancestors().find_map(|a| std::fs::metadata(a).ok()).map(|m| m.dev());
@@ -468,7 +478,8 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
     };
     for d in ["files", "info"] { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(d))?; }
     // Someone else could have made the folder first (or a symlink in its place) on a shared drive.
-    for d in [dir.clone(), dir.join("files"), dir.join("info")] {
+    let (files, infos) = (open_dir(&dir.join("files"))?, open_dir(&dir.join("info"))?);
+    for d in [dir.clone(), dir.join("files"), dir.join("info"), proc_path(&files).join("."), proc_path(&infos).join(".")] {
         let m = std::fs::symlink_metadata(&d)?;
         if !m.is_dir() || (m.uid() != uid && has_owners(&d)) || m.mode() & 0o022 != 0 {
             return Err(fail(format!("{} isn't a trash folder that only you control; delete permanently instead", d.display())));
@@ -484,19 +495,19 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
         if k > 1 { n.push(format!(".{k}")); }
         let mut info_name = n.clone();
         info_name.push(".trashinfo");
-        let info = dir.join("info").join(info_name);
-        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info) {
+        let (info, info_at) = (dir.join("info").join(&info_name), proc_path(&infos).join(&info_name));
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_at) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             r => r?,
         };
         use std::io::Write;
-        let item = dir.join("files").join(&n);
-        let moved = f.write_all(content.as_bytes()).map_err(Fail::from).and_then(|_| rename_noreplace(path, &item).map_err(Fail::from));
+        let (item, item_at) = (dir.join("files").join(&n), proc_path(&files).join(&n));
+        let moved = f.write_all(content.as_bytes()).map_err(Fail::from).and_then(|_| rename_noreplace(from, &item_at).map_err(Fail::from));
         match moved {
-            Ok(()) => return Ok((Change { removed: vec![path.clone()], added: vec![item.clone()] }, Undo::Restore { item, info })),
+            Ok(()) => return Ok((Change { removed: vec![path.into()], added: vec![item.clone()] }, Undo::Restore { item, info })),
             Err(e) => {
-                let _ = std::fs::remove_file(&info);
-                if std::fs::symlink_metadata(&item).is_ok() { continue; } // a leftover without an info file: next name
+                let _ = std::fs::remove_file(&info_at);
+                if std::fs::symlink_metadata(&item_at).is_ok() { continue; } // a leftover without an info file: next name
                 return Err(e);
             }
         }
@@ -595,11 +606,13 @@ fn trash_rename_move_copy_and_undo() {
 /// An operation to run as root (`bloatmap --as-root …` under pkexec) when the user's own permissions aren't enough.
 /// Root runs the same checked functions, so mounts, backups and overwrites are refused the same way.
 #[derive(Clone, Debug)]
-pub enum AsRoot { Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
+pub enum AsRoot { /// Carry over "Unlock changes" on this backup; comes before the operations it's for.
+    Unlock(PathBuf), Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
 
 impl AsRoot {
     pub fn args(&self) -> Vec<OsString> {
         let (verb, path, arg): (&str, &Path, Option<&OsStr>) = match self {
+            AsRoot::Unlock(p) => ("unlock", p, None),
             AsRoot::Delete(p) => ("delete", p, None),
             AsRoot::Rename(p, n) => ("rename", p, Some(OsStr::new(n))),
             AsRoot::Move(p, d) => ("move", p, Some(d.as_os_str())),
@@ -614,6 +627,7 @@ impl AsRoot {
         if flag != "--as-root" { return None; }
         let path = PathBuf::from(path);
         Some(match (verb.to_str()?, rest) {
+            ("unlock", []) => AsRoot::Unlock(path),
             ("delete", []) => AsRoot::Delete(path),
             ("rename", [n]) => AsRoot::Rename(path, n.to_str()?.to_string()),
             ("move", [d]) => AsRoot::Move(path, d.into()),
@@ -627,7 +641,7 @@ impl AsRoot {
         let mut out = vec![];
         let mut rest = a;
         while !rest.is_empty() {
-            let n = if rest.get(1)? == "delete" { 3 } else { 4 };
+            let n = if rest.get(1)? == "delete" || rest.get(1)? == "unlock" { 3 } else { 4 };
             out.push(AsRoot::parse(rest.get(..n)?)?);
             rest = &rest[n..];
         }
@@ -636,11 +650,17 @@ impl AsRoot {
 
     /// In order, stopping at the first failure; any earlier success makes it partial.
     pub fn run_all(list: &[AsRoot]) -> Result<()> {
-        list.iter().enumerate().try_for_each(|(k, op)| op.run().map(|_| ()).map_err(|e| Fail { partial: e.partial || k > 0, ..e }))
+        let mut changed = false;
+        list.iter().try_for_each(|op| {
+            op.run().map_err(|e| Fail { partial: e.partial || changed, ..e })?;
+            changed |= !matches!(op, AsRoot::Unlock(_));
+            Ok(())
+        })
     }
 
     pub fn run(&self) -> Result<Change> {
         match self {
+            AsRoot::Unlock(p) => { crate::backups::unlock(p); Ok(Change::default()) }
             AsRoot::Delete(p) => delete(p),
             AsRoot::Rename(p, n) => rename(p, n).map(|r| r.0),
             AsRoot::Move(p, d) => move_into(p, d).map(|r| r.0),
@@ -652,6 +672,7 @@ impl AsRoot {
     pub fn change(&self) -> Change {
         let to = |p: &Path, d: &Path| d.join(p.file_name().unwrap_or_default());
         match self {
+            AsRoot::Unlock(_) => Change::default(),
             AsRoot::Delete(p) => Change { removed: vec![p.clone()], added: vec![] },
             AsRoot::Rename(p, n) => Change { removed: vec![p.clone()], added: vec![p.with_file_name(n)] },
             AsRoot::Move(p, d) => Change { removed: vec![p.clone()], added: vec![to(p, d)] },
@@ -662,7 +683,7 @@ impl AsRoot {
 
 #[test]
 fn as_root_args_round_trip() {
-    for op in [AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
+    for op in [AsRoot::Unlock("/bk".into()), AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
         assert_eq!(format!("{:?}", AsRoot::parse(&op.args())), format!("{:?}", Some(op)));
     }
     assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
@@ -705,30 +726,25 @@ fn undo_keeps_what_it_could_not_do() {
 }
 
 #[test]
-fn remove_does_not_follow_symlinks_out() {
-    let t = crate::test_dir("remove-links");
+fn as_root_only_trusted_symlinks_are_followed() {
+    let t = crate::test_dir("pins");
     let _ = std::fs::remove_dir_all(&t);
-    // A tree with a symlink to a folder outside it. Removing the tree must unlink the symlink, never
-    // delete through it. Also removes through a legitimately symlinked parent (resolved as ourselves).
-    let (tree, outside) = (t.join("tree"), t.join("outside"));
-    std::fs::create_dir_all(tree.join("sub")).unwrap();
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(tree.join("sub/b"), "b").unwrap();
-    std::fs::write(outside.join("precious"), "p").unwrap();
-    std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
-    remove(&tree).unwrap();
-    assert!(!tree.exists(), "tree not removed");
-    assert_eq!(std::fs::read_to_string(outside.join("precious")).unwrap(), "p", "removed through a symlink");
-    // A file whose parent folder is reached through a symlink: as ourselves it's resolved and removed;
-    // as root we refuse, since another user could have put that symlink there to redirect us.
-    std::fs::create_dir_all(t.join("realp")).unwrap();
-    std::fs::write(t.join("realp/f"), "f").unwrap();
-    std::os::unix::fs::symlink(t.join("realp"), t.join("plink")).unwrap();
-    let r = remove(&t.join("plink/f"));
-    if rustix::process::geteuid().is_root() {
-        assert!(r.is_err() && t.join("realp/f").exists(), "root followed a symlinked parent");
-    } else {
-        assert!(r.is_ok() && !t.join("realp/f").exists(), "file under a symlinked parent not removed");
-    }
+    std::fs::create_dir_all(t.join("real/in")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    std::os::unix::fs::symlink("real", t.join("rel")).unwrap();
+    std::os::unix::fs::symlink(t.join("rel/in"), t.join("abs")).unwrap(); // through the other one
+    std::os::unix::fs::symlink("loop", t.join("loop")).unwrap();
+    std::fs::write(t.join("file"), "x").unwrap();
+    let me = Some(rustix::process::geteuid().as_raw());
+    let real = |r: Result<OwnedFd>| std::fs::canonicalize(proc_path(&r.unwrap())).unwrap();
+    assert_eq!(real(open_dir_trusting(&t.join("abs"), &[Some(0), me])), t.join("real/in"));
+    assert_eq!(real(open_dir_trusting(&t.join("abs/.."), &[Some(0), me])), t.join("real"));
+    assert_eq!(real(open_dir_trusting(&t.join("real/in"), &[])), t.join("real/in"), "no symlinks, nobody to trust");
+    for p in ["abs", "rel/in"] { assert!(open_dir_trusting(&t.join(p), &[]).unwrap_err().msg.contains("another user"), "{p}"); }
+    assert!(open_dir_trusting(&t.join("loop"), &[me]).is_err());
+    assert!(open_dir_trusting(&t.join("file"), &[me]).is_err());
+    // Messages name the real folder, not the handle.
+    let e = pinned([&t.join("file")], |[p]| Err::<(), _>(fail(format!("{} is odd", p.display())))).unwrap_err();
+    assert_eq!(e.msg, format!("{} is odd", t.join("file").display()));
     std::fs::remove_dir_all(&t).unwrap();
 }

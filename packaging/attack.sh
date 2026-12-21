@@ -50,7 +50,7 @@ if [ "${1:-}" = inside ]; then
     echo ok > /data/race/src/f; lay ln -s /data/secret /data/race/src/subbait; lay ln -s /data/secret/s1 /data/race/src/fbait
     fails=0
     run() { # user test
-        if [ -n "${NO_SYMLINKS:-}" ] && [[ $2 == copy_while_* || $2 == *_through_a_swapped_parent_symlink || $2 == root_copy_of_a_users_setuid_program ]]; then
+        if [ -n "${NO_SYMLINKS:-}" ] && [[ $2 == copy_while_* || $2 == *_while_a_parent_is_swapped || $2 == root_copy_of_a_users_setuid_program ]]; then
             echo "SKIPPED ($1) $2: this filesystem can't hold the symlink or setuid bit it needs"; return; fi
         if out=$(cd / && timeout 300 runuser -u "$1" -- /t --ignored --exact "ops::attack::$2" --nocapture --test-threads=1 2>&1) && grep -q '1 passed' <<<"$out"; then
             echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
@@ -62,7 +62,7 @@ if [ "${1:-}" = inside ]; then
              restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \
              copy_a_folder_into_itself_through_a_symlink rename_with_sneaky_names normal_trash_and_restore_still_work \
              copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink \
-             delete_through_a_swapped_parent_symlink move_through_a_swapped_parent_symlink \
+             {delete,rename,move,copy,move_to_another_drive,trash}_while_a_parent_is_swapped \
              backups_are_never_changed password_operations_keep_every_check batches_stop_at_a_backup; do run root $t; done
     run alice trash_into_a_trash_folder_another_user_made
     echo "$fails broken"

@@ -55,11 +55,18 @@ pub fn original(info: &Path) -> Result<PathBuf> {
 
 /// Move a trashed item back to where it was deleted from. Never overwrites: if something is already
 /// there, nothing moves. Returns the restored path.
-pub fn restore(item: &Path, info: &Path) -> Result<PathBuf> {
+pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
+    use crate::ops::{not_backup, open_dir, pinned, proc_path, rename_noreplace};
     let dest = original(info)?;
-    if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
-    crate::ops::rename_noreplace(item, &dest)?;
-    std::fs::remove_file(info)?; // the item is back; a leftover .trashinfo would only show a ghost entry
+    not_backup(&dest)?;
+    // Its folder may be gone too: make what's missing, starting inside the nearest one that's there.
+    if let Some(parent) = dest.parent() && let Some(near) = parent.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()) && near != parent {
+        let fd = open_dir(near)?;
+        std::fs::create_dir_all(proc_path(&fd).join(parent.strip_prefix(near).expect("an ancestor")))?;
+    }
+    pinned([item, &dest], |[item, dest]| { not_backup(dest)?; Ok(rename_noreplace(item, dest)?) })?;
+    // The item is back, so this worked even if its .trashinfo can't be removed: that only leaves a ghost entry.
+    let _ = std::fs::remove_file(info);
     Ok(dest)
 }
 
@@ -106,7 +113,7 @@ fn restores_home_and_drive_trash_without_overwriting() {
     std::fs::write(t.join("docs/a.txt"), "keep me").unwrap();
     let (it, info) = item_in(&trash.join("files/a.txt"), Path::new("/nonexistent")).unwrap();
     assert_eq!(original(&info).unwrap(), t.join("docs/a.txt"));
-    assert_eq!(restore(&it, &info).unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert!(restore(&it, &info).unwrap_err().msg.contains("already exists"));
     assert_eq!(std::fs::read_to_string(t.join("docs/a.txt")).unwrap(), "keep me");
     assert!(it.exists() && info.exists());
 

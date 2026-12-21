@@ -13,17 +13,24 @@ pub static APPIMAGE: OnceLock<std::ffi::OsString> = OnceLock::new();
 /// runtime reuses an existing dir and skips same-size files, pre-plant an `AppRun` in — which root would
 /// then execute. A directory only this user (and root) can write closes that: XDG_RUNTIME_DIR
 /// (/run/user/<uid>, mode 700) if it fits, else a private ~/.cache/bloatmap. Returns the dir to set as
-/// TMPDIR, or None to leave it (nothing safer than /tmp to offer).
-fn private_tmpdir() -> Option<std::path::PathBuf> {
+/// TMPDIR; without one we refuse to run as root rather than fall back to /tmp.
+fn private_tmpdir() -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     let uid = rustix::process::getuid().as_raw();
     let ours = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0).is_some();
-    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| ours(d)) { return Some(d); }
-    let d = PathBuf::from(std::env::var_os("HOME")?).join(".cache/bloatmap");
-    std::fs::create_dir_all(&d).ok()?;
-    let _ = std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    ours(&d).then_some(d)
+    if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| ours(d)) { return Ok(d); }
+    let none = || std::io::Error::other("no private folder to unpack the AppImage in for root");
+    let d = PathBuf::from(std::env::var_os("HOME").ok_or_else(none)?).join(".cache/bloatmap");
+    std::fs::create_dir_all(&d)?;
+    std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    if ours(&d) { Ok(d) } else { Err(none()) }
+}
+
+fn tmpdir_arg() -> std::io::Result<std::ffi::OsString> {
+    let mut a = std::ffi::OsString::from("TMPDIR=");
+    a.push(private_tmpdir()?);
+    Ok(a)
 }
 
 /// When bloatmap runs as root (started by "Rescan as root"), open apps as the real user, never as root.
@@ -139,12 +146,12 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
     let mut c = Command::new("pkexec");
     match APPIMAGE.get() {
         Some(a) => {
-            c.arg("env");
-            if let Some(t) = private_tmpdir() { c.arg(format!("TMPDIR={}", t.display())); } // see private_tmpdir
+            c.arg("env").arg(tmpdir_arg().map_err(|e| fail(e.to_string(), false))?);
             c.arg("APPIMAGE_EXTRACT_AND_RUN=1").arg(a);
         }
         None => { c.arg(std::env::current_exe().map_err(|e| fail(e.to_string(), false))?); }
     }
+    if let Some((root, _)) = crate::backups::unlocked() { c.args(crate::ops::AsRoot::Unlock(root).args()); }
     let out = c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
     let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
     match out.status.code() {
@@ -171,7 +178,7 @@ pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
         if let Ok(v) = std::env::var(k) { c.arg(format!("{k}={v}")); }
     }
     if appimage {
-        if let Some(t) = private_tmpdir() { c.arg(format!("TMPDIR={}", t.display())); } // keep the unpack out of world-writable /tmp
+        c.arg(tmpdir_arg()?);
         c.arg("APPIMAGE_EXTRACT_AND_RUN=1"); // root unpacks it instead of mounting
     }
     c.arg(format!("BLOATMAP_REAL_USER={user}")).arg(exe).arg(path);
