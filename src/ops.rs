@@ -151,8 +151,8 @@ fn fits_on(path: &Path, dir: &Path) -> Result<()> {
     }
     if same { return Ok(()); }
     if w.symlinks > 0 && !holds_symlinks(dir) {
-        return Err(fail(format!("“{}” has {} symlink{}, and this drive can't store symlinks (FAT, exFAT and most SMB shares can't)",
-            path.file_name().unwrap_or_default().to_string_lossy(), w.symlinks, if w.symlinks == 1 { "" } else { "s" })));
+        return Err(fail(format!("it has {} symlink{}, and this drive can't store symlinks (FAT, exFAT and most SMB shares can't)",
+            w.symlinks, if w.symlinks == 1 { "" } else { "s" })));
     }
     let Ok(s) = rustix::fs::statvfs(dir) else { return Ok(()) }; // can't tell: let the copy find out
     // Root may use ext4's reserved blocks; btrfs's raw free count includes space nobody can use.
