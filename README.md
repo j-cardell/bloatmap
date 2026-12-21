@@ -12,7 +12,8 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Real sizes.** Sizes are what's allocated on disk, not the apparent file size. Hardlinked files are only counted once.
 - **Treemap you can actually use.** Scroll to zoom, drag to pan, double-click to go into a folder. Hover anything for its full path, size and share of the total.
 - **Collections.** It picks out games (Steam, Heroic, Lutris and so on), AI models, build output, caches, containers and VMs, and the trash. Click one to see only that.
-- **File type filters.** Images, video, audio, archives, code, documents and more. You can stack them with collections, so "images inside games" is two clicks. "Not changed in" (6 months, 1 year, 2 years, 5 years) stacks with both, so old videos in your downloads are three clicks. It goes by when a file was last modified, since many systems never record when a file was opened.
+- **File type filters.** Images, video, audio, archives, code, documents and more. You can stack them with collections, so "images inside games" is two clicks.
+- **What hasn't changed in ages.** Pick "not changed in" 6 months, 1 year, 2 years or 5 years to see only files that old, with how much space each covers. It stacks with collections and file types, so "video not changed in 2 years" is two clicks. Hovering a file shows when it last changed. It goes by when a file was last modified, since many systems never record when a file was opened.
 - **Folder tree and go-to box.** A folder panel on the left, a path box (Ctrl+L) with suggestions, and a Places menu for your home folders and mounted drives.
 - **What deleting would really free.** Right-click anything and it checks whether the space is shared with snapshots, reflinked copies or hardlinks elsewhere. On btrfs that number can be very different from the file size.
 - **Duplicate finder.** Finds identical files and, on btrfs, XFS or bcachefs, can merge them so they share the same blocks on disk. Nothing gets deleted and every file stays where it is. The kernel checks the contents match before it merges anything.
@@ -27,6 +28,10 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Rescan as root.** If you want to see the whole system, it can relaunch itself as root through your desktop's password prompt. It warns you first and the top bar turns red so you always know.
 
 ![Filtering to games](docs/filter.png)
+
+![Only files not changed in a year](docs/age.png)
+
+![Video not changed in 2 years](docs/age-video.png)
 
 ![Right-click menu](docs/menu.png)
 
