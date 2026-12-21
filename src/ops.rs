@@ -258,6 +258,9 @@ fn remove(path: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
 }
 
+/// What a copy is called until it's complete.
+pub(crate) const PART: &str = ".bloatmap-part-";
+
 /// Copy to a path that must not exist yet; on failure, remove what was created (only that).
 /// Copied under a hidden name and renamed once complete, so a crash or a kill never leaves a
 /// half-written file under the real name, where it would pass for the finished copy.
@@ -266,7 +269,7 @@ fn copy_new(from: &Path, to: &Path) -> Result<()> {
     // Only "not found" means it isn't there: a share that has dropped answers every question with an error.
     let exists = |p: &Path| std::fs::symlink_metadata(p).map_or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }, |_| Ok(true));
     if exists(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
-    let tmp = to.with_file_name(format!(".bloatmap-part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let tmp = to.with_file_name(format!("{PART}{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if exists(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
     if let Err(e) = copy_all(from, &tmp).and_then(|()| rename_noreplace(&tmp, to)) {
         return match remove(&tmp) {
@@ -515,7 +518,7 @@ fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, 
     Err(fail("too many items with this name in the trash"))
 }
 
-fn local_time() -> String {
+pub(crate) fn local_time() -> String { // 2026-12-21T16:05:09
     // SAFETY: localtime_r only writes the struct we hand it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;

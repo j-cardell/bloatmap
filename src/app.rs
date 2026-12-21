@@ -127,6 +127,7 @@ pub struct App {
     anim: Option<([f32; 4], [f32; 4], Instant)>,
     menu_target: Option<(usize, u64)>, // node and the tree_version it belongs to: an index from another view is meaningless
     toast: Option<(String, Instant, bool)>, // message, when it appeared, whether it's good news
+    failures: Vec<String>, // operations that failed, on screen until dismissed: a long copy can fail while nobody's looking
     frees: Vec<FreesCheck>,
     dupes: Option<Dupes>,
     theme: crate::theme::Theme,
@@ -204,6 +205,7 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> op
     match warn {
         None => Ok((all, undo, None)),
         Some(e) if ok == 0 && !e.partial => Err(e),
+        Some(e) if n == 1 => Ok((all, undo, Some(e))),
         Some(e) => Ok((all, undo, Some(ops::Fail { msg: format!("{} ({ok} of {n} done)", e.msg), ..e }))),
     }
 }
@@ -218,6 +220,13 @@ fn name_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
     if paths.len() > 6 { s.push(format!("and {} more", paths.len() - 6)); }
     ui.label(egui::RichText::new(s.join("\n")).weak());
 }
+
+/// To the console, for when bloatmap was started from a terminal or the desktop keeps a log (journalctl --user).
+/// Not eprintln: that would crash the app if nothing is listening.
+fn log(msg: &str) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{} bloatmap: {msg}", ops::local_time()); }
+
+/// Whether `p` is, or is inside, a copy that never got its real name: the share dropped, or the app was killed.
+fn unfinished(p: &Path) -> bool { p.iter().any(|c| c.as_encoded_bytes().starts_with(ops::PART.as_bytes())) }
 
 fn disp(p: &Path) -> String { p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()) }
 fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } else { s + "/" } }
@@ -421,7 +430,7 @@ impl App {
             layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
-            menu_target: None, toast: None, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
+            menu_target: None, toast: None, failures: vec![], frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
             fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
@@ -753,7 +762,10 @@ impl App {
     }
 
     fn failed(&mut self, op: &Op, e: ops::Fail) {
-        self.toast(format!("{}: {}", op.fail, e.msg));
+        let msg = format!("{}: {}", op.fail, e.msg);
+        log(&msg);
+        // Closing the password dialog was your choice: no need to keep that up.
+        if e.msg == "not authenticated" { self.toast(msg); } else { self.failures.push(format!("{}  {msg}", &ops::local_time()[11..16])); }
         // Something changed before it failed: the tree can't be trusted there, so look again.
         // One item (and maybe where it went): just that area. Several, possibly far apart: everything.
         if e.partial && op.involved.len() > 2 { self.start_scan(self.root.clone(), None); }
@@ -1513,7 +1525,7 @@ impl eframe::App for App {
                 // Cancelled: what came back is half a scan, with unreached folders marked as skipped. Keep the old map.
                 Ok(_) if s.cancelled.is_some() => self.give_up_scan("Scan cancelled"),
                 Ok(Ok(t)) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(t, st, tg); }
-                Ok(Err(e)) => self.give_up_scan(&format!("Scan failed: {e}")),
+                Ok(Err(e)) => { log(&format!("Scan failed: {}: {e}", self.root.display())); self.give_up_scan(&format!("Scan failed: {e}")) }
                 // Stuck inside one call to a share that's gone: stop waiting, the thread ends when it answers.
                 Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) =>
                     self.give_up_scan("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down."),
@@ -1631,6 +1643,20 @@ impl eframe::App for App {
         });
         if clear_filter { self.focus = 0; self.show(Filter::default()); }
 
+        if !self.failures.is_empty() { egui::Panel::bottom("failures").show(ui, |ui| {
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                let mut dismiss = None;
+                for (k, msg) in self.failures.iter().enumerate() {
+                    ui.horizontal_top(|ui| {
+                        if ui.button("Dismiss").clicked() { dismiss = Some(k); }
+                        ui.add(egui::Label::new(egui::RichText::new(msg).color(Color32::from_rgb(242, 120, 92))).wrap());
+                    });
+                }
+                if let Some(k) = dismiss { self.failures.remove(k); }
+            });
+            ui.add_space(4.0);
+        }); }
         if self.settings.show_details { egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             let sel = self.selection();
@@ -1893,7 +1919,9 @@ impl eframe::App for App {
                     100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
                 if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
                 if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
-                match self.backup(&t.path(leaf)) {
+                let path = t.path(leaf);
+                if unfinished(&path) { card += "\nUnfinished copy left by bloatmap: safe to delete if no copy is running"; }
+                match self.backup(&path) {
                     Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
                     Some(f) if f.tier == Tier::Guarded && backups::unlocked().is_some_and(|(r, _)| r == f.root) => card += &format!("\nIn {}: changes unlocked", f.what),
                     Some(f) => card += &format!("\nIn {}: read-only in bloatmap", f.what),
@@ -1974,6 +2002,12 @@ fn within_gives_up_on_a_stuck_check() {
     let t = Instant::now();
     assert_eq!(within(|| std::thread::sleep(Duration::from_secs(3))), None);
     assert!(t.elapsed() < Duration::from_secs(1), "waited for the stuck check");
+}
+
+#[test]
+fn unfinished_copies_are_recognized() {
+    for p in ["/mnt/.bloatmap-part-12-0", "/mnt/.bloatmap-part-12-0/sub/f"] { assert!(unfinished(Path::new(p)), "{p}"); }
+    for p in ["/mnt/bloatmap-part-12-0", "/mnt/x.bloatmap-part-1", "/mnt/.bloatmap"] { assert!(!unfinished(Path::new(p)), "{p}"); }
 }
 
 #[test]
