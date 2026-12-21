@@ -1,5 +1,6 @@
 //! Preferences, kept in `$XDG_CONFIG_HOME/bloatmap/settings.conf` as plain `key = value` lines.
 //! Unknown keys and bad values are ignored, so an old or hand-edited file never stops the app.
+use crate::updates::Check;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -17,12 +18,14 @@ pub struct Settings {
     pub confirm_trash: bool,
     pub show_folders: bool,    // left panel
     pub show_details: bool,    // right panel
+    pub updates: Check,        // what to look for at startup
+    pub skipped: String,       // a version not to mention again
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { theme: ThemeMode::System, scale: 1.0, labels: true, animate: true, binary_units: false, reopen_last: false,
-            last_folder: None, confirm_trash: false, show_folders: true, show_details: true }
+            last_folder: None, confirm_trash: false, show_folders: true, show_details: true, updates: Check::Ask, skipped: String::new() }
     }
 }
 
@@ -51,6 +54,8 @@ fn parse(text: &str) -> Settings {
             "confirm_trash" => s.confirm_trash = b(s.confirm_trash),
             "show_folders" => s.show_folders = b(s.show_folders),
             "show_details" => s.show_details = b(s.show_details),
+            "updates" => s.updates = match v { "all" => Check::All, "security" => Check::Security, "never" => Check::Never, _ => Check::Ask },
+            "skipped" => s.skipped = v.to_string(),
             _ => {}
         }
     }
@@ -59,9 +64,10 @@ fn parse(text: &str) -> Settings {
 
 fn render(s: &Settings) -> String {
     let theme = match s.theme { ThemeMode::System => "system", ThemeMode::Dark => "dark", ThemeMode::Light => "light" };
+    let updates = match s.updates { Check::Ask => "ask", Check::All => "all", Check::Security => "security", Check::Never => "never" };
     let last = s.last_folder.as_deref().map_or(String::new(), |p| p.display().to_string());
-    format!("theme = {theme}\nscale = {}\nlabels = {}\nanimate = {}\nbinary_units = {}\nreopen_last = {}\nlast_folder = {last}\nconfirm_trash = {}\nshow_folders = {}\nshow_details = {}\n",
-        s.scale, s.labels, s.animate, s.binary_units, s.reopen_last, s.confirm_trash, s.show_folders, s.show_details)
+    format!("theme = {theme}\nscale = {}\nlabels = {}\nanimate = {}\nbinary_units = {}\nreopen_last = {}\nlast_folder = {last}\nconfirm_trash = {}\nshow_folders = {}\nshow_details = {}\nupdates = {updates}\nskipped = {}\n",
+        s.scale, s.labels, s.animate, s.binary_units, s.reopen_last, s.confirm_trash, s.show_folders, s.show_details, s.skipped)
 }
 
 /// Write atomically (temp file + rename) so a crash mid-save can't leave a half-written file.
@@ -77,7 +83,7 @@ fn save_to(p: &Path, s: &Settings) -> std::io::Result<()> {
 #[test]
 fn settings_round_trip_and_ignore_junk() {
     let s = Settings { theme: ThemeMode::Light, scale: 1.25, labels: false, binary_units: true, reopen_last: true,
-        last_folder: Some("/data/my files".into()), confirm_trash: true, show_details: false, ..Default::default() };
+        last_folder: Some("/data/my files".into()), confirm_trash: true, show_details: false, updates: Check::Security, skipped: "0.1.0".into(), ..Default::default() };
     let p = std::env::temp_dir().join(format!("bloatmap-settings-{}/bloatmap/settings.conf", std::process::id()));
     save_to(&p, &s).unwrap();
     assert_eq!(parse(&std::fs::read_to_string(&p).unwrap()), s);

@@ -12,6 +12,7 @@ mod settings;
 mod theme;
 mod trash;
 mod tree;
+mod updates;
 
 use std::path::PathBuf;
 

@@ -1,0 +1,8 @@
+# Sections of the generated release notes. bloatmap reads the "Security" heading (src/updates.rs) to tell
+# people who only want security updates, so label the pull request `security` and keep the title as it is.
+changelog:
+  categories:
+    - title: Security
+      labels: [security]
+    - title: Changes
+      labels: ["*"]
