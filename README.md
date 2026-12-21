@@ -102,7 +102,7 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | Backspace or mouse back | Up one level |
 | Home | Back to the top |
 | Right-click | Actions |
-| Ctrl+click | Add to the selection, or take out of it |
+| Ctrl+click, or the checkbox in the folder list | Add to the selection, or take out of it |
 | Shift+click (folder list) | Select a range |
 | Del | Move the item under the pointer to the trash (or the whole selection, if it's part of it) |
 | Shift+Del | Delete permanently (asks first) |
@@ -113,6 +113,8 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | F5 | Rescan |
 | Ctrl+, | Preferences |
 | Ctrl+Q | Quit |
+
+Right-click and the Del and F2 keys work the same on the map and in the folder list.
 
 ## Safety
 

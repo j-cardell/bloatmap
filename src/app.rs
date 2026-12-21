@@ -157,6 +157,9 @@ pub struct App {
     saved: Settings, // what's on disk; saved again when `settings` differs
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
     focus_goto: bool,
+    panel_hover: Option<(usize, Pos2)>, // the row under the pointer in the Folders panel, and where to put its card
+    panel_menu: Option<(usize, u64)>, // like `menu_target`, for a row
+    panel_menu_open: bool,
     del_lock: Option<Pos2>, // Del just trashed what was here: ignore Del until the pointer moves
     backups: backups::Lookup, // which paths are in backups, looked up off the UI thread
     dest_check: (String, bool, Vec<String>, Option<Instant>), // the Move/Copy box: text, is it a folder, suggestions, when checked
@@ -164,6 +167,10 @@ pub struct App {
     sel_version: u64,
     sel_anchor: Option<usize>, // last row picked in the Folders panel, for Shift+click ranges
 }
+
+/// What stays put when the tree changes under it, as paths: node indices don't survive that.
+#[derive(Default)]
+struct Kept { focus: Option<PathBuf>, open: Vec<PathBuf>, selected: Vec<PathBuf> }
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
 /// The last `Fail` is set when a batch stopped partway: what got done is applied, then the error is shown.
@@ -435,7 +442,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -551,13 +558,21 @@ impl App {
 
     /// Put the whole tree, or one collection of it, on screen.
     fn show(&mut self, filter: Filter) {
-        let focus_path = (self.focus < self.tree.nodes.len()).then(|| self.tree.path(self.focus));
-        self.show_at(filter, focus_path);
+        self.show_at(filter, self.kept());
     }
 
-    /// `show`, keeping `focus_path` (or the nearest folder above it that still exists) as the focus.
-    fn show_at(&mut self, filter: Filter, focus_path: Option<PathBuf>) {
+    fn kept(&self) -> Kept {
+        let t = &self.tree;
+        let paths = |v: &mut dyn Iterator<Item = &usize>| v.filter(|&&i| i < t.nodes.len()).map(|&i| t.path(i)).collect();
+        Kept { focus: (self.focus < t.nodes.len()).then(|| t.path(self.focus)), open: paths(&mut self.expanded.iter()),
+            selected: if self.sel_version == self.tree_version { paths(&mut self.selected.iter()) } else { vec![] } }
+    }
+
+    /// `show`, keeping the focus (or the nearest folder above it that still exists) and the open folders,
+    /// and in the same view the selection too.
+    fn show_at(&mut self, filter: Filter, kept: Kept) {
         if self.full.nodes.is_empty() { return; } // nothing scanned yet (the first scan was cancelled): nothing to filter either
+        let same_view = self.filter == filter;
         self.filter = filter;
         let base = if filter.colls == 0 { self.full.clone() } else {
             let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
@@ -576,10 +591,17 @@ impl App {
         self.tree = if !filter.hides_files() { base } else { Arc::new(base.filtered(|n| filter.keeps(n, today))) }; // ~25 ms
         self.tree_version += 1;
         self.pending_zoom = None;
-        self.expanded.clear();
-        self.panel_focus = usize::MAX;
-        self.menu_target = None; // indices from the previous tree mean nothing in this one
-        self.focus = focus_path.and_then(|p| p.ancestors().find_map(|a| self.tree.find(a))).unwrap_or(0);
+        self.expanded = kept.open.iter().filter_map(|p| self.tree.find(p)).collect();
+        // Indices from the previous tree mean nothing in this one.
+        self.menu_target = None;
+        self.panel_menu = None;
+        self.sel_anchor = None;
+        self.selected = if same_view { kept.selected.iter().filter_map(|p| self.tree.find(p)).collect() } else { vec![] };
+        self.sel_version = self.tree_version;
+        self.focus = kept.focus.as_ref().and_then(|p| p.ancestors().find_map(|a| self.tree.find(a))).unwrap_or(0);
+        // Still in the same place: leave the Folders panel scrolled where it is, else let it find the new one.
+        let same_place = same_view && kept.focus.is_some_and(|p| self.tree.path(self.focus) == p);
+        self.panel_focus = if same_place { self.focus } else { usize::MAX };
         self.anim = None;
         // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
         self.kind_totals = [0; KINDS.len()];
@@ -738,7 +760,7 @@ impl App {
             egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).striped(true).show(ui, |ui| {
                 for (k, what) in [("Scroll", "Zoom"), ("Drag", "Pan"), ("Double-click", "Go into a folder"), ("Backspace or mouse back", "Up one level"),
                     ("Home", "Back to the top"), ("Right-click", "Actions"), ("Del", "Move the item under the pointer to the trash"),
-                    ("Shift+Del", "Delete permanently (asks first)"), ("Ctrl+click", "Pick several; keys then act on all of them"), ("Shift+click", "Pick a range in the folder list"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
+                    ("Shift+Del", "Delete permanently (asks first)"), ("Ctrl+click", "Pick several; keys then act on all of them"), ("Checkbox in the folder list", "Pick several, too"), ("Shift+click", "Pick a range in the folder list"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
                     ("Esc", "Clear the selection, then show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
                     ui.label(egui::RichText::new(k).strong());
                     ui.label(what);
@@ -799,7 +821,7 @@ impl App {
 
     /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was.
     fn apply(&mut self, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) {
-        let focus = (self.focus < self.tree.nodes.len()).then(|| self.tree.path(self.focus));
+        let kept = self.kept();
         self.tree = Arc::default(); // the view may share `full`: let go so make_mut doesn't copy millions of nodes
         let full = Arc::make_mut(&mut self.full);
         for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
@@ -811,7 +833,7 @@ impl App {
         }
         full.settle_links();
         self.reclassify();
-        self.show_at(self.filter, focus);
+        self.show_at(self.filter, kept);
         if self.focus != 0 { self.pending_zoom = Some(self.focus); }
     }
 
@@ -1308,6 +1330,75 @@ impl App {
         if let Some(p) = open { self.goto.clear(); self.open_path(&p); }
     }
 
+    /// What's under the pointer, next to it.
+    fn hover_card(&mut self, ctx: &egui::Context, leaf: usize, dir: usize, mut at: Pos2) {
+        let t = self.tree.clone();
+        let n = &t.nodes[leaf];
+        let mut card = format!("{}\n{}  ·  {}\n{:.1}% of folder  ·  {:.2}% of total", self.rel_path(leaf), human(n.size),
+            if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
+            100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
+        if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
+        if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
+        let path = t.path(leaf);
+        if unfinished(&path) { card += "\nUnfinished copy left by bloatmap: safe to delete if no copy is running"; }
+        match self.backup(&path) {
+            Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
+            Some(f) if f.tier == Tier::Guarded && backups::unlocked().is_some_and(|(r, _)| r == f.root) => card += &format!("\nIn {}: changes unlocked", f.what),
+            Some(f) => card += &format!("\nIn {}: read-only in bloatmap", f.what),
+            None => {}
+        }
+                // On top of everything and kept inside the window, so long paths can spill over the side panels.
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("card")));
+        let galley = painter.layout_no_wrap(card, egui::FontId::proportional(13.0), Color32::WHITE);
+        let screen = ctx.content_rect();
+        at.x = at.x.min(screen.max.x - galley.size().x - 20.0).max(screen.min.x + 12.0);
+        at.y = at.y.min(screen.max.y - galley.size().y - 20.0);
+        let bg = Rect::from_min_size(at, galley.size()).expand(9.0);
+        painter.rect_filled(bg.translate(egui::vec2(0.0, 3.0)), 9.0, Color32::from_black_alpha(90));
+        painter.rect_filled(bg, 9.0, Color32::from_rgba_unmultiplied(24, 26, 32, 240));
+        painter.rect_filled(Rect::from_min_size(bg.min, egui::vec2(4.0, bg.height())), egui::CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 }, color(KINDS[n.kind as usize].1));
+        painter.galley(at, galley, Color32::WHITE);
+    }
+
+    /// The right-click menu of an item, or of the selection if it's part of that. `parent`: offer its folder too
+    /// (in the Folders panel that has a row of its own).
+    fn item_menu(&mut self, ui: &mut egui::Ui, target: usize, parent: bool) {
+        let t = self.tree.clone();
+        let sel = self.selection();
+        ui.set_min_width(220.0);
+        if t.chain(target).iter().any(|a| sel.contains(a)) { return self.selection_actions(ui, &sel); }
+        let title = |i: usize| if i == 0 { self.rel_path(0) } else { t.name(i) };
+        let up = t.nodes[target].parent as usize;
+        let (name, up_name) = (title(target), title(up));
+        let head = |ui: &mut egui::Ui, name: &str, i: usize| ui.label(egui::RichText::new(format!("{name}  ·  {}", human(t.nodes[i].size))).strong());
+        head(ui, &name, target);
+        self.frees_line(ui, target);
+        ui.separator();
+        self.actions_menu(ui, target, true);
+        if parent && target != 0 {
+            ui.separator();
+            ui.menu_button(format!("Folder “{up_name}”"), |ui| {
+                head(ui, &up_name, up);
+                self.frees_line(ui, up);
+                ui.separator();
+                self.actions_menu(ui, up, false); // keys act on the item under the pointer, not this folder
+            });
+        }
+    }
+
+    /// Del, Shift+Del and F2 on the item under the pointer. On (or inside) a selected item, the first two act on the whole selection.
+    fn item_keys(&mut self, ui: &egui::Ui, h: usize, pos: Pos2) {
+        let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
+        let sel = self.selection();
+        let items = if self.tree.chain(h).iter().any(|a| sel.contains(a)) { sel } else { vec![h] };
+        // After a trash the next item slides under the pointer; a second Del waits until the pointer moves.
+        if self.del_lock.is_some_and(|l| l.distance(pos) > 4.0) { self.del_lock = None; }
+        if del && shift { self.ask_delete(&items); }
+        else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
+        else if del { self.trash_items(&items); self.del_lock = Some(pos); }
+        if f2 { self.ask_rename(h); }
+    }
+
     /// Left panel: the current view as a folder tree, biggest first. Click to zoom; follows the map's focus.
     fn folders_panel(&mut self, ui: &mut egui::Ui) {
         if self.tree.nodes.is_empty() || self.layout_version != self.tree_version { return; }
@@ -1315,6 +1406,7 @@ impl App {
         let follow = self.panel_focus != self.focus;
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
         self.expanded.insert(0);
+        self.selection_bar(ui);
         let rows = folder_rows(&t, &self.expanded);
         let order: Vec<usize> = rows.iter().map(|r| r.0).filter(|&i| i < t.nodes.len()).collect();
         let sel = self.selection();
@@ -1322,11 +1414,15 @@ impl App {
         let font = egui::FontId::proportional(13.0);
         let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
         let (mut toggle, mut go) = (None, None);
+        let mut covered: Option<usize> = None; // depth of a selected folder: rows deeper than it are part of it
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for (i, d) in rows {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::click());
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::hover());
+                // By node and tree version: a menu left open when the tree changes closes, instead of moving to another row.
+                let resp = ui.interact(rect, egui::Id::unique(("folder row", self.tree_version, i)), egui::Sense::click());
                 let painter = ui.painter_at(rect);
-                let x = rect.left() + 6.0 + d as f32 * 14.0;
+                const BOX: f32 = 17.0; // room for the checkbox
+                let x = rect.left() + BOX + 4.0 + d as f32 * 14.0;
                 if i > t.nodes.len() {
                     let p = usize::MAX - i;
                     let hidden: u64 = t.children(p).skip(MAX_KIDS).map(|c| t.nodes[c].size).sum();
@@ -1336,9 +1432,25 @@ impl App {
                 }
                 let n = &t.nodes[i];
                 let col = color(KINDS[n.kind as usize].1);
-                if sel.contains(&i) { painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(242, 193, 78, 60)); }
+                if covered.is_some_and(|c| d <= c) { covered = None; }
+                let (picked, inside) = (sel.contains(&i), covered.is_some());
+                if picked { covered = Some(d); }
+                if picked || inside { painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(242, 193, 78, if picked { 60 } else { 25 })); }
                 else if i == self.focus { painter.rect_filled(rect, 4.0, col.gamma_multiply(0.25)); }
                 else if resp.hovered() { painter.rect_filled(rect, 4.0, hover); }
+                let menu = self.panel_menu_open_on(&resp, i);
+                if menu { painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, weak), egui::StrokeKind::Inside); }
+                else if resp.hovered() { self.panel_hover = Some((i, egui::pos2(rect.right() + 14.0, rect.top()))); }
+                // A checkbox where it can be picked: on the row under the pointer, and on all once something is.
+                let pickable = self.editable(i) && !inside;
+                if picked || (pickable && (resp.hovered() || !sel.is_empty())) {
+                    let b = Rect::from_center_size(egui::pos2(rect.left() + BOX / 2.0 + 1.0, rect.center().y), egui::vec2(12.0, 12.0));
+                    let yellow = Color32::from_rgb(242, 193, 78);
+                    if picked {
+                        painter.rect_filled(b, 3.0, yellow);
+                        painter.line(vec![b.min + egui::vec2(2.5, 6.0), b.min + egui::vec2(5.0, 8.5), b.min + egui::vec2(9.5, 3.5)], egui::Stroke::new(1.8, Color32::from_rgb(24, 26, 32)));
+                    } else { painter.rect_stroke(b, 3.0, egui::Stroke::new(1.2, weak), egui::StrokeKind::Inside); }
+                }
                 // Share of the parent, as a thin bar along the bottom.
                 let parent = if i == 0 { 0 } else { n.parent as usize };
                 let frac = n.size as f32 / t.nodes[parent].size.max(1) as f32;
@@ -1360,13 +1472,14 @@ impl App {
                 painter.galley(egui::pos2(rect.right() - 6.0 - size.size().x, rect.center().y - size.size().y / 2.0), size, text);
                 if follow && i == self.focus { resp.scroll_to_me(Some(egui::Align::Center)); }
                 let m = ui.input(|inp| inp.modifiers);
-                if resp.clicked() && (m.command || m.shift) { pick = Some((i, m.shift)); }
+                let on_box = resp.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + BOX);
+                if resp.clicked() && (m.command || m.shift || (on_box && pickable)) { pick = Some((i, m.shift)); }
                 else if resp.clicked() {
                     let on_arrow = resp.interact_pointer_pos().is_some_and(|p| p.x < x + 12.0);
                     if openable && (on_arrow || i == self.focus) { toggle = Some(i); }
                     if !on_arrow { go = Some(if t.is_dir(i) { i } else { parent }); }
                 }
-                if resp.double_clicked() && !t.is_dir(i) { let _ = actions::open(&t.path(i)); }
+                if resp.double_clicked() && !on_box && !t.is_dir(i) { let _ = actions::open(&t.path(i)); }
             }
         });
         if let Some(i) = toggle && !self.expanded.remove(&i) { self.expanded.insert(i); }
@@ -1379,6 +1492,36 @@ impl App {
             }
         }
         if let Some(i) = go && i != self.focus { self.expanded.insert(i); self.go_to(i); self.panel_focus = i; }
+        if let Some((i, at)) = self.panel_hover { self.hover_card(ui.ctx(), i, t.nodes[i].parent as usize, at); }
+    }
+
+    /// Right-click on row `i`: whether its menu is open.
+    fn panel_menu_open_on(&mut self, resp: &egui::Response, i: usize) -> bool {
+        if resp.secondary_clicked() { self.panel_menu = Some((i, self.tree_version)); }
+        if self.panel_menu != Some((i, self.tree_version)) { return false; }
+        resp.context_menu(|ui| self.item_menu(ui, i, false));
+        let open = resp.context_menu_opened();
+        self.panel_menu_open |= open;
+        open
+    }
+
+    /// Below the list while something is picked: how much, and what to do with it. Stays put while the list scrolls.
+    fn selection_bar(&mut self, ui: &mut egui::Ui) {
+        let sel = self.selection();
+        if sel.is_empty() { return; }
+        egui::Panel::bottom("selection").show(ui, |ui| {
+            ui.add_space(5.0);
+            let size: u64 = sel.iter().map(|&i| self.tree.nodes[i].size).sum();
+            let mut names: Vec<String> = sel.iter().take(12).map(|&i| format!("{}  ·  {}", self.rel_path(i), human(self.tree.nodes[i].size))).collect();
+            if sel.len() > 12 { names.push(format!("and {} more", sel.len() - 12)); }
+            ui.strong(format!("{} selected  ·  {}", sel.len(), human(size))).on_hover_text(names.join("\n"));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text("Move to the trash").clicked() { self.trash_items(&sel); }
+                ui.menu_button("More", |ui| self.selection_actions(ui, &sel));
+                if ui.button("Clear").clicked() { self.selected.clear(); }
+            });
+            ui.add_space(3.0);
+        });
     }
 
     fn toast(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), false)); }
@@ -1529,7 +1672,7 @@ impl App {
             if ui.add_enabled(!self.busy() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
                 self.start_scan(path.clone(), Some(i)); ui.close();
             }
-            if ui.button("Zoom into folder").clicked() { self.zoom_to(i); ui.close(); }
+            if ui.button("Zoom into folder").clicked() { self.go_to(i); ui.close(); }
         }
         if let Err(e) = result { self.toast(format!("Couldn't run that: {e}")); }
     }
@@ -1734,7 +1877,7 @@ impl eframe::App for App {
         if self.settings.show_details { egui::Panel::right("side").default_size(280.0).show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             let sel = self.selection();
-            if !sel.is_empty() {
+            if !sel.is_empty() && !self.settings.show_folders { // else it's under the folder list
                 egui::Frame::group(ui.style()).show(ui, |ui| self.selection_actions(ui, &sel));
                 ui.add_space(6.0);
             }
@@ -1860,6 +2003,7 @@ impl eframe::App for App {
             }
         })); }
 
+        (self.panel_hover, self.panel_menu_open) = (None, false);
         if self.settings.show_folders { egui::Panel::left("folders").default_size(300.0).min_size(220.0).resizable(true).show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("FOLDERS").weak().size(11.0));
@@ -1928,7 +2072,7 @@ impl eframe::App for App {
             let hovered = if ready && !resp.dragged() { resp.hover_pos().map(|p| layout::hit(&self.tree, &self.rects, to_world(v, p))) } else { None };
             // While the menu is open, keep highlighting what it acts on.
             let menu_target = self.menu_target.filter(|&(_, v)| v == self.tree_version).map(|(i, _)| i);
-            let shown = if menu_open { menu_target.filter(|_| ready) } else { hovered };
+            let shown = if menu_open { menu_target } else if self.panel_menu_open { self.panel_menu.map(|m| m.0) } else { hovered.or(self.panel_hover.map(|h| h.0)) }.filter(|_| ready);
             let hover_dir = shown.map(|l| if l == 0 { 0 } else { self.tree.nodes[l].parent as usize });
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw {
                 view: v, hover: hover_dir.filter(|_| ready).map_or([0.0; 4], |d| self.rects[d]), upload: self.upload.take() }));
@@ -1983,36 +2127,13 @@ impl eframe::App for App {
                 }
             }
             if let (Some(leaf), Some(dir)) = (shown, hover_dir) {
-                painter.rect_stroke(to_screen(self.rects[dir]), 2.0, egui::Stroke::new(1.5, Color32::from_white_alpha(140)), egui::StrokeKind::Inside);
-                painter.rect_stroke(to_screen(self.rects[leaf]), 1.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+                for (i, round, stroke) in [(dir, 2.0, egui::Stroke::new(1.5, Color32::from_white_alpha(140))), (leaf, 1.0, egui::Stroke::new(2.0, Color32::WHITE))] {
+                    let r = to_screen(self.rects[i]);
+                    if r.area() > 0.0 { painter.rect_stroke(r, round, stroke, egui::StrokeKind::Inside); } // a row can be too small to be on the map
+                }
             }
             if let (Some(leaf), Some(dir), Some(p), false) = (hovered, hover_dir, resp.hover_pos(), menu_open) {
-                let n = &t.nodes[leaf];
-                let mut card = format!("{}\n{}  ·  {}\n{:.1}% of folder  ·  {:.2}% of total", self.rel_path(leaf), human(n.size),
-                    if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
-                    100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
-                if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
-                if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
-                let path = t.path(leaf);
-                if unfinished(&path) { card += "\nUnfinished copy left by bloatmap: safe to delete if no copy is running"; }
-                match self.backup(&path) {
-                    Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
-                    Some(f) if f.tier == Tier::Guarded && backups::unlocked().is_some_and(|(r, _)| r == f.root) => card += &format!("\nIn {}: changes unlocked", f.what),
-                    Some(f) => card += &format!("\nIn {}: read-only in bloatmap", f.what),
-                    None => {}
-                }
-                let galley = painter.layout_no_wrap(card, egui::FontId::proportional(13.0), Color32::WHITE);
-                // On top of everything and kept inside the window, so long paths can spill over the side panels.
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, resp.id.with("card")));
-                let screen = ui.ctx().content_rect();
-                let mut at = p + egui::vec2(16.0, 16.0);
-                at.x = at.x.min(screen.max.x - galley.size().x - 20.0).max(screen.min.x + 12.0);
-                at.y = at.y.min(screen.max.y - galley.size().y - 20.0);
-                let bg = Rect::from_min_size(at, galley.size()).expand(9.0);
-                painter.rect_filled(bg.translate(egui::vec2(0.0, 3.0)), 9.0, Color32::from_black_alpha(90));
-                painter.rect_filled(bg, 9.0, Color32::from_rgba_unmultiplied(24, 26, 32, 240));
-                painter.rect_filled(Rect::from_min_size(bg.min, egui::vec2(4.0, bg.height())), egui::CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 }, color(KINDS[n.kind as usize].1));
-                painter.galley(at, galley, Color32::WHITE);
+                self.hover_card(ui.ctx(), leaf, dir, p + egui::vec2(16.0, 16.0));
                 if resp.double_clicked() {
                     // Zoom one level below the current focus, toward the pointer.
                     let chain = t.chain(leaf);
@@ -2025,46 +2146,19 @@ impl eframe::App for App {
             if resp.clicked() && ui.input(|i| i.modifiers.command) && let Some(p) = resp.interact_pointer_pos() {
                 self.toggle_select(layout::hit(&self.tree, &self.rects, to_world(v, p)), None);
             }
-            if !menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
+            if !menu_open && !self.panel_menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
             if resp.secondary_clicked() { self.menu_target = hovered.map(|h| (h, self.tree_version)); }
             if let Some(target) = self.menu_target.filter(|&(_, v)| v == self.tree_version).map(|(i, _)| i) {
-                let sel = self.selection();
                 resp.context_menu(|ui| {
-                    ui.set_min_width(220.0);
-                    if t.chain(target).iter().any(|a| sel.contains(a)) { return self.selection_actions(ui, &sel); }
-                    let parent = t.nodes[target].parent as usize;
-                    ui.label(egui::RichText::new(format!("{}  ·  {}", t.name(target), human(t.nodes[target].size))).strong());
-                    self.frees_line(ui, target);
-                    ui.separator();
-                    self.actions_menu(ui, target, true);
-                    if target != 0 {
-                        ui.separator();
-                        ui.menu_button(format!("Folder “{}”", if parent == 0 { self.rel_path(0) } else { t.name(parent) }), |ui| {
-                            ui.label(egui::RichText::new(format!("{}  ·  {}", if parent == 0 { self.rel_path(0) } else { t.name(parent).to_string() }, human(t.nodes[parent].size))).strong());
-                            self.frees_line(ui, parent);
-                            ui.separator();
-                            self.actions_menu(ui, parent, false); // keys act on the item under the pointer, not this folder
-                        });
-                    }
+                    self.item_menu(ui, target, true);
                 });
             }
 
             let typing = ui.ctx().egui_wants_keyboard_input();
             let (back, home) = ui.input(|i| ((!typing && i.key_pressed(egui::Key::Backspace)) || i.pointer.button_pressed(egui::PointerButton::Extra1), !typing && i.key_pressed(egui::Key::Home)));
             if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
-            if !typing && self.ask.is_none() && let Some(h) = hovered {
-                let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
-                // On (or inside) a selected item, keys act on the whole selection; anywhere else, on what's under the pointer.
-                let sel = self.selection();
-                let items = if t.chain(h).iter().any(|a| sel.contains(a)) { sel } else { vec![h] };
-                // After a trash the next item slides under the pointer; a second Del waits until the pointer moves.
-                let pos = resp.hover_pos();
-                if let (Some(l), Some(p)) = (self.del_lock, pos) && l.distance(p) > 4.0 { self.del_lock = None; }
-                if del && shift { self.ask_delete(&items); }
-                else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
-                else if del { self.trash_items(&items); self.del_lock = pos; }
-                if f2 { self.ask_rename(h); }
-            }
+            let under = hovered.zip(resp.hover_pos()).or(self.panel_hover.map(|(i, _)| i).zip(ui.input(|i| i.pointer.hover_pos())));
+            if !typing && self.ask.is_none() && let Some((h, pos)) = under { self.item_keys(ui, h, pos); }
             if home { self.zoom_to(0); }
         });
     }
