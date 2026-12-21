@@ -149,9 +149,7 @@ pub fn scan(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
     let euid = rustix::process::geteuid().as_raw();
     let autofs = rustix::fs::fstatfs(&fd).is_ok_and(|s| s.f_type == 0x0187);
     let ctx = Ctx { mnt: st.stx_mnt_id, euid, autofs, progress, hardlinks: Mutex::default() };
-    let t0 = std::time::Instant::now();
     let out = scan_dir(&fd, (st.stx_dev_major, st.stx_dev_minor), &ctx);
-    if std::env::var_os("BLOATMAP_TIMING").is_some() { eprintln!("walk {:.3}s, {} hardlinked", t0.elapsed().as_secs_f64(), ctx.hardlinks.lock().unwrap().len()); }
     if out.denied { return Err(std::io::ErrorKind::PermissionDenied.into()); }
     let root_flags = DIR | out.flags | if st.stx_uid != euid { FOREIGN } else { 0 };
     Ok(flatten(root, out, root_flags))

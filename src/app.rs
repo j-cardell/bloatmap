@@ -473,7 +473,7 @@ impl App {
             Ok(None) if asked => self.done(format!("bloatmap {} is the newest version", env!("CARGO_PKG_VERSION"))),
             Err(e) => { // being offline at startup is nothing to bother you with
                 log(&format!("Couldn't check for updates: {e}"));
-                if asked { self.failures.push(format!("{}  Couldn't check for updates: {e}. You can look at {}", &ops::local_time()[11..16], updates::PAGE)); }
+                if asked { self.failures.push(format!("{}  Couldn't check for updates: {e}. You can look at {}", &ops::local_time()[11..16], updates::LATEST)); }
             }
             Ok(_) => {}
         }
@@ -490,11 +490,11 @@ impl App {
                 let (text, col) = if u.security { (format!("bloatmap {} is out, with a security fix", u.version), Color32::from_rgb(242, 193, 78)) }
                     else { (format!("bloatmap {} is out", u.version), ui.visuals().strong_text_color()) };
                 ui.colored_label(col, text);
-                let open = ui.button("See what's new").on_hover_text("Opens the download page on GitHub").clicked();
+                let open = ui.button("See what's new").on_hover_text("Opens its download page on GitHub").clicked().then(|| u.page());
                 let skip = ui.button("Skip this version").on_hover_text("Don't mention it again. You'll still hear about the next one.").clicked();
                 if skip { self.settings.skipped = u.version.clone(); }
                 if skip || ui.button("Later").clicked() { self.update = None; }
-                if open && let Err(e) = actions::open(Path::new(updates::PAGE)) { self.toast(format!("Couldn't open the browser: {e}")); }
+                if let Some(page) = open && let Err(e) = actions::open(Path::new(&page)) { self.toast(format!("Couldn't open the browser: {e}")); }
             } else if !self.asked_all {
                 ui.strong("Check for new versions when bloatmap starts?");
                 ui.label("It asks GitHub for the list of releases, and sends nothing about you or your files.");
