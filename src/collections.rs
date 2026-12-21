@@ -87,6 +87,14 @@ fn ext_in(name: &[u8], exts: &[&str]) -> bool {
     name.iter().rposition(|&b| b == b'.').is_some_and(|d| exts.iter().any(|e| eq(&name[d + 1..], e)))
 }
 
+const GRADLE: [&str; 4] = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+
+/// A Python venv, and nothing else: `python -m venv .` in a project puts one around your own files.
+fn is_venv(t: &Tree, i: usize) -> bool {
+    const PARTS: [&str; 13] = ["pyvenv.cfg", "bin", "include", "lib", "lib64", "share", "etc", "man", "Scripts", ".gitignore", ".lock", "CACHEDIR.TAG", "activate"];
+    has_child(t, i, "pyvenv.cfg") && t.children(i).all(|c| PARTS.iter().any(|p| t.name_bytes(c) == p.as_bytes()))
+}
+
 fn dir_matches(t: &Tree, places: &Places, i: usize, k: usize) -> bool {
     if places.items.get(&i) == Some(&k) { return true; }
     let name = t.name_bytes(i);
@@ -102,10 +110,11 @@ fn dir_matches(t: &Tree, places: &Places, i: usize, k: usize) -> bool {
             || (MODEL_DIRS.iter().any(|d| eq(name, d)) && t.nodes[i].size >= MIN_BIG),     // Ollama, LM Studio, ComfyUI…
         BUILD => name == b"node_modules"
             || (name == b"target" && has_child(t, i, "CACHEDIR.TAG"))                          // Rust
-            || has_child(t, i, "pyvenv.cfg")                                                   // Python venvs
-            || name == b"__pycache__" || name == b".next" || name == b".gradle"
-            || has_child(t, i, "CMakeCache.txt"),
-        CACHES => has_child(t, i, "CACHEDIR.TAG"),                                             // the standard cache marker
+            || is_venv(t, i)
+            || name == b"__pycache__" || name == b".next"
+            || (name == b".gradle" && GRADLE.iter().any(|f| has_child(t, p, f)))               // a project's; ~/.gradle also holds settings and passwords
+            || (has_child(t, i, "CMakeCache.txt") && !has_child(t, i, "CMakeLists.txt")),      // not "cmake ." in the source folder
+        CACHES => has_child(t, i, "CACHEDIR.TAG") && !has_child(t, i, "pyvenv.cfg"),           // the standard cache marker
         TRASH => name.starts_with(b".Trash-"),                                                 // per-drive trash
         _ => false,
     }
@@ -215,6 +224,24 @@ mod tests {
         assert_eq!(names(CACHES), [".cache"], "target is build output, not a cache");
         assert_eq!(names(VMS), ["win.qcow2"]);
         assert_eq!(names(TRASH), ["Trash"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn build_output_never_covers_your_own_files() {
+        let d = std::env::temp_dir().join(format!("bloatmap-build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for f in [".gradle/gradle.properties", ".gradle/caches/CACHEDIR.TAG", "app/build.gradle.kts", "app/.gradle/8.5/x", // settings vs a project's
+                  "c-in/CMakeCache.txt", "c-in/CMakeLists.txt", "c-out/build/CMakeCache.txt", // built in the source folder, and beside it
+                  "py-in/pyvenv.cfg", "py-in/bin/python", "py-in/CACHEDIR.TAG", "py-in/main.py", "py-out/.venv/pyvenv.cfg", "py-out/.venv/bin/python"] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), "x").unwrap();
+        }
+        let t = crate::scan::scan(&d, &crate::scan::Progress::default()).unwrap();
+        let c = classify(&t, &Places::new(&t, &[]));
+        let paths = |k: usize| { let mut v: Vec<_> = c[k].roots.iter().map(|&r| t.path(r)).collect(); v.sort(); v };
+        assert_eq!(paths(BUILD), [d.join("app/.gradle"), d.join("c-out/build"), d.join("py-out/.venv")]);
+        assert_eq!(paths(CACHES), [d.join(".gradle/caches")]);
         fs::remove_dir_all(&d).unwrap();
     }
 

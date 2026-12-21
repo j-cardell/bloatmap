@@ -3,7 +3,7 @@
 use crate::tree::*;
 use rayon::prelude::*;
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, StatxFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, StatxAttributes, StatxFlags};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::mem::MaybeUninit;
@@ -21,8 +21,9 @@ pub struct Progress {
 struct Ctx<'a> {
     mnt: u64,
     euid: u32,
+    autofs: bool, // an automounter's own folder: opening anything in it mounts a share
     progress: &'a Progress,
-    hardlinks: Mutex<HashSet<(u32, u32, u64)>>,
+    hardlinks: Mutex<HashSet<FileId>>,
 }
 
 struct Entry {
@@ -40,6 +41,8 @@ struct Entry {
 struct DirOut {
     names: Vec<u8>,
     entries: Vec<Entry>,
+    links: Vec<(usize, FileId, u64)>, // hardlinked entries, and their real size
+    denied: bool, // names could be listed, but not looked at (read permission without execute)
     size: u64,
     flags: u8, // FOREIGN if anything inside is foreign
     nodes: usize, // entries in this whole subtree
@@ -78,7 +81,12 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
         while let Some(Ok(e)) = dir.next() {
             let name = e.file_name().to_bytes();
             if name == b"." || name == b".." { continue; }
-            let Ok(st) = rustix::fs::statx(fd, e.file_name(), AtFlags::SYMLINK_NOFOLLOW, MASK) else { continue }; // vanished mid-scan
+            // NO_AUTOMOUNT: looking at a folder must not mount the share behind it, which may be down.
+            let st = match rustix::fs::statx(fd, e.file_name(), AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, MASK) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::ACCESS) => { out.denied = true; continue }
+                Err(_) => continue, // vanished mid-scan
+            };
             let is_dir = FileType::from_raw_mode(st.stx_mode as _) == FileType::Directory;
             let mut flags = if st.stx_uid != ctx.euid { FOREIGN } else { 0 };
             let edev = (st.stx_dev_major, st.stx_dev_minor);
@@ -86,12 +94,17 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
             if is_dir {
                 flags |= DIR;
                 size = 0; // shortcut: a folder's own metadata blocks aren't counted (tiny; 0 on btrfs)
-                if st.stx_mnt_id != ctx.mnt { flags |= OTHER_FS }
+                if st.stx_mnt_id != ctx.mnt || ctx.autofs || st.stx_attributes.contains(StatxAttributes::AUTOMOUNT) { flags |= OTHER_FS }
                 // btrfs subvolume roots have inode 256 and their own st_dev (same mount, though).
                 else if st.stx_ino == 256 && edev != dev { pending.push((out.entries.len(), true)); }
                 else { pending.push((out.entries.len(), false)); }
             } else {
-                if st.stx_nlink > 1 && !ctx.hardlinks.lock().unwrap().insert((edev.0, edev.1, st.stx_ino)) { size = 0; }
+                if st.stx_nlink > 1 {
+                    let id = (edev.0, edev.1, st.stx_ino);
+                    flags |= LINKED;
+                    out.links.push((out.entries.len(), id, size));
+                    if !ctx.hardlinks.lock().unwrap().insert(id) { size = 0; }
+                }
                 files += 1;
                 bytes += size;
             }
@@ -112,7 +125,7 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
         match open_dir(fd, name) {
             Err(_) => (k, Err(UNREADABLE)),
             Ok(sub) if subvol && is_snapshot(&sub) => (k, Err(SNAPSHOT)),
-            Ok(sub) => (k, Ok(scan_dir(&sub, e.dev, ctx))),
+            Ok(sub) => { let d = scan_dir(&sub, e.dev, ctx); (k, if d.denied { Err(UNREADABLE) } else { Ok(d) }) }
         }
     }).collect();
     for (k, r) in results {
@@ -122,6 +135,7 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
             Err(f) => e.flags |= f,
         }
     }
+    for (k, ..) in &mut out.links { *k = out.entries[*k].name as usize; } // sorting moves entries, names stay put
     out.entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.size)); // sort here, in parallel, not in flatten
     out.size = out.entries.iter().map(|e| e.size).sum();
     out.nodes = out.entries.len() + out.entries.iter().filter_map(|e| e.sub.as_ref()).map(|d| d.nodes).sum::<usize>();
@@ -133,10 +147,12 @@ pub fn scan(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
     let fd = rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
     let st = rustix::fs::statx(&fd, "", AtFlags::EMPTY_PATH, MASK)?;
     let euid = rustix::process::geteuid().as_raw();
-    let ctx = Ctx { mnt: st.stx_mnt_id, euid, progress, hardlinks: Mutex::default() };
+    let autofs = rustix::fs::fstatfs(&fd).is_ok_and(|s| s.f_type == 0x0187);
+    let ctx = Ctx { mnt: st.stx_mnt_id, euid, autofs, progress, hardlinks: Mutex::default() };
     let t0 = std::time::Instant::now();
     let out = scan_dir(&fd, (st.stx_dev_major, st.stx_dev_minor), &ctx);
     if std::env::var_os("BLOATMAP_TIMING").is_some() { eprintln!("walk {:.3}s, {} hardlinked", t0.elapsed().as_secs_f64(), ctx.hardlinks.lock().unwrap().len()); }
+    if out.denied { return Err(std::io::ErrorKind::PermissionDenied.into()); }
     let root_flags = DIR | out.flags | if st.stx_uid != euid { FOREIGN } else { 0 };
     Ok(flatten(root, out, root_flags))
 }
@@ -147,21 +163,26 @@ pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
     let md = std::fs::symlink_metadata(path)?;
     if md.is_dir() { return scan(path, &Progress::default()); }
     let name = path.file_name().map_or(&[][..], |n| n.as_bytes());
-    let flags = if md.uid() != rustix::process::geteuid().as_raw() { FOREIGN } else { 0 };
+    let linked = md.nlink() > 1;
+    let flags = if md.uid() != rustix::process::geteuid().as_raw() { FOREIGN } else { 0 } | if linked { LINKED } else { 0 };
+    let id = (rustix::fs::major(md.dev()), rustix::fs::minor(md.dev()), md.ino());
     let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: crate::tree::kind_of(name), flags, days: crate::tree::days(md.mtime()) };
-    Ok(Tree { root_path: path.to_path_buf(), nodes: vec![node], names: vec![] })
+    Ok(Tree { root_path: path.to_path_buf(), nodes: vec![node], names: vec![], links: if linked { vec![Link { name: 0, id, size: md.blocks() * 512 }] } else { vec![] } })
 }
 
 /// Nested per-folder results -> one arena, children contiguous and sorted largest first.
 fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
-    let mut t = Tree { root_path: root.to_path_buf(), nodes: Vec::with_capacity(out.nodes + 1), names: Vec::new() };
+    let mut t = Tree { root_path: root.to_path_buf(), nodes: Vec::with_capacity(out.nodes + 1), names: Vec::new(), links: vec![] };
     let mut done = Vec::new(); // free the per-folder buffers on another thread, not here
     t.nodes.push(Node { parent: 0, first: 0, count: 0, size: out.size, name: 0, name_len: 0, kind: KIND_DIR, flags: root_flags, days: 0 });
     let mut queue = VecDeque::from([(0usize, out)]);
     while let Some((idx, mut d)) = queue.pop_front() {
         t.nodes[idx].first = t.nodes.len() as u32;
         t.nodes[idx].count = d.entries.len() as u32;
+        // Offsets in the folder's own names -> offsets in the tree's.
+        let mut links: std::collections::HashMap<usize, (FileId, u64)> = d.links.iter().map(|&(n, id, size)| (n, (id, size))).collect();
         for e in d.entries.iter_mut() {
+            if e.flags & LINKED != 0 && let Some((id, size)) = links.remove(&(e.name as usize)) { t.links.push(Link { name: t.names.len() as u32, id, size }); }
             let at = t.nodes.len();
             t.nodes.push(Node { parent: idx as u32, first: 0, count: 0, size: e.size, name: t.names.len() as u32,
                 name_len: e.name_len, kind: e.kind, flags: e.flags, days: e.days });
@@ -214,6 +235,85 @@ mod tests {
         let a2 = t2.nodes[nb].parent as usize;
         assert_eq!(t2.nodes[a2].size, t2.children(a2).map(|k| t2.nodes[k].size).sum::<u64>());
         assert_eq!(t2.children(a2).next(), Some(nb), "b is now the biggest child of a");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every folder's size is the sum of what's in it, biggest first, and the total matches a fresh scan.
+    fn check(t: &Tree, dir: &Path, what: &str) {
+        let mut stack = vec![0];
+        while let Some(i) = stack.pop() {
+            let sizes: Vec<u64> = t.children(i).map(|k| t.nodes[k].size).collect();
+            if t.is_dir(i) { assert_eq!(t.nodes[i].size, sizes.iter().sum::<u64>(), "{what}: {:?}", t.path(i)); }
+            assert!(sizes.is_sorted_by(|a, b| a >= b), "{what}: {sizes:?}");
+            for k in t.children(i) { assert_eq!(t.nodes[k].parent as usize, i, "{what}"); }
+            stack.extend(t.children(i));
+        }
+        assert_eq!(t.nodes[0].size, scan(dir, &Progress::default()).unwrap().nodes[0].size, "{what}: same as a fresh scan");
+    }
+
+    #[test]
+    fn hardlinks_count_once_after_changes() {
+        let dir = crate::test_dir("links-test");
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["a/deep", "b", "c"] { fs::create_dir_all(dir.join(d)).unwrap(); }
+        let mut n = 0;
+        for f in ["a/deep/x", "b/y"] {
+            n += 1;
+            fs::write(dir.join(f), vec![n; n as usize * 300_000]).unwrap();
+            fs::File::open(dir.join(f)).unwrap().sync_all().unwrap(); // btrfs shows no blocks until written out
+        }
+        fs::hard_link(dir.join("a/deep/x"), dir.join("b/x2")).unwrap();
+        fs::hard_link(dir.join("a/deep/x"), dir.join("c/x3")).unwrap();
+        fs::hard_link(dir.join("b/y"), dir.join("a/y2")).unwrap();
+        let start = scan(&dir, &Progress::default()).unwrap();
+        check(&start, &dir, "scan");
+        // Rescanning any one folder counts its links by itself.
+        for d in ["a", "b", "c", "a/deep"] {
+            let mut t = start.clone();
+            let i = t.find(&dir.join(d)).unwrap();
+            t.splice(i, scan(&dir.join(d), &Progress::default()).unwrap());
+            t.settle_links();
+            check(&t, &dir, d);
+        }
+        // Move each name to another folder and back: one of them carries the size, whichever the scan met first.
+        let mut t = start;
+        for (from, to) in [("a/deep/x", "c/m"), ("c/x3", "a/m"), ("b/x2", "m"), ("a/deep", "b/deep2"), ("b", "c/b")] {
+            for (from, to) in [(from, to), (to, from)] {
+                let (from, to) = (dir.join(from), dir.join(to));
+                fs::rename(&from, &to).unwrap();
+                t.remove(t.find(&from).unwrap());
+                let p = t.find(to.parent().unwrap()).unwrap();
+                t.add_child(p, to.file_name().unwrap().as_encoded_bytes(), scan_item(&to).unwrap());
+                t.settle_links();
+                check(&t, &dir, &format!("{} -> {}", from.display(), to.display()));
+            }
+        }
+        // Delete names one by one: the data counts until the last one is gone.
+        for f in ["a/deep/x", "b/x2", "b/y", "c/x3", "a/y2"] {
+            fs::remove_file(dir.join(f)).unwrap();
+            t.remove(t.find(&dir.join(f)).unwrap());
+            t.settle_links();
+            check(&t, &dir, f);
+        }
+        assert!(t.links.is_empty() && t.nodes[0].size == 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_you_can_list_but_not_enter_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() { return; } // root can always look
+        let dir = crate::test_dir("denied-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("shut")).unwrap();
+        fs::write(dir.join("shut/f"), "x").unwrap();
+        let mode = |m| fs::set_permissions(dir.join("shut"), fs::Permissions::from_mode(m)).unwrap();
+        mode(0o444);
+        let t = scan(&dir, &Progress::default()).unwrap();
+        let alone = scan(&dir.join("shut"), &Progress::default());
+        mode(0o755);
+        assert!(t.nodes[t.find(&dir.join("shut")).unwrap()].flags & UNREADABLE != 0);
+        assert!(alone.is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ pub const UNREADABLE: u8 = 2; // folder we could not open: shown by name, size u
 pub const FOREIGN: u8 = 4; // this node, or something inside it, belongs to another user
 pub const SNAPSHOT: u8 = 8; // btrfs snapshot: never scanned, never touched
 pub const OTHER_FS: u8 = 16; // a different mount: not scanned
+pub const LINKED: u8 = 32; // a file with more than one name (hardlinks): see `Tree::links`
 pub const SKIPPED: u8 = UNREADABLE | SNAPSHOT | OTHER_FS;
 
 #[derive(Clone)]
@@ -34,7 +35,15 @@ pub struct Tree {
     pub root_path: PathBuf,
     pub nodes: Vec<Node>,
     pub names: Vec<u8>,
+    /// Every LINKED file, found by its node's `name` offset (indices change when nodes move, those don't).
+    /// Only the tree of the whole scan needs it; views leave it empty.
+    pub links: Vec<Link>,
 }
+
+/// Device (major, minor) and inode: the same for every hardlink of a file.
+pub type FileId = (u32, u32, u64);
+#[derive(Clone)]
+pub struct Link { pub name: u32, pub id: FileId, pub size: u64 }
 
 pub const KINDS: [(&str, u32); 14] = [
     ("Video", 0x5B8DEF), ("Images", 0xF2785C), ("Code", 0x4FBF8A), ("Archives", 0xA77BF3),
@@ -116,7 +125,7 @@ impl Tree {
             if n.flags & DIR == 0 && keep(n) { size[i] = n.size; }
             if i != 0 { size[n.parent as usize] += size[i]; }
         }
-        let mut t = Tree { root_path: self.root_path.clone(), names: vec![], nodes: vec![Node { size: size[0], ..self.nodes[0].clone() }] };
+        let mut t = Tree { root_path: self.root_path.clone(), names: vec![], links: vec![], nodes: vec![Node { size: size[0], ..self.nodes[0].clone() }] };
         let mut queue = std::collections::VecDeque::from([(0usize, 0usize)]);
         let mut kept = vec![];
         while let Some((ni, oi)) = queue.pop_front() {
@@ -152,7 +161,7 @@ impl Tree {
         let size = roots.iter().map(|&r| self.nodes[r].size).sum();
         let foreign = if roots.iter().any(|&r| self.nodes[r].flags & FOREIGN != 0) { FOREIGN } else { 0 };
         let kind = roots.first().map_or(KIND_DIR, |&r| self.nodes[r].kind);
-        let mut t = Tree { root_path: PathBuf::new(), names: vec![],
+        let mut t = Tree { root_path: PathBuf::new(), names: vec![], links: vec![],
             nodes: vec![Node { parent: 0, first: 1, count: roots.len() as u32, size, name: 0, name_len: 0, kind, flags: DIR | foreign, days: 0 }] };
         let mut queue = std::collections::VecDeque::new();
         for &r in &roots {
@@ -217,6 +226,7 @@ impl Tree {
         let base = self.nodes.len() as u32 - 1; // sub index k (k >= 1) lands at base + k
         let name_base = self.names.len() as u32;
         self.names.extend_from_slice(&sub.names);
+        self.links.extend(sub.links.into_iter().map(|l| Link { name: l.name + name_base, ..l }));
         let root = &sub.nodes[0];
         let (first, count, size, flags) = (root.first + base, root.count, root.size, root.flags);
         for n in sub.nodes.into_iter().skip(1) {
@@ -283,6 +293,8 @@ impl Tree {
         self.names.extend_from_slice(name);
         let name_base = self.names.len() as u32;
         self.names.extend_from_slice(&sub.names);
+        let file = sub.nodes.len() == 1; // then a link is the item itself, named here
+        self.links.extend(sub.links.into_iter().map(|l| Link { name: if file { name_at } else { l.name + name_base }, ..l }));
         let mut nodes = sub.nodes.into_iter();
         let root = nodes.next().expect("scan has a root");
         let delta = root.size as i128;
@@ -296,6 +308,52 @@ impl Tree {
         self.resort_children(p, child);
         self.fix_dir(p);
         self.bubble(p, delta);
+    }
+
+    /// After patching: count each hardlinked file once again, at a name that's still here. The one that
+    /// carried the size may be gone, and a new scan of part of the tree counted its links by itself.
+    /// Leaves folder colors alone (`color_folders`).
+    pub fn settle_links(&mut self) {
+        use std::collections::{HashMap, HashSet};
+        if self.links.is_empty() { return; }
+        let of_name: HashMap<u32, usize> = self.links.iter().enumerate().map(|(k, l)| (l.name, k)).collect();
+        let mut files: HashMap<FileId, (usize, Vec<usize>)> = HashMap::new(); // newest link seen, nodes
+        let mut seen = vec![false; self.links.len()];
+        let mut stack = vec![0];
+        while let Some(i) = stack.pop() {
+            if self.nodes[i].flags & LINKED != 0 && let Some(&k) = of_name.get(&self.nodes[i].name) {
+                seen[k] = true;
+                let f = files.entry(self.links[k].id).or_default();
+                f.0 = f.0.max(k);
+                f.1.push(i);
+            }
+            stack.extend(self.children(i));
+        }
+        let mut changed = HashSet::new(); // folders, by name offset
+        for (newest, nodes) in files.into_values() {
+            let keep = nodes.iter().copied().find(|&i| self.nodes[i].size > 0).unwrap_or(nodes[0]);
+            for i in nodes {
+                let want = if i == keep { self.links[newest].size } else { 0 };
+                let delta = want as i128 - self.nodes[i].size as i128;
+                if delta == 0 { continue; }
+                self.nodes[i].size = want;
+                let mut p = i;
+                while p != 0 {
+                    p = self.nodes[p].parent as usize;
+                    self.nodes[p].size = (self.nodes[p].size as i128 + delta) as u64;
+                    if p != 0 { changed.insert(self.nodes[p].name); }
+                }
+                changed.insert(u32::MAX); // the root, which has no name
+            }
+        }
+        // From the top down: sorting a folder moves the folders in it.
+        let mut dirs = if changed.contains(&u32::MAX) { vec![0] } else { vec![] };
+        while let Some(p) = dirs.pop() {
+            self.resort_children(p, 0);
+            dirs.extend(self.children(p).filter(|&c| self.is_dir(c) && changed.contains(&self.nodes[c].name)));
+        }
+        let mut s = seen.into_iter();
+        self.links.retain(|_| s.next().unwrap());
     }
 
     /// Swap two siblings, keeping their children's parent links right.

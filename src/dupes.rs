@@ -20,7 +20,7 @@ pub const MIN_SIZE: u64 = 1 << 20;
 pub struct Group { pub size: u64, pub copies: Vec<Vec<PathBuf>> }
 
 impl Group {
-    /// Bytes on disk beyond the first copy: what merging gives back.
+    /// Bytes beyond the first copy: the most merging can give back (less if a snapshot also holds them, or they're compressed).
     pub fn wasted(&self) -> u64 { self.size * (self.copies.len() as u64 - 1) }
 }
 
@@ -52,8 +52,8 @@ pub fn find(t: &Tree, root: usize, job: &Job) -> Option<Vec<Group>> {
 
     let mut groups: Vec<Group> = candidates.into_par_iter().flat_map_iter(|(size, paths)| {
         // 2. Files with the same block layout are already one copy on disk.
-        let mut layouts: HashMap<Vec<(u64, u64)>, Vec<PathBuf>> = HashMap::new();
-        for (n, p) in paths.into_iter().enumerate() { layouts.entry(layout(&p).unwrap_or_else(|| vec![(u64::MAX, n as u64)])).or_default().push(p); }
+        let mut layouts: HashMap<Vec<(u64, u64, u64)>, Vec<PathBuf>> = HashMap::new();
+        for (n, p) in paths.into_iter().enumerate() { layouts.entry(layout(&p).unwrap_or_else(|| vec![(u64::MAX, n as u64, 0)])).or_default().push(p); }
         // Sets of copies that may be identical: one set to start, split by content below. Same-size files can
         // hold several sets (the parts of two copies of a split archive).
         let mut sets: Vec<Vec<Vec<PathBuf>>> = vec![layouts.into_values().collect()];
@@ -77,14 +77,15 @@ pub fn find(t: &Tree, root: usize, job: &Job) -> Option<Vec<Group>> {
 }
 
 /// Physical block layout, or None if it can't be compared (not mapped, inline, delayed allocation…).
-fn layout(p: &Path) -> Option<Vec<(u64, u64)>> {
+// shortcut: for compressed data btrfs gives where the whole compressed piece starts, not which part of it is
+// used, so files made only of different parts of the same pieces would look alike. No tool makes those by itself.
+fn layout(p: &Path) -> Option<Vec<(u64, u64, u64)>> {
     let fd = rustix::fs::open(p, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()).ok()?;
-    // Only btrfs, XFS and bcachefs can share blocks between files. Elsewhere the map isn't worth comparing,
-    // and SMB shares report made-up addresses that make every same-size file look like one copy.
-    if !rustix::fs::fstatfs(&fd).is_ok_and(|s| matches!(s.f_type, 0x9123_683E | 0x5846_5342 | 0xCA45_1A4E)) { return None; }
+    // Where blocks can't be shared, the map isn't worth comparing, and SMB shares report made-up addresses that make every same-size file look like one copy.
+    if !shares_blocks(&fd) { return None; }
     let m = extent_map(fd.as_raw_fd()).ok()?;
     const UNCOMPARABLE: u32 = 0x2 | 0x4 | 0x200; // UNKNOWN, DELALLOC, DATA_INLINE
-    (!m.is_empty() && m.iter().all(|e| e.2 & UNCOMPARABLE == 0)).then(|| m.iter().map(|e| (e.0, e.1)).collect())
+    (!m.is_empty() && m.iter().all(|e| e.flags & UNCOMPARABLE == 0)).then(|| m.iter().map(|e| (e.logical, e.physical, e.length)).collect())
 }
 
 fn hash(p: &Path, size: u64, full: bool, job: &Job) -> Option<u64> {
@@ -119,14 +120,24 @@ struct DedupeRange { src_offset: u64, src_length: u64, dest_count: u16, reserved
 const FIDEDUPERANGE: u64 = 0xC018_9436; // _IOWR(0x94, 54, struct file_dedupe_range)
 const CHUNK: u64 = 16 << 20; // btrfs dedupes at most 16 MiB per request
 
+/// The most space a merge can have freed, and what stopped it, if anything did.
+pub type Merged = (u64, Option<std::io::Error>);
+
 /// Make every copy share the blocks of the copy with the most paths (fewest files to change).
-/// Returns the space freed; stops at the first error, keeping what was already merged.
-pub fn merge(g: &Group) -> std::io::Result<u64> {
+/// Stops at the first error; what was merged by then stays merged.
+pub fn merge(g: &Group) -> Merged {
+    let mut total = 0;
+    let r = merge_into(g, &mut total);
+    (total, r.err())
+}
+
+fn merge_into(g: &Group, total: &mut u64) -> std::io::Result<()> {
     // Merging changes no bytes, but it ties a backup's storage to files outside it: leave groups with a backup alone.
     for p in g.copies.iter().flatten() { crate::backups::check(p).map_err(std::io::Error::other)?; }
     let keep = (0..g.copies.len()).max_by_key(|&k| g.copies[k].len()).unwrap_or(0);
     let src = std::fs::File::open(&g.copies[keep][0])?;
-    let mut total = 0;
+    let can_merge = shares_blocks(&src);
+    let refused = || std::io::Error::other(if can_merge { "the filesystem refused (one of them may have copy-on-write turned off)" } else { "this filesystem can't merge files (needs btrfs, XFS or bcachefs)" });
     for (_, copy) in g.copies.iter().enumerate().filter(|&(k, _)| k != keep) {
         for p in copy {
             // Read-only is enough when you own the file (kernel 4.19+); contents are never written.
@@ -143,22 +154,27 @@ pub fn merge(g: &Group) -> std::io::Result<u64> {
                 if unsafe { libc::ioctl(src.as_raw_fd(), FIDEDUPERANGE as _, &mut r) } < 0 {
                     let e = std::io::Error::last_os_error();
                     return Err(if e.raw_os_error() == Some(libc::EOPNOTSUPP) || e.raw_os_error() == Some(libc::ENOTTY) {
-                        std::io::Error::other("this filesystem can't merge files (needs btrfs, XFS or bcachefs)")
+                        refused()
                     } else { e });
                 }
                 match r.info[0].status {
                     0 => {}
                     1 => return Err(std::io::Error::other(format!("{} is no longer identical", p.display()))),
-                    e if -e == libc::EOPNOTSUPP || -e == libc::EINVAL => return Err(std::io::Error::other("this filesystem can't merge files (needs btrfs, XFS or bcachefs)")),
+                    e if -e == libc::EOPNOTSUPP || -e == libc::EINVAL => return Err(refused()),
                     e => return Err(std::io::Error::from_raw_os_error(-e)),
                 }
                 if r.info[0].bytes_deduped == 0 { return Err(std::io::Error::other("the kernel merged nothing")); }
                 off += r.info[0].bytes_deduped;
             }
         }
-        total += g.size; // this copy's blocks are no longer used
+        *total += g.size; // this copy's blocks are no longer used
     }
-    Ok(total)
+    Ok(())
+}
+
+/// Only btrfs, XFS and bcachefs can share blocks between files.
+fn shares_blocks(fd: impl std::os::fd::AsFd) -> bool {
+    rustix::fs::fstatfs(fd).is_ok_and(|s| matches!(s.f_type, 0x9123_683E | 0x5846_5342 | 0xCA45_1A4E))
 }
 
 #[test]
@@ -183,13 +199,13 @@ fn finds_true_copies_and_merges_them() {
     assert_eq!(g[0].wasted(), 3 << 20);
     if cow {
         assert!(g[0].copies.iter().any(|c| c.len() == 2), "a and its reflink clone already share blocks: {g:?}");
-        assert_eq!(merge(&g[0]).unwrap(), 3 << 20);
+        assert!(matches!(merge(&g[0]), (n, None) if n == 3 << 20));
         assert_eq!(std::fs::read(t.join("b")).unwrap(), data, "contents untouched");
         let again = find(&tree, 0, &Job::default()).unwrap();
         assert!(again.is_empty(), "after merging, nothing is wasted: {again:?}");
     } else {
         // No copy-on-write (ext4, F2FS, FAT...): merging must say so and change nothing.
-        let e = merge(&g[0]).unwrap_err().to_string();
+        let e = merge(&g[0]).1.unwrap().to_string();
         assert!(e.contains("can't merge"), "{e}");
         for (n, d) in [("a", &data), ("b", &data), ("c", &differs)] { assert_eq!(&std::fs::read(t.join(n)).unwrap(), d); }
     }

@@ -378,7 +378,7 @@ fn nearly_full_drive() {
     trash(&a).and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("trash and restore");
     std::fs::copy(&a, &b).unwrap();
     let g = crate::dupes::Group { size: 1 << 20, copies: vec![vec![a.clone()], vec![b.clone()]] };
-    println!("    merge: {}", crate::dupes::merge(&g).map_or_else(|e| format!("refused: {e}"), |n| format!("merged, {n} bytes back")));
+    println!("    merge: {}", match crate::dupes::merge(&g) { (n, None) => format!("merged, {n} bytes back"), (_, Some(e)) => format!("refused: {e}") });
     for p in [&a, &b] { assert_eq!(std::fs::read(p).unwrap(), vec![5u8; 1 << 20], "{} changed", p.display()); }
     delete(&b).map_err(|e| e.msg).expect("delete");
     delete(&a).map_err(|e| e.msg).expect("delete");
@@ -426,7 +426,7 @@ fn features_degrade_honestly() {
     let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "two identical files are one group: {g:?}");
     let m = crate::dupes::merge(&g[0]);
-    println!("    merge: {}", m.as_ref().map_or_else(|e| format!("refused: {e}"), |n| format!("merged, {n} bytes back")));
+    println!("    merge: {}", m.1.as_ref().map_or_else(|| format!("merged, {} bytes back", m.0), |e| format!("refused: {e}")));
     for n in ["one", "two"] { assert_eq!(std::fs::read(t.join(n)).unwrap(), data, "{n} changed"); }
     let f = crate::frees::compute(&tree, 0, &Default::default()).unwrap();
     println!("    frees: {f:?}");
@@ -490,8 +490,8 @@ fn backups_are_never_changed() {
     let tree = crate::scan::scan(p("/data/bk"), &Default::default()).unwrap();
     let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
-    let m = crate::dupes::merge(&g[0]); println!("    merge with a copy inside a backup: {:?}", m.as_ref().map_err(|e| e.to_string()));
-    assert!(m.is_err(), "merged a file inside a backup");
+    let m = crate::dupes::merge(&g[0]); println!("    merge with a copy inside a backup: {m:?}");
+    assert!(m.0 == 0 && m.1.is_some(), "merged a file inside a backup");
     // Copying out is how people restore: allowed.
     copy_into(&ts.join("etc"), p("/data/restored")).map_err(|e| e.msg).unwrap();
     assert_eq!(read("/data/restored/etc/passwd"), "root\n");

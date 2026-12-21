@@ -40,7 +40,7 @@ pub type Result<T> = std::result::Result<T, Fail>;
 /// changes the mount id (kernels before 5.8 report 0 for it, so only the device counts there).
 fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
-    let s = statx(CWD, p, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)?;
+    let s = statx(CWD, p, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, StatxFlags::MNT_ID)?;
     Ok((s.stx_dev_major, s.stx_dev_minor, if s.stx_mask & StatxFlags::MNT_ID.bits() != 0 { s.stx_mnt_id } else { 0 }))
 }
 
