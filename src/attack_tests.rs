@@ -467,7 +467,7 @@ fn features_degrade_honestly() {
             assert!(e.msg.contains("can't store symlinks") && !e.denied, "{}: should be a plain refusal", e.msg);
             assert!(!exists(copy.to_str().unwrap()), "refused but left a copy");
             // Past the check (a drive that changed in between): the copy itself says the same, and cleans up.
-            let e = copy_new(&src, &copy).unwrap_err();
+            let e = copy_new(&src, &copy, false).unwrap_err();
             assert!(e.msg.contains("can't store symlinks") && !e.denied && !e.partial, "{}", e.msg);
             assert!(!exists(copy.to_str().unwrap()), "failed copy left behind");
         }
