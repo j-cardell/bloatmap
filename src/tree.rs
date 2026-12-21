@@ -21,7 +21,13 @@ pub struct Node {
     pub name_len: u32,
     pub kind: u8,
     pub flags: u8,
+    pub days: u16, // files: last modified, in days since 1970 (fits the padding, so nodes stay 32 bytes)
 }
+const _: () = assert!(std::mem::size_of::<Node>() == 32);
+
+/// Seconds since 1970 as `Node::days`. Before 1970 counts as 1970; u16 lasts until 2149.
+pub fn days(secs: i64) -> u16 { (secs.max(0) / 86_400).min(u16::MAX as i64) as u16 }
+pub fn today() -> u16 { days(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)) }
 
 #[derive(Clone, Default)]
 pub struct Tree {
@@ -139,7 +145,7 @@ impl Tree {
         let foreign = if roots.iter().any(|&r| self.nodes[r].flags & FOREIGN != 0) { FOREIGN } else { 0 };
         let kind = roots.first().map_or(KIND_DIR, |&r| self.nodes[r].kind);
         let mut t = Tree { root_path: PathBuf::new(), names: vec![],
-            nodes: vec![Node { parent: 0, first: 1, count: roots.len() as u32, size, name: 0, name_len: 0, kind, flags: DIR | foreign }] };
+            nodes: vec![Node { parent: 0, first: 1, count: roots.len() as u32, size, name: 0, name_len: 0, kind, flags: DIR | foreign, days: 0 }] };
         let mut queue = std::collections::VecDeque::new();
         for &r in &roots {
             let full = self.path(r);
