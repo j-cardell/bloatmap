@@ -279,7 +279,7 @@ fn everyday_operations_on_this_drive() {
     step("move a folder to another drive, then undo (moves it back)", move_into(&bx, &other.join("m")).and_then(|(_, u)| undo2(u)));
     // Root on NFS is mapped to "nobody", and an SMB share mounted for a user shows every file as theirs:
     // either way there's no trash folder root controls, so refusing is right.
-    let squashed = rustix::process::geteuid().is_root() && rustix::fs::statfs(&dir).is_ok_and(|s| matches!(s.f_type as i64, 0x6969 | 0xFF53_4D42 | 0xFE53_4D42));
+    let squashed = rustix::process::geteuid().is_root() && rustix::fs::statfs(&dir).is_ok_and(|s| matches!(s.f_type, 0x6969 | 0xFF53_4D42 | 0xFE53_4D42));
     if squashed {
         let r = trash(&a); println!("    root on NFS, trash: {}", r.as_ref().map_or_else(|e| format!("refused ({})", e.msg), |_| "ok".into()));
         if let Ok((_, u)) = r { let _ = undo(u); }

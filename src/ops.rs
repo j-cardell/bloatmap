@@ -171,7 +171,7 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// FAT and exFAT don't store owners: everything belongs to whoever mounted the drive.
 const MSDOS: i64 = 0x4d44;
 const EXFAT: i64 = 0x2011_BAB0;
-fn fs_type(p: &Path) -> i64 { rustix::fs::statfs(p).map_or(0, |s| s.f_type as i64) }
+fn fs_type(p: &Path) -> i64 { rustix::fs::statfs(p).map_or(0, |s| s.f_type) }
 fn has_owners(p: &Path) -> bool { !matches!(fs_type(p), MSDOS | EXFAT) }
 
 const BTRFS: i64 = 0x9123_683E;

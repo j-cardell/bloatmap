@@ -90,7 +90,7 @@ fn check_one(a: &Path, rsnapshot: &[PathBuf], fstab: &[PathBuf]) -> Option<Found
 fn btrfs_snapshot(a: &Path, fstab: &[PathBuf]) -> Option<Found> {
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
     const BTRFS: i64 = 0x9123_683E;
-    if !rustix::fs::statfs(a).is_ok_and(|s| s.f_type as i64 == BTRFS) { return None; }
+    if !rustix::fs::statfs(a).is_ok_and(|s| s.f_type == BTRFS) { return None; }
     let st = statx(CWD, a, AtFlags::empty(), StatxFlags::INO | StatxFlags::MNT_ID).ok()?;
     if st.stx_ino != 256 { return None; } // subvolume roots are inode 256
     let fd = rustix::fs::open(a, rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty()).ok()?;

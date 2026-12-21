@@ -122,7 +122,7 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
             Err(f) => e.flags |= f,
         }
     }
-    out.entries.sort_unstable_by(|a, b| b.size.cmp(&a.size)); // sort here, in parallel, not in flatten
+    out.entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.size)); // sort here, in parallel, not in flatten
     out.size = out.entries.iter().map(|e| e.size).sum();
     out.nodes = out.entries.len() + out.entries.iter().filter_map(|e| e.sub.as_ref()).map(|d| d.nodes).sum::<usize>();
     out.flags = if out.entries.iter().any(|e| e.flags & FOREIGN != 0) { FOREIGN } else { 0 };
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(t.nodes[find("a/big.bin")].days, crate::tree::today());
         assert_eq!(scan_item(&dir.join("a/b/small.txt")).unwrap().nodes[0].days, 17_361);
         let total = t.nodes[0].size;
-        assert!(total >= (1 << 20) && total < (1 << 20) + 200_000, "hardlink counted once, symlink not followed: {total}");
+        assert!((1 << 20..(1 << 20) + 200_000).contains(&total), "hardlink counted once, symlink not followed: {total}");
         let a = t.children(0).find(|&i| t.name(i) == "a").unwrap();
         assert_eq!(t.nodes[a].size, t.children(a).map(|k| t.nodes[k].size).sum::<u64>());
         assert_eq!(t.path(a), dir.join("a"));

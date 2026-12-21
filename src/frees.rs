@@ -36,7 +36,7 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
     }).collect::<Option<_>>()?;
 
     let mut out = Frees::default();
-    let mut links: HashMap<(u32, u32, u64), (u32, u32, u64, u64, u64)> = HashMap::new(); // seen here, nlink, bytes, frees, shared
+    let mut links: HashMap<FileId, (u32, u32, u64, u64, u64)> = HashMap::new(); // seen here, nlink, bytes, frees, shared
     for (bytes, frees, shared, unchecked, link) in per {
         if unchecked { out.unchecked += bytes; continue; }
         match link {
@@ -50,8 +50,11 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
     Some(out)
 }
 
+/// Device (major, minor) and inode: the same for every hardlink of a file.
+type FileId = (u32, u32, u64);
+
 /// One file: (bytes on disk, freed, shared, unchecked, hardlink identity).
-fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<((u32, u32, u64), u32)>) {
+fn check(path: &std::path::Path) -> (u64, u64, u64, bool, Option<(FileId, u32)>) {
     let Ok(st) = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::INO | StatxFlags::BLOCKS) else {
         return (0, 0, 0, true, None);
     };

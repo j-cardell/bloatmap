@@ -1279,7 +1279,7 @@ impl App {
                 if resp.double_clicked() && !t.is_dir(i) { let _ = actions::open(&t.path(i)); }
             }
         });
-        if let Some(i) = toggle { if !self.expanded.remove(&i) { self.expanded.insert(i); } }
+        if let Some(i) = toggle && !self.expanded.remove(&i) { self.expanded.insert(i); }
         if let Some((i, range)) = pick {
             let at = |x: usize| order.iter().position(|&o| o == x);
             let anchor = self.sel_anchor.filter(|_| self.sel_version == self.tree_version); // indices from another view mean nothing
@@ -1288,7 +1288,7 @@ impl App {
                 _ => { self.toggle_select(i, None); self.sel_anchor = Some(i); }
             }
         }
-        if let Some(i) = go { if i != self.focus { self.expanded.insert(i); self.go_to(i); self.panel_focus = i; } }
+        if let Some(i) = go && i != self.focus { self.expanded.insert(i); self.go_to(i); self.panel_focus = i; }
     }
 
     fn toast(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), false)); }
@@ -1908,9 +1908,8 @@ impl eframe::App for App {
                 if resp.double_clicked() {
                     // Zoom one level below the current focus, toward the pointer.
                     let chain = t.chain(leaf);
-                    if let Some(&c) = chain.iter().skip_while(|&&c| c != self.focus).nth(1) {
-                        if t.nodes[c].count > 0 { self.zoom_to(c); }
-                    }
+                    if let Some(&c) = chain.iter().skip_while(|&&c| c != self.focus).nth(1)
+                        && t.nodes[c].count > 0 { self.zoom_to(c); }
                 }
             }
 
