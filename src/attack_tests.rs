@@ -139,7 +139,16 @@ fn swap_forever(dir: impl Fn() -> PathBuf + Send + 'static, a: &'static str, b: 
         while !s.load(Relaxed) {
             let d = dir();
             use rustix::fs::{renameat_with, RenameFlags, CWD};
-            if renameat_with(CWD, d.join(a), CWD, d.join(b), RenameFlags::EXCHANGE).is_ok() { n += 1; }
+            let (pa, pb, spare) = (d.join(a), d.join(b), d.join(format!("{a}-spare")));
+            match renameat_with(CWD, &pa, CWD, &pb, RenameFlags::EXCHANGE) {
+                Ok(()) => n += 1,
+                // NFS can't swap in one step: put b in a's place for a moment, then undo it.
+                Err(rustix::io::Errno::INVAL) if std::fs::rename(&pa, &spare).is_ok() => {
+                    if std::fs::rename(&pb, &pa).is_ok() { n += 1; std::thread::yield_now(); let _ = std::fs::rename(&pa, &pb); }
+                    let _ = std::fs::rename(&spare, &pa);
+                }
+                Err(_) => {}
+            }
         }
         n
     })))
