@@ -182,12 +182,13 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> op
          root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> Result<bool, ops::Fail>) -> Done {
     let mut all = ops::Change { removed: vec![], added: vec![] };
     let (mut undos, mut later, mut ok, mut warn) = (vec![], vec![], 0, None);
+    let mut begun = false; // an item left for root is already partly done
     let n = paths.len();
     let name = |p: &Path, e: ops::Fail| if n == 1 { e } else { ops::Fail { msg: format!("“{}”: {}", disp(p), e.msg), ..e } };
     for p in paths {
         match each(p) {
             Ok((c, u)) => { all.removed.extend(c.removed); all.added.extend(c.added); undos.extend(u); ok += 1; }
-            Err(e) if e.denied && !is_root && root.is_some() => later.push(root.as_ref().unwrap()(p.clone())),
+            Err(e) if e.denied && !is_root && root.is_some() => { begun |= e.partial; later.push(root.as_ref().unwrap()(p.clone())); }
             Err(e) => { warn = Some(name(p, e)); break; }
         }
     }
@@ -197,6 +198,7 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> op
             Ok(false) => warn = Some(ops::Fail { msg: "not authenticated".into(), partial: false, denied: false }),
             Err(e) => warn = Some(e),
         }
+        if begun && let Some(e) = &mut warn { e.partial = true; e.msg += ". Part of it was already done with your own permissions"; }
     }
     let undo = if undos.len() > 1 { Some(ops::Undo::Batch(undos)) } else { undos.pop() };
     match warn {
@@ -348,7 +350,7 @@ fn untilde(s: &str) -> PathBuf {
 /// Run a filesystem check off the window's thread and wait at most 300 ms. A network share that has
 /// gone away can block any call for minutes (forever on a hard mount): then this gives up with None
 /// and the stuck thread finishes whenever the share answers.
-fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static STUCK: AtomicUsize = AtomicUsize::new(0);
     // shortcut: one count for every share, so a dead one also stops checks elsewhere until it answers; fine for now.
@@ -433,7 +435,8 @@ impl App {
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
         let p = progress.clone();
-        std::thread::spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
+        // A deep folder tree recurses deep; the default 2 MiB stack would overflow (see main).
+        let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
         self.scan = Some(Scan { progress, rx, started: Instant::now(), target, prev_root: self.root.clone(), cancelled: None });
     }
 
@@ -456,13 +459,10 @@ impl App {
         }
     }
 
-    fn finish_scan(&mut self, result: std::io::Result<Tree>, started: Instant, target: Option<usize>) {
-        let t = match result {
-            Ok(t) => t,
-            Err(e) => { self.toast(format!("Scan failed: {e}")); return; }
-        };
+    fn finish_scan(&mut self, t: Tree, started: Instant, target: Option<usize>) {
         match target {
-            // `i` indexes `full` (callers map view indices to `full` first).
+            // `i` indexes `full` (callers map view indices to `full` first). It still does: operations, which
+            // move nodes around, and scans never run at the same time (`busy`).
             Some(i) => { Arc::make_mut(&mut self.full).splice(i, t); }
             None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); self.scanned_root(); }
         }
@@ -484,8 +484,8 @@ impl App {
 
     /// `show`, keeping `focus_path` (or the nearest folder above it that still exists) as the focus.
     fn show_at(&mut self, filter: Filter, focus_path: Option<PathBuf>) {
+        if self.full.nodes.is_empty() { return; } // nothing scanned yet (the first scan was cancelled): nothing to filter either
         self.filter = filter;
-        if self.full.nodes.is_empty() { return; } // nothing scanned yet (the first scan was cancelled)
         let base = if filter.colls == 0 { self.full.clone() } else {
             let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
                 .flat_map(|k| self.collections[k].roots.iter().copied()).collect();
@@ -688,6 +688,7 @@ impl App {
     }
 
     fn spawn_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>, f: impl FnOnce() -> Done + Send + 'static) {
+        if self.busy() { return self.toast("Not done: something else is still running".into()); } // a scan began while a dialog was open
         let (tx, rx) = channel();
         let root = self.full.root_path.clone();
         std::thread::spawn(move || {
@@ -1317,7 +1318,9 @@ impl App {
             let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
             self.request_layout(world, [0.0, 0.0, world[0], world[1]]);
             // Going somewhere means you want it as it is now, not as it was at the last scan.
-            self.start_scan(path, (i != 0).then_some(i));
+            if !self.busy() { self.start_scan(path, (i != 0).then_some(i)); }
+        } else if self.op.is_some() {
+            self.toast("That folder isn't scanned yet. Try again when the running operation is done.".into());
         } else if self.scan.is_none() {
             self.start_scan(path.clone(), None); // before changing root: Cancel goes back to it
             self.root = path;
@@ -1433,7 +1436,7 @@ impl App {
         if is_dir {
             ui.separator();
             // shortcut: rescan only from the full view; in a collection view indices don't map to `full`.
-            if ui.add_enabled(self.scan.is_none() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
+            if ui.add_enabled(!self.busy() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
                 self.start_scan(path.clone(), Some(i)); ui.close();
             }
             if ui.button("Zoom into folder").clicked() { self.zoom_to(i); ui.close(); }
@@ -1503,7 +1506,8 @@ impl eframe::App for App {
             match s.rx.try_recv() {
                 // Cancelled: what came back is half a scan, with unreached folders marked as skipped. Keep the old map.
                 Ok(_) if s.cancelled.is_some() => self.give_up_scan("Scan cancelled"),
-                Ok(r) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(r, st, tg); }
+                Ok(Ok(t)) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(t, st, tg); }
+                Ok(Err(e)) => self.give_up_scan(&format!("Scan failed: {e}")),
                 // Stuck inside one call to a share that's gone: stop waiting, the thread ends when it answers.
                 Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) =>
                     self.give_up_scan("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down."),
@@ -2002,6 +2006,10 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
     let (_, u, _) = batch(&p(&["a"]), false, each, None, yes).unwrap();
     assert!(matches!(u, Some(ops::Undo::MoveBack { .. })), "one item: a plain undo, not a batch of one");
     assert!(batch(&p(&["r1"]), true, each, root(), yes).is_err(), "already root: no second password");
+    // A delete your permissions stopped halfway, then no password: what's gone is gone, so the map must be refreshed.
+    let half = |_: &Path| Err(ops::Fail { msg: "permission".into(), partial: true, denied: true });
+    let (_, _, warn) = batch(&p(&["r1"]), false, half, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    assert!(warn.unwrap().partial);
 }
 
 #[test]
