@@ -469,11 +469,20 @@ fn batches_stop_at_a_backup() {
 
     // Trash several, then one Ctrl+Z puts them all back.
     let list = [mk("t1"), mk("t2"), mk("t3")];
-    let (_, u, warn) = crate::app::batch(&list, false, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")).unwrap();
-    assert!(warn.is_none() && list.iter().all(|p| !p.exists()));
-    undo(u.expect("batch undo")).map_err(|e| e.msg).unwrap();
-    assert!(list.iter().all(|p| p.exists()), "undo didn't bring every item back");
-    println!("    trash 3 and undo once: all back");
+    match crate::app::batch(&list, false, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")) {
+        // An SMB share mounted for a user shows every file as theirs, so root has no trash it controls there.
+        Err(e) if e.msg.contains("only you control") => {
+            assert!(list.iter().all(|p| p.exists()), "trash was refused but something moved");
+            println!("    trash 3: refused, nothing moved ({})", e.msg);
+        }
+        r => {
+            let (_, u, warn) = r.unwrap();
+            assert!(warn.is_none() && list.iter().all(|p| !p.exists()));
+            undo(u.expect("batch undo")).map_err(|e| e.msg).unwrap();
+            assert!(list.iter().all(|p| p.exists()), "undo didn't bring every item back");
+            println!("    trash 3 and undo once: all back");
+        }
+    }
 
     // Moving several into a backup is refused on the first one; nothing moves.
     let list = [mk("m1"), mk("m2")];

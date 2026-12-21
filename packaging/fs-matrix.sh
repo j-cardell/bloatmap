@@ -2,8 +2,8 @@
 # Runs the file operation tests on real filesystems inside a throwaway Fedora VM (KVM + qemu), where
 # we're real root and can format and mount them: ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS (v4.2 and v3)
 # and SMB. The network shares are served by the VM to itself over 127.0.0.1, so nothing leaves it.
-# Everyday operations run on each one as root and as a normal user; the attack suite runs on the
-# POSIX ones. Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
+# Everyday operations run on each one as root and as a normal user, and so does the attack suite
+# (on FAT, exFAT and SMB, minus the attacks that need symlinks or a setuid bit). Needs qemu-system-x86_64, /dev/kvm and xorriso. The base image is kept in vm/ (gitignored).
 #   packaging/fs-matrix.sh
 set -euo pipefail
 # Everything the VM needs (plus kernel-modules-extra for its kernel). Changing this list rebuilds vm/fedora45-tools-*.qcow2.
@@ -17,8 +17,10 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
     # Client and server are the same machine here, so recent kernels skip the network for file data
     # (NFS LOCALIO). A NAS never gets that shortcut: turn it off so data really goes over the wire.
     modprobe nfs; echo N > /sys/module/nfs/parameters/localio_enabled 2>/dev/null || true
-    mkdir -p /srv/nfs && chmod 1777 /srv/nfs
-    echo "/srv/nfs 127.0.0.1(rw,sync,root_squash,no_subtree_check,fsid=1)" > /etc/exports
+    mkdir -p /srv/nfs /srv/nfsa && chmod 1777 /srv/nfs
+    # The attacks lay root-owned traps, so their export keeps root as root (a squashed one just refuses them).
+    printf '%s\n' "/srv/nfs 127.0.0.1(rw,sync,root_squash,no_subtree_check,fsid=1)" \
+        "/srv/nfsa 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=2)" > /etc/exports
     # nfsdctl in recent nfs-utils can leave the server half started; bring it up the classic way.
     systemctl start nfs-server 2>/dev/null; rpc.nfsd 0; systemctl start rpcbind nfs-mountd; exportfs -ra; rpc.nfsd 8 2>/dev/null
     # SMB: a share with its own account, mounted like a desktop mounts one (files show as the user's).
@@ -117,14 +119,26 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         if [ -n "${FLAKY:-}" ] && [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then outage $fs hard; outage $fs soft; fi
         umount $m
     done
-    for fs in $FS; do # the attack suite
-        case $fs in ext4|xfs|btrfs|f2fs) ;; *) continue ;; esac # with /data on a real filesystem
-        truncate -s 512M /var/tmp/a-$fs.img; mkfs $fs /var/tmp/a-$fs.img
+    for fs in $FS; do # the attack suite, with /data on this filesystem or share
+        no_links=
+        case $fs in
+            nfs|nfs3) mkdir -p /srv/nfsa/$fs; v=4.2; [ $fs = nfs3 ] && v=3
+                      data="mount -t nfs -o vers=$v 127.0.0.1:/srv/nfsa/$fs /data" ;;
+            smb) mkdir -p /srv/smb/attack && chmod 1777 /srv/smb/attack; no_links=1
+                 data="mount -t cifs -o username=smbu,password=smbtest1,uid=$a,gid=$a //127.0.0.1/t/attack /data" ;;
+            *) truncate -s 512M /var/tmp/a-$fs.img; mkfs $fs /var/tmp/a-$fs.img
+               case $fs in # mounted like a desktop mounts a stick, as for the everyday tests
+                   vfat) no_links=1; data="mount -t vfat -o loop,uid=$a,gid=$a,shortname=mixed,utf8=1,showexec,flush /var/tmp/a-$fs.img /data" ;;
+                   exfat) no_links=1; data="mount -t exfat -o loop,uid=$a,gid=$a,iocharset=utf8 /var/tmp/a-$fs.img /data" ;;
+                   ntfs3) data="mount -t ntfs3 -o loop,uid=$a,gid=$a,iocharset=utf8 /var/tmp/a-$fs.img /data" ;;
+                   *) data="mount -o loop /var/tmp/a-$fs.img /data" ;;
+               esac ;;
+        esac
         echo "== attacks on $fs"
-        if DATA_IMG=/var/tmp/a-$fs.img unshare -m --propagation private bash /attack.sh inside > /tmp/a-$fs.log 2>&1; then
-            echo "  ok      $(tail -1 /tmp/a-$fs.log)"
+        if DATA_MOUNT=$data NO_SYMLINKS=$no_links unshare -m --propagation private bash /attack.sh inside > /tmp/a-$fs.log 2>&1; then
+            echo "  ok      $(tail -1 /tmp/a-$fs.log)"; grep '^SKIPPED' /tmp/a-$fs.log | sed 's/^/          /' || true
         else
-            echo "  BROKEN  $(tail -1 /tmp/a-$fs.log)"; grep -A8 BROKEN /tmp/a-$fs.log | sed 's/^ */            /'; fails=$((fails+1))
+            echo "  BROKEN  $(tail -1 /tmp/a-$fs.log)"; { grep -A8 BROKEN /tmp/a-$fs.log || true; } | sed 's/^ */            /'; fails=$((fails+1))
         fi
     done
     echo "$fails broken"
