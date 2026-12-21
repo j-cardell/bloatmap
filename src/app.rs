@@ -484,6 +484,7 @@ impl App {
     /// `show`, keeping `focus_path` (or the nearest folder above it that still exists) as the focus.
     fn show_at(&mut self, filter: Filter, focus_path: Option<PathBuf>) {
         self.filter = filter;
+        if self.full.nodes.is_empty() { return; } // nothing scanned yet (the first scan was cancelled)
         let base = if filter.colls == 0 { self.full.clone() } else {
             let mut roots: Vec<usize> = (0..self.collections.len()).filter(|&k| filter.colls & 1 << k != 0)
                 .flat_map(|k| self.collections[k].roots.iter().copied()).collect();
