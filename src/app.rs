@@ -18,10 +18,43 @@ const ANIM: f32 = 0.15;
 /// What's on screen. Selected collections are OR'd, selected file types are OR'd, and the two are AND'd:
 /// "Images in Games", "Images + Video in Games + Caches". An empty set means no restriction.
 #[derive(Clone, Copy, PartialEq, Default)]
-struct Filter { colls: u32, kinds: u32 }
+struct Filter { colls: u32, kinds: u32, age: u8 } // age: 0 = any, else 1 + an index into AGES
+
+/// "Not changed in": by last modified time, since many systems (btrfs with noatime) never record opens.
+const AGES: [(&str, u16); 4] = [("6 months", 183), ("1 year", 365), ("2 years", 730), ("5 years", 1826)];
 
 impl Filter {
-    fn is_all(self) -> bool { self.colls == 0 && self.kinds == 0 }
+    fn is_all(self) -> bool { self.colls == 0 && self.kinds == 0 && self.age == 0 }
+    /// Whether a file passes the type and age parts (collections pick the subtree instead).
+    fn keeps(self, n: &Node, today: u16) -> bool {
+        (self.kinds == 0 || self.kinds & 1 << n.kind != 0) && (self.age == 0 || n.days <= today.saturating_sub(AGES[self.age as usize - 1].1))
+    }
+}
+
+/// Bytes not changed in each of AGES, over files of the filter's types (any age), reachable from the root.
+fn age_totals(t: &Tree, f: Filter, today: u16) -> [u64; AGES.len()] {
+    let mut out = [0; AGES.len()];
+    let f = Filter { age: 0, ..f };
+    let mut stack = vec![0usize];
+    while let Some(i) = stack.pop() {
+        let n = &t.nodes[i];
+        if n.flags & DIR == 0 && f.keeps(n, today) {
+            for (k, a) in AGES.iter().enumerate() { if n.days <= today.saturating_sub(a.1) { out[k] += n.size; } }
+        }
+        if n.flags & SKIPPED == 0 { stack.extend(t.children(i)); }
+    }
+    out
+}
+
+/// "3 years ago", for a file's last change.
+fn ago(days: u16, today: u16) -> String {
+    match today.saturating_sub(days) {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        d @ 2..=60 => format!("{d} days ago"),
+        d @ 61..=729 => format!("{} months ago", d / 30),
+        d => format!("{} years ago", d / 365),
+    }
 }
 
 /// Bytes per file type over the files reachable from the root.
@@ -65,6 +98,7 @@ pub struct App {
     filter: Filter,
     full_kinds: [u64; KINDS.len()], // file-type totals of the whole scan
     view_kinds: [u64; KINDS.len()], // file-type totals inside the selected collections (the clickable list)
+    view_ages: [u64; AGES.len()], // bytes not changed in each of AGES, of the selected types, in the selected collections
     tree_version: u64,
     scan_secs: f32,
     // Layout lives on a worker thread; the UI only ever reads finished results.
@@ -371,7 +405,7 @@ impl App {
         crate::render::init(cc.wgpu_render_state.as_ref().expect("wgpu backend"));
         let (layout_tx, layout_rx) = channel();
         let mut app = App {
-            root: root.clone(), scan: None, full: Arc::default(), tree: Arc::default(), collections: vec![], filter: Filter::default(), full_kinds: [0; KINDS.len()], view_kinds: [0; KINDS.len()], tree_version: 0, scan_secs: 0.0,
+            root: root.clone(), scan: None, full: Arc::default(), tree: Arc::default(), collections: vec![], filter: Filter::default(), full_kinds: [0; KINDS.len()], view_kinds: [0; KINDS.len()], view_ages: [0; AGES.len()], tree_version: 0, scan_secs: 0.0,
             layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
@@ -453,7 +487,9 @@ impl App {
             Arc::new(self.full.subset(&roots)) // ~35 ms for all games
         };
         self.view_kinds = if filter.colls == 0 { self.full_kinds } else { kind_totals(&base) };
-        self.tree = if filter.kinds == 0 { base } else { Arc::new(base.filtered(|n| filter.kinds & 1 << n.kind != 0)) }; // ~25 ms
+        let today = crate::tree::today();
+        self.view_ages = age_totals(&base, filter, today);
+        self.tree = if filter.kinds == 0 && filter.age == 0 { base } else { Arc::new(base.filtered(|n| filter.keeps(n, today))) }; // ~25 ms
         self.tree_version += 1;
         self.pending_zoom = None;
         self.expanded.clear();
@@ -562,7 +598,7 @@ impl App {
                 let trash = self.collections.iter().position(|c| c.name == "Trash" && c.size > 0);
                 if ui.add_enabled(trash.is_some(), egui::Button::new("Show the trash")).on_disabled_hover_text("Nothing in the trash here").clicked() {
                     self.focus = 0;
-                    self.show(Filter { colls: 1 << trash.unwrap(), kinds: 0 });
+                    self.show(Filter { colls: 1 << trash.unwrap(), ..Filter::default() });
                     ui.close();
                 }
             });
@@ -1303,15 +1339,21 @@ impl App {
         v
     }
 
-    /// "Images + Video in Games + Caches", and the color of its first part.
-    fn filter_label(&self) -> (String, u32) {
+    /// "Images + Video in Games + Caches", and the color of its first part. `place`: name the scanned
+    /// folder when no collection is picked, so it reads "files in ~/Downloads not changed in 1 year".
+    fn filter_label(&self, place: bool) -> (String, u32) {
         let f = self.filter;
         let kinds: Vec<usize> = (0..KINDS.len()).filter(|&k| f.kinds & 1 << k != 0).collect();
         let colls: Vec<usize> = (0..self.collections.len()).filter(|&k| f.colls & 1 << k != 0).collect();
         let join = |v: Vec<&str>| v.join(" + ");
         let k = join(kinds.iter().map(|&k| KINDS[k].0).collect());
-        let c = join(colls.iter().map(|&k| self.collections[k].name).collect());
-        let label = match (k.is_empty(), c.is_empty()) { (false, false) => format!("{k} in {c}"), (true, _) => c, (_, true) => k };
+        let mut c = join(colls.iter().map(|&k| self.collections[k].name).collect());
+        if c.is_empty() && place { c = self.full_rel_root(); }
+        let mut label = match (k.is_empty(), c.is_empty()) { (false, false) => format!("{k} in {c}"), (true, _) => c, (_, true) => k };
+        if f.age > 0 {
+            let age = format!("not changed in {}", AGES[f.age as usize - 1].0);
+            label = if label.is_empty() { format!("files {age}") } else if f.kinds == 0 { format!("files in {label} {age}") } else { format!("{label}, {age}") };
+        }
         let col = kinds.first().map(|&k| KINDS[k].1).or(colls.first().map(|&k| self.collections[k].color)).unwrap_or(0x8892A6);
         (label, col)
     }
@@ -1327,8 +1369,7 @@ impl App {
 
     fn rel_path(&self, i: usize) -> String {
         if i == 0 && !self.filter.is_all() {
-            let (label, _) = self.filter_label();
-            return if self.filter.colls == 0 { format!("{label} in {}", self.full_rel_root()) } else { label };
+            return self.filter_label(true).0;
         }
         let p = self.tree.path(i);
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1554,7 +1595,7 @@ impl eframe::App for App {
                 if self.is_root { ui.label(egui::RichText::new("ROOT").strong().color(Color32::WHITE)); ui.separator(); }
                 if unlocked.is_some() { ui.label(egui::RichText::new("BACKUP UNLOCKED").strong().color(Color32::WHITE)); ui.separator(); }
                 // While filtered, say so loudly, with a one-click way back.
-                let active = (!self.filter.is_all()).then(|| self.filter_label());
+                let active = (!self.filter.is_all()).then(|| self.filter_label(false));
                 if let Some((name, col)) = active {
                     let total = self.full.nodes.first().map_or(0, |n| n.size);
                     egui::Frame::NONE.fill(color(col).gamma_multiply(0.3)).stroke(egui::Stroke::new(1.0, color(col)))
@@ -1590,7 +1631,7 @@ impl eframe::App for App {
                 ui.add_space(6.0);
             }
             let files = self.file_count; // counted once per view change, never per frame
-            ui.label(egui::RichText::new(format!("{} · {files} files · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), self.scan_secs)).weak());
+            ui.label(egui::RichText::new(format!("{} · {files} file{} · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), if files == 1 { "" } else { "s" }, self.scan_secs)).weak());
             let [snap, other, unread] = self.skipped;
             if snap + other + unread > 0 {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
@@ -1670,6 +1711,23 @@ impl eframe::App for App {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
                 ui.painter().rect_filled(r, 1.5, ui.visuals().widgets.inactive.weak_bg_fill);
                 ui.painter().rect_filled(Rect::from_min_size(r.min, egui::vec2(r.width() * frac, 3.0)), 1.5, color(KINDS[k].1));
+            }
+            ui.separator();
+            // Old files of the types above, in the collections above; one at a time, click again to turn off.
+            ui.label(egui::RichText::new("NOT CHANGED IN").weak().size(11.0));
+            let f = self.filter;
+            let total: u64 = (0..KINDS.len()).filter(|&k| f.kinds == 0 || f.kinds & 1 << k != 0).map(|k| self.view_kinds[k]).sum::<u64>().max(1);
+            for (k, (name, _)) in AGES.iter().enumerate() {
+                let on = self.filter.age as usize == k + 1;
+                let frac = self.view_ages[k] as f32 / total as f32;
+                let clicked = row_frame(on, 0x8892A6).show(ui, |ui| ui.horizontal(|ui| {
+                    let b = ui.add(egui::Button::selectable(on, *name).frame_when_inactive(false));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{} · {:.1}%", human(self.view_ages[k]), frac * 100.0)).weak());
+                    });
+                    b.clicked()
+                }).inner).inner;
+                if clicked { pick = Some(Filter { age: if on { 0 } else { k as u8 + 1 }, ..self.filter }); }
             }
             if let Some(k) = pick { self.focus = 0; self.show(k); }
             ui.separator();
@@ -1825,6 +1883,7 @@ impl eframe::App for App {
                 let mut card = format!("{}\n{}  ·  {}\n{:.1}% of folder  ·  {:.2}% of total", self.rel_path(leaf), human(n.size),
                     if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
                     100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
+                if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
                 if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
                 match self.backup(&t.path(leaf)) {
                     Some(f) if f.tier == Tier::Hint => card += "\nMight be a backup, going by its name",
@@ -1964,4 +2023,23 @@ fn goto_suggests_matching_subfolders() {
     assert_eq!(untilde("~/Downloads"), PathBuf::from(&home).join("Downloads"));
     assert_eq!(tilde(&PathBuf::from(&home).join("a b")), "~/a b");
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn age_filter() {
+    let today = 20_000;
+    let file = |kind, days| Node { parent: 0, first: 0, count: 0, size: 10, name: 0, name_len: 0, kind, flags: 0, days };
+    let year = Filter { age: 2, ..Filter::default() };
+    assert!(year.keeps(&file(0, today - 365), today) && !year.keeps(&file(0, today - 364), today), "a year to the day counts");
+    let old_video = Filter { kinds: 1, ..year };
+    assert!(old_video.keeps(&file(0, 0), today) && !old_video.keeps(&file(1, 0), today), "types still apply");
+    assert!(Filter::default().keeps(&file(3, today), today));
+    assert!(!year.is_all());
+    assert_eq!((ago(today, today), ago(today - 45, today), ago(today - 400, today), ago(today - 800, today)),
+        ("today".into(), "45 days ago".into(), "13 months ago".into(), "2 years ago".into()));
+    // Root folder with three files: changed today, 400 days ago, 2000 days ago.
+    let mut t = Tree { nodes: vec![Node { first: 1, count: 3, flags: DIR, ..file(KIND_DIR, 0) }], ..Tree::default() };
+    t.nodes.extend([file(0, today), file(0, today - 400), file(1, today - 2000)]);
+    assert_eq!(age_totals(&t, Filter::default(), today), [20, 20, 10, 10]);
+    assert_eq!(age_totals(&t, Filter { kinds: 1, age: 4, ..Filter::default() }, today), [10, 10, 0, 0], "of the chosen types, at every age");
 }

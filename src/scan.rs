@@ -31,6 +31,7 @@ struct Entry {
     size: u64,
     kind: u8,
     flags: u8,
+    days: u16,
     dev: (u32, u32),
     sub: Option<Box<DirOut>>,
 }
@@ -45,7 +46,7 @@ struct DirOut {
 }
 
 const MASK: StatxFlags = StatxFlags::TYPE.union(StatxFlags::UID).union(StatxFlags::INO).union(StatxFlags::NLINK)
-    .union(StatxFlags::BLOCKS).union(StatxFlags::MNT_ID);
+    .union(StatxFlags::BLOCKS).union(StatxFlags::MNT_ID).union(StatxFlags::MTIME);
 
 thread_local! {
     static BUF: RefCell<Vec<MaybeUninit<u8>>> = RefCell::new(vec![MaybeUninit::uninit(); 64 * 1024]);
@@ -96,7 +97,7 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
             }
             out.entries.push(Entry {
                 name: out.names.len() as u32, name_len: name.len() as u32, size,
-                kind: if is_dir { KIND_DIR } else { kind_of(name) }, flags, dev: edev, sub: None,
+                kind: if is_dir { KIND_DIR } else { kind_of(name) }, flags, days: if is_dir { 0 } else { crate::tree::days(st.stx_mtime.tv_sec) }, dev: edev, sub: None,
             });
             out.names.extend_from_slice(name);
         }
@@ -147,7 +148,7 @@ pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
     if md.is_dir() { return scan(path, &Progress::default()); }
     let name = path.file_name().map_or(&[][..], |n| n.as_bytes());
     let flags = if md.uid() != rustix::process::geteuid().as_raw() { FOREIGN } else { 0 };
-    let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: crate::tree::kind_of(name), flags };
+    let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: crate::tree::kind_of(name), flags, days: crate::tree::days(md.mtime()) };
     Ok(Tree { root_path: path.to_path_buf(), nodes: vec![node], names: vec![] })
 }
 
@@ -155,7 +156,7 @@ pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
 fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
     let mut t = Tree { root_path: root.to_path_buf(), nodes: Vec::with_capacity(out.nodes + 1), names: Vec::new() };
     let mut done = Vec::new(); // free the per-folder buffers on another thread, not here
-    t.nodes.push(Node { parent: 0, first: 0, count: 0, size: out.size, name: 0, name_len: 0, kind: KIND_DIR, flags: root_flags });
+    t.nodes.push(Node { parent: 0, first: 0, count: 0, size: out.size, name: 0, name_len: 0, kind: KIND_DIR, flags: root_flags, days: 0 });
     let mut queue = VecDeque::from([(0usize, out)]);
     while let Some((idx, mut d)) = queue.pop_front() {
         t.nodes[idx].first = t.nodes.len() as u32;
@@ -163,7 +164,7 @@ fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
         for e in d.entries.iter_mut() {
             let at = t.nodes.len();
             t.nodes.push(Node { parent: idx as u32, first: 0, count: 0, size: e.size, name: t.names.len() as u32,
-                name_len: e.name_len, kind: e.kind, flags: e.flags });
+                name_len: e.name_len, kind: e.kind, flags: e.flags, days: e.days });
             t.names.extend_from_slice(&d.names[e.name as usize..(e.name + e.name_len) as usize]);
             if let Some(sub) = e.sub.take() { queue.push_back((at, *sub)); }
         }
@@ -192,8 +193,14 @@ mod tests {
         fs::write(dir.join("a/b/small.txt"), vec![1u8; 10_000]).unwrap();
         fs::hard_link(dir.join("a/big.bin"), dir.join("link.bin")).unwrap();
         std::os::unix::fs::symlink("/usr", dir.join("sym")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        fs::File::options().write(true).open(dir.join("a/b/small.txt")).unwrap().set_modified(old).unwrap();
 
         let t = scan(&dir, &Progress::default()).unwrap();
+        let find = |p: &str| t.children(0).chain((1..t.nodes.len()).flat_map(|i| t.children(i))).find(|&i| t.path(i) == dir.join(p)).unwrap();
+        assert_eq!(t.nodes[find("a/b/small.txt")].days, 17_361, "last modified day, 14 Jul 2017");
+        assert_eq!(t.nodes[find("a/big.bin")].days, crate::tree::today());
+        assert_eq!(scan_item(&dir.join("a/b/small.txt")).unwrap().nodes[0].days, 17_361);
         let total = t.nodes[0].size;
         assert!(total >= (1 << 20) && total < (1 << 20) + 200_000, "hardlink counted once, symlink not followed: {total}");
         let a = t.children(0).find(|&i| t.name(i) == "a").unwrap();
