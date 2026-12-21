@@ -43,7 +43,7 @@ It's Linux only. It uses Linux specific calls for scanning and the btrfs/XFS fea
 
 ## Install
 
-Download the [latest release](https://github.com/j-cardell/bloatmap/releases/latest). There are builds for x86_64 and ARM (aarch64), each as an AppImage and as a plain tarball. Both work on any glibc distro from about 2018 on: Ubuntu 18.10+, Debian 10+, RHEL/Alma/Rocky 8+, and current Fedora, openSUSE, Arch, Mint and so on.
+Download the [latest release](https://github.com/j-cardell/bloatmap/releases/latest). It's for x86_64, as an AppImage and as a plain tarball. (On ARM, `packaging/build.sh` should build the same files, but that's untested: nobody working on this has the hardware.) Both work on any glibc distro from about 2018 on: Ubuntu 18.10+, Debian 10+, RHEL/Alma/Rocky 8+, and current Fedora, openSUSE, Arch, Mint and so on.
 
 **AppImage**, one file, nothing to install:
 
