@@ -106,7 +106,7 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
     ctx.progress.bytes.fetch_add(bytes, Relaxed);
 
     let results: Vec<_> = pending.into_par_iter().map(|(k, subvol)| {
-        if ctx.progress.cancel.load(Relaxed) { return (k, Err(SKIPPED)); }
+        if ctx.progress.cancel.load(Relaxed) { return (k, Err(SKIPPED)); } // finishes fast; the app drops the result
         let e = &out.entries[k];
         let name = &out.names[e.name as usize..(e.name + e.name_len) as usize];
         match open_dir(fd, name) {
