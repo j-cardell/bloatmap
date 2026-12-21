@@ -1,4 +1,5 @@
-//! Safe, read-only actions: open, reveal in the file manager, terminal here. Nothing here changes files.
+//! Handing things to the desktop (open, reveal in the file manager, terminal here) and running bloatmap
+//! as root through pkexec: a whole root instance, or file operations after one password.
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -113,12 +114,8 @@ fn uri_escapes_spaces_and_unicode() {
     assert_eq!(file_uri(Path::new("/home/a b/ü#.txt")), "file:///home/a%20b/%C3%BC%23.txt");
 }
 
-/// Start a second bloatmap as root on `path` through pkexec (the desktop's password dialog).
-/// pkexec clears the environment, so pass what a Wayland app needs to reach this session.
-/// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
-/// Run one file operation as root, after pkexec asks for a password (every time: pkexec doesn't
-/// remember it). Ok(false) if the password dialog was dismissed.
-/// One password for all of `ops`, run in order. Ok(false): the password dialog was dismissed.
+/// Run file operations as root, in order, after one password (pkexec asks every time: it doesn't
+/// remember). Ok(false): the password dialog was dismissed.
 pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
     let fail = |msg: String, partial| crate::ops::Fail { msg, partial, denied: false };
     let mut c = Command::new("pkexec");
@@ -136,6 +133,9 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
     }
 }
 
+/// Start a second bloatmap as root on `path` through pkexec (the desktop's password dialog).
+/// pkexec clears the environment, so pass what a Wayland app needs to reach this session.
+/// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
 pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
     // From an AppImage, run the .AppImage file itself: its private mount is unreadable to root.
     let (exe, appimage) = match APPIMAGE.get() {

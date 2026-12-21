@@ -126,7 +126,7 @@ pub struct App {
     view: [f32; 4],
     anim: Option<([f32; 4], [f32; 4], Instant)>,
     menu_target: Option<(usize, u64)>, // node and the tree_version it belongs to: an index from another view is meaningless
-    toast: Option<(String, Instant, bool)>,
+    toast: Option<(String, Instant, bool)>, // message, when it appeared, whether it's good news
     frees: Vec<FreesCheck>,
     dupes: Option<Dupes>,
     theme: crate::theme::Theme,
@@ -135,7 +135,7 @@ pub struct App {
     expanded: std::collections::HashSet<usize>, // folders open in the Folders panel (indices of `tree`)
     panel_focus: usize,                   // focus the Folders panel last synced to
     goto: String,                         // the Go to folder box
-    goto_list: (String, Vec<String>),     // suggestions for the text they were computed from // the menu's item and its folder; cancelled when the menu closes // message, when, is it good news
+    goto_list: (String, Vec<String>),     // suggestions for the text they were computed from
     kind_totals: [u64; KINDS.len()],
     skipped: [usize; 3],
     file_count: usize,
@@ -330,6 +330,7 @@ fn folder_rows_with_more_than_200_items() {
     std::fs::remove_dir_all(&t).unwrap();
 }
 
+/// `p` with the home folder shown as "~".
 fn tilde(p: &Path) -> String {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap().display()).trim_end_matches('/').to_string(),
@@ -505,7 +506,7 @@ impl App {
         self.expanded.clear();
         self.panel_focus = usize::MAX;
         self.menu_target = None; // indices from the previous tree mean nothing in this one
-        self.focus = focus_path.and_then(|p| p.ancestors().find_map(|a| self.find(a))).unwrap_or(0);
+        self.focus = focus_path.and_then(|p| p.ancestors().find_map(|a| self.tree.find(a))).unwrap_or(0);
         self.anim = None;
         // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
         self.kind_totals = [0; KINDS.len()];
@@ -525,21 +526,6 @@ impl App {
         }
         let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
         self.request_layout(world, [0.0, 0.0, world[0], world[1]]);
-    }
-
-    /// Node at `path`, walking names down from the root.
-    fn find(&self, path: &Path) -> Option<usize> {
-        if self.filter.colls != 0 {
-            let top = self.tree.children(0).find(|&k| path.starts_with(self.tree.path(k)))?;
-            let rel = path.strip_prefix(self.tree.path(top)).ok()?;
-            let mut i = top;
-            for c in rel.components() {
-                let name = std::os::unix::ffi::OsStrExt::as_bytes(c.as_os_str());
-                i = self.tree.children(i).find(|&k| self.tree.name_bytes(k) == name)?;
-            }
-            return Some(i);
-        }
-        self.tree.find(path)
     }
 
     fn request_layout(&mut self, world: [f32; 2], view: [f32; 4]) {
@@ -1157,8 +1143,7 @@ impl App {
                     });
                     for copy in &g.copies {
                         for (n, p) in copy.iter().enumerate() {
-                            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                            let shown = p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |r| format!("~/{}", r.display()));
+                            let shown = tilde(p);
                             let text = if n == 0 { shown } else { format!("    ↳ {shown}  (already shares blocks)") };
                             if ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).truncate().sense(egui::Sense::click()))
                                 .on_hover_text("Show in file manager").clicked() { reveal = Some(p.clone()); }
@@ -1364,7 +1349,7 @@ impl App {
         let join = |v: Vec<&str>| v.join(" + ");
         let k = join(kinds.iter().map(|&k| KINDS[k].0).collect());
         let mut c = join(colls.iter().map(|&k| self.collections[k].name).collect());
-        if c.is_empty() && place { c = self.full_rel_root(); }
+        if c.is_empty() && place { c = tilde(&self.full.root_path); }
         let mut label = match (k.is_empty(), c.is_empty()) { (false, false) => format!("{k} in {c}"), (true, _) => c, (_, true) => k };
         if f.age > 0 {
             let age = format!("not changed in {}", AGES[f.age as usize - 1].0);
@@ -1374,29 +1359,15 @@ impl App {
         (label, col)
     }
 
-    fn full_rel_root(&self) -> String {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        match home.as_deref().and_then(|h| self.full.root_path.strip_prefix(h).ok()) {
-            Some(r) if r.as_os_str().is_empty() => "~".into(),
-            Some(r) => format!("~/{}", r.display()),
-            None => self.full.root_path.display().to_string(),
-        }
-    }
 
     fn rel_path(&self, i: usize) -> String {
         if i == 0 && !self.filter.is_all() {
             return self.filter_label(true).0;
         }
-        let p = self.tree.path(i);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        match home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
-            Some(r) if r.as_os_str().is_empty() => "~".into(),
-            Some(r) => format!("~/{}", r.display()),
-            None => p.display().to_string(),
-        }
+        tilde(&self.tree.path(i))
     }
 
-    /// The right-click actions for one node. Read-only for now: nothing here modifies files.
+    /// The right-click actions for one node.
     fn actions_menu(&mut self, ui: &mut egui::Ui, i: usize, keys: bool) {
         let path = self.tree.path(i);
         let is_dir = self.tree.is_dir(i);
@@ -1569,7 +1540,7 @@ impl eframe::App for App {
             if k >= 1.0 { self.anim = None } else { ctx.request_repaint() }
         }
 
-        // Breadcrumbs: click any folder on the way back up.
+        // The root instance from "Rescan as root" runs on its own: only a failed start is reported here.
         if let Some(rx) = &self.relaunch {
             match rx.try_recv() {
                 Ok(Ok(true)) => self.relaunch = None,
@@ -1633,7 +1604,7 @@ impl eframe::App for App {
                         }));
                     ui.separator();
                 }
-                if ready {
+                if ready { // breadcrumbs: click any folder on the way back up
                     let chain = self.tree.chain(self.focus);
                     for (k, &i) in chain.iter().enumerate() {
                         if k > 0 { ui.label(egui::RichText::new("›").weak()); }
@@ -2031,6 +2002,13 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
     let (_, u, _) = batch(&p(&["a"]), false, each, None, yes).unwrap();
     assert!(matches!(u, Some(ops::Undo::MoveBack { .. })), "one item: a plain undo, not a batch of one");
     assert!(batch(&p(&["r1"]), true, each, root(), yes).is_err(), "already root: no second password");
+}
+
+#[test]
+fn home_shows_as_tilde() {
+    let h = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!((tilde(&h), tilde(&h.join("a/b")), tilde(Path::new("/elsewhere/x"))), ("~".into(), "~/a/b".into(), "/elsewhere/x".into()));
+    assert_eq!(untilde(&tilde(&h.join("a b"))), h.join("a b"));
 }
 
 #[test]

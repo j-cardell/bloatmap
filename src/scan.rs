@@ -171,11 +171,7 @@ fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
         done.push(d);
     }
     std::thread::spawn(move || drop(done));
-    // A folder takes the color of its largest child (children come after parents, so walk backwards).
-    for i in (0..t.nodes.len()).rev() {
-        let n = &t.nodes[i];
-        if n.count > 0 && n.flags & SKIPPED == 0 { t.nodes[i].kind = t.nodes[n.first as usize].kind; }
-    }
+    t.color_folders();
     t
 }
 

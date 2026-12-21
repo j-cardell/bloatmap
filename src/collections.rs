@@ -181,11 +181,7 @@ pub fn retype(t: &mut Tree, cols: &[Collection]) {
         }
         stack.extend(t.children(i).filter(|&c| t.is_dir(c)));
     }
-    // A folder takes the color of its largest child; children come after parents in the arena.
-    for i in (0..t.nodes.len()).rev() {
-        let n = &t.nodes[i];
-        if n.count > 0 && n.flags & SKIPPED == 0 { t.nodes[i].kind = t.nodes[n.first as usize].kind; }
-    }
+    t.color_folders();
 }
 
 #[cfg(test)]
