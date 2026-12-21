@@ -116,11 +116,12 @@ const BCACHEFS: i64 = 0xca45_1a4e;
 const EXT4: i64 = 0xEF53; // ext2/3/4 share it
 
 /// Say before copying, not after an hour, when it can't work: FAT (most USB sticks) can't hold a file of
-/// 4 GiB or more, and a copy to another drive needs that much free space there. Hardlinked files are
-/// counted once per name, because the copy makes each one a separate file.
+/// 4 GiB or more, FAT, exFAT and most SMB shares can't hold symlinks, and a copy to another drive needs
+/// that much free space there. Hardlinked files are counted once per name, because the copy makes each
+/// one a separate file.
 fn fits_on(path: &Path, dir: &Path) -> Result<()> {
     #[derive(Default)]
-    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64 }
+    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64 }
     fn walk(p: &Path, w: &mut Walk) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
         if m.is_dir() {
@@ -129,6 +130,8 @@ fn fits_on(path: &Path, dir: &Path) -> Result<()> {
             w.total += m.len(); // apparent size: a sparse file is written out in full
             w.linked += (m.nlink() > 1) as u64;
             if w.biggest.as_ref().is_none_or(|b| m.len() > b.0) { w.biggest = Some((m.len(), p.into())); }
+        } else if m.is_symlink() {
+            w.symlinks += 1;
         }
     }
     let (from, to) = (fs_type(path), fs_type(dir));
@@ -147,6 +150,10 @@ fn fits_on(path: &Path, dir: &Path) -> Result<()> {
             p.file_name().unwrap_or_default().to_string_lossy(), len as f64 / 1e9)));
     }
     if same { return Ok(()); }
+    if w.symlinks > 0 && !holds_symlinks(dir) {
+        return Err(fail(format!("it has {} symlink{}, and this drive can't store symlinks (FAT, exFAT and most SMB shares can't)",
+            w.symlinks, if w.symlinks == 1 { "" } else { "s" })));
+    }
     let Ok(s) = rustix::fs::statvfs(dir) else { return Ok(()) }; // can't tell: let the copy find out
     // Root may use ext4's reserved blocks; btrfs's raw free count includes space nobody can use.
     let free = if to == EXT4 && rustix::process::geteuid().is_root() { s.f_bfree } else { s.f_bavail } * s.f_frsize;
@@ -154,6 +161,19 @@ fn fits_on(path: &Path, dir: &Path) -> Result<()> {
     let links = if w.linked > 0 { format!(" That counts {} hardlinked files once per name, since copies of them are separate files.", w.linked) } else { String::new() };
     Err(fail(format!("this needs {:.1} GB and the drive has {:.1} GB free.{links}", w.total as f64 / 1e9, free as f64 / 1e9)))
 }
+
+/// Whether symlinks can be made in `dir`, found by making one and removing it. The filesystem type can't
+/// tell: an SMB share holds them or not depending on how it was mounted (mfsymlinks).
+fn holds_symlinks(dir: &Path) -> bool {
+    let probe = dir.join(format!(".bloatmap-symlink-test-{}", std::process::id()));
+    match std::os::unix::fs::symlink(".", &probe) {
+        Ok(()) => { let _ = std::fs::remove_file(&probe); true }
+        Err(e) => !no_symlinks(&e),
+    }
+}
+
+/// The errors drives without symlinks give when asked for one: FAT and exFAT EPERM, SMB EOPNOTSUPP.
+fn no_symlinks(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) }
 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
 /// everything, then remove the original; if the copy fails, the partial copy is removed and the original
@@ -228,8 +248,15 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr) -> st
     let changed = || Error::other(format!("{} changed while it was being copied", sname.to_string_lossy()));
     if kind == FileType::Symlink {
         let target = rustix::fs::readlinkat(src, sname, Vec::new()).map_err(|_| changed())?;
-        rustix::fs::symlinkat(target.as_c_str(), dst, dname)?;
-        if root { rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW)?; }
+        // Not a permission problem: a password wouldn't help, so it mustn't read as one.
+        rustix::fs::symlinkat(target.as_c_str(), dst, dname).map_err(Error::from).map_err(|e| if no_symlinks(&e) {
+            Error::other(format!("this drive can't store symlinks, like “{}”", sname.to_string_lossy()))
+        } else { e })?;
+        // Where owners can't be set (root on NFS with root_squash), the link keeps the copier's, like files do.
+        match if root { rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW) } else { Ok(()) } {
+            Err(rustix::io::Errno::PERM) | Ok(()) => {}
+            Err(e) => return Err(e.into()),
+        }
         let _ = rustix::fs::utimensat(dst, dname, &times(&st), AtFlags::SYMLINK_NOFOLLOW);
         return Ok(());
     }
@@ -434,7 +461,8 @@ fn trash_rename_move_copy_and_undo() {
     std::fs::write(work.join("dir/sub/f"), vec![7u8; 300_000]).unwrap();
     std::os::unix::fs::symlink("sub/f", work.join("dir/link")).unwrap();
     // An old date on a file and a folder: copies and moves to another drive keep it.
-    let old = std::time::UNIX_EPOCH + std::time::Duration::new(1_500_000_000, 123_456_789);
+    // In whole 100 ns: NTFS keeps times no finer than that.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::new(1_500_000_000, 123_456_700);
     let set_old = |p: &Path| std::fs::File::open(p).unwrap().set_modified(old).unwrap();
     let mtime = |p: &Path| std::fs::symlink_metadata(p).unwrap().modified().unwrap();
     set_old(&work.join("dir/sub/f"));
@@ -486,11 +514,13 @@ fn trash_rename_move_copy_and_undo() {
         // A copy that can't fit is refused before anything is written; hardlinks count once per name.
         let big = work.join("big");
         std::fs::create_dir(&big).unwrap();
-        std::fs::File::create(big.join("a")).unwrap().set_len(1 << 40).unwrap(); // sparse: no real space
-        std::fs::hard_link(big.join("a"), big.join("b")).unwrap();
-        let e = copy_into(&big, &other).unwrap_err().msg;
-        assert!(e.contains("2199.0 GB") && e.contains("2 hardlinked files"), "{e}");
-        assert!(std::fs::read_dir(&other).unwrap().next().is_none(), "nothing written");
+        // Sparse, so no real space. NTFS doesn't make sparse files: there it would need the space, and fails.
+        if std::fs::File::create(big.join("a")).unwrap().set_len(1 << 40).is_ok() {
+            std::fs::hard_link(big.join("a"), big.join("b")).unwrap();
+            let e = copy_into(&big, &other).unwrap_err().msg;
+            assert!(e.contains("2199.0 GB") && e.contains("2 hardlinked files"), "{e}");
+            assert!(std::fs::read_dir(&other).unwrap().next().is_none(), "nothing written");
+        }
     }
     std::fs::remove_dir_all(&other).unwrap();
 
