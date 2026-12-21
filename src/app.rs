@@ -1149,7 +1149,11 @@ impl App {
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
-            if self.goto.is_empty() { self.goto = tilde(&self.tree.path(self.focus)); }
+            self.goto = dir_text(&self.tree.path(self.focus)); // not what was typed before Esc
+            // Selected, like a browser's address bar: typing replaces it, an arrow key keeps it to edit.
+            let mut st = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.goto.chars().count()))));
+            st.store(ui.ctx(), resp.id);
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.goto.trim().is_empty() {
             open = Some(untilde(self.goto.trim()));
