@@ -54,16 +54,22 @@ pub fn find(t: &Tree, root: usize, job: &Job) -> Option<Vec<Group>> {
         // 2. Files with the same block layout are already one copy on disk.
         let mut layouts: HashMap<Vec<(u64, u64)>, Vec<PathBuf>> = HashMap::new();
         for (n, p) in paths.into_iter().enumerate() { layouts.entry(layout(&p).unwrap_or_else(|| vec![(u64::MAX, n as u64)])).or_default().push(p); }
-        let mut copies: Vec<Vec<PathBuf>> = layouts.into_values().collect();
+        // Sets of copies that may be identical: one set to start, split by content below. Same-size files can
+        // hold several sets (the parts of two copies of a split archive).
+        let mut sets: Vec<Vec<Vec<PathBuf>>> = vec![layouts.into_values().collect()];
         // 3 and 4. Compare contents of one path per copy: head + tail first, then everything.
         for full in [false, true] {
-            if copies.len() < 2 || job.cancel.load(Relaxed) { return vec![]; }
-            let mut split: HashMap<u64, Vec<Vec<PathBuf>>> = HashMap::new();
-            for c in copies { if let Some(h) = hash(&c[0], size, full, job) { split.entry(h).or_default().push(c); } }
-            // Keep only the biggest set of matching copies per group (others re-group rarely matter).
-            copies = split.into_values().max_by_key(|v| v.len()).unwrap_or_default();
+            let mut split: HashMap<(usize, u64), Vec<Vec<PathBuf>>> = HashMap::new();
+            for (k, set) in sets.into_iter().enumerate().filter(|(_, s)| s.len() > 1) {
+                for c in set {
+                    if job.cancel.load(Relaxed) { return vec![]; }
+                    // Keyed by set too: what the head + tail pass told apart stays apart.
+                    if let Some(h) = hash(&c[0], size, full, job) { split.entry((k, h)).or_default().push(c); }
+                }
+            }
+            sets = split.into_values().collect();
         }
-        if copies.len() < 2 { vec![] } else { vec![Group { size, copies }] }
+        sets.into_iter().filter(|s| s.len() > 1).map(|copies| Group { size, copies }).collect()
     }).collect();
     if job.cancel.load(Relaxed) { return None; }
     groups.sort_by_key(|g| std::cmp::Reverse(g.wasted()));
@@ -187,5 +193,25 @@ fn finds_true_copies_and_merges_them() {
         assert!(e.contains("can't merge"), "{e}");
         for (n, d) in [("a", &data), ("b", &data), ("c", &differs)] { assert_eq!(&std::fs::read(t.join(n)).unwrap(), d); }
     }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn every_set_of_copies_counts() {
+    let t = crate::test_dir("dupes-sets");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(&t).unwrap();
+    // Three pairs, all the same size. A and B differ only in the middle (the full pass splits them),
+    // C already at the start (the head + tail pass does).
+    let a: Vec<u8> = (0..2u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let (mut b, mut c) = (a.clone(), a.clone());
+    b[1 << 20] ^= 1;
+    c[0] ^= 1;
+    for (n, d) in [("a1", &a), ("a2", &a), ("b1", &b), ("b2", &b), ("c1", &c), ("c2", &c)] { std::fs::write(t.join(n), d).unwrap(); }
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    let mut g: Vec<Vec<String>> = find(&tree, 0, &Job::default()).unwrap().into_iter()
+        .map(|g| { let mut v: Vec<String> = g.copies.iter().map(|c| c[0].file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v }).collect();
+    g.sort();
+    assert_eq!(g, [["a1", "a2"], ["b1", "b2"], ["c1", "c2"]]);
     std::fs::remove_dir_all(&t).unwrap();
 }

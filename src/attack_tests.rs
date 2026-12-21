@@ -386,6 +386,32 @@ fn features_degrade_honestly() {
         assert!(move_into(&src, &t).is_err() && exists(src.join("sub/disk.img").to_str().unwrap()));
     }
     std::fs::remove_dir_all(&src).unwrap();
+    // A folder with a symlink: drives that can't store one (FAT, exFAT, SMB without mfsymlinks) say so before
+    // copying, and not as a permission problem, which would ask for a password that can't help.
+    let src = std::env::temp_dir().join(format!("bm-links-{}", std::process::id()));
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::write(src.join("real"), "x").unwrap();
+    std::os::unix::fs::symlink("../real", src.join("bin/tool")).unwrap();
+    let fs = fs_type(&t);
+    let r = copy_into(&src, &t);
+    println!("    symlink: {}", r.as_ref().map_or_else(|e| format!("refused: {}", e.msg), |_| "copied".into()));
+    let copy = t.join(src.file_name().unwrap());
+    match &r {
+        Ok(_) => assert_eq!(std::fs::read_link(copy.join("bin/tool")).unwrap(), Path::new("../real"), "copied, but not as a symlink"),
+        Err(e) => {
+            assert!(e.msg.contains("can't store symlinks") && !e.denied, "{}: should be a plain refusal", e.msg);
+            assert!(!exists(copy.to_str().unwrap()), "refused but left a copy");
+            // Past the check (a drive that changed in between): the copy itself says the same, and cleans up.
+            let e = copy_new(&src, &copy).unwrap_err();
+            assert!(e.msg.contains("can't store symlinks") && !e.denied && !e.partial, "{}", e.msg);
+            assert!(!exists(copy.to_str().unwrap()), "failed copy left behind");
+        }
+    }
+    if matches!(fs, MSDOS | EXFAT) { assert!(r.is_err(), "FAT or exFAT took a symlink"); }
+    if fs == 0x6969 { assert!(r.is_ok(), "NFS holds symlinks, also for a squashed root"); }
+    assert!(std::fs::read_dir(&t).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".bloatmap-")), "a test link or partial copy left behind");
+    let _ = std::fs::remove_dir_all(&copy);
+    std::fs::remove_dir_all(&src).unwrap();
     std::fs::remove_dir_all(&t).unwrap();
 }
 
