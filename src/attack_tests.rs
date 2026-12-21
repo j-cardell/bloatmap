@@ -196,6 +196,62 @@ fn copy_while_the_destination_is_swapped_for_a_symlink() {
     assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
 }
 
+/// Run `op` on <base>/realp/target 1000 times while mallory keeps swapping `realp` for their symlink to a
+/// folder of root's. Root's file there must stay, and its contents must not turn up in <base>/out or `other`.
+fn with_a_swapped_parent(name: &str, other: &Path, op: impl Fn(&Path, &Path) -> Result<()>) {
+    let base = PathBuf::from(format!("/data/parent-{name}"));
+    for d in ["offlimits", "realp", "out"] { std::fs::create_dir_all(base.join(d)).unwrap(); }
+    std::fs::create_dir_all(other).unwrap();
+    std::fs::write(base.join("offlimits/target"), "SECRET").unwrap();
+    std::os::unix::fs::symlink(base.join("offlimits"), base.join("bait")).unwrap();
+    std::os::unix::fs::lchown(base.join("bait"), Some(1001), Some(1001)).unwrap(); // mallory's, not root's
+    // Written through this handle, so refilling never lands in offlimits.
+    let realp = open_dir(&base.join("realp")).unwrap();
+    let (mut ok, mut refused) = (0, 0);
+    {
+        let b = base.clone();
+        let _s = swap_forever(move || b.clone(), "realp", "bait");
+        for i in 0..1000 {
+            std::fs::write(proc_path(&realp).join("target"), "mine").unwrap();
+            let out = base.join(format!("out/{i}"));
+            std::fs::create_dir_all(&out).unwrap();
+            match op(&base.join("realp/target"), &out) { Ok(()) => ok += 1, Err(_) => refused += 1 }
+        }
+    }
+    println!("    copies: {ok} done, {refused} refused");
+    assert!(ok > 0 && refused > 0, "the race never happened: {ok} done, {refused} refused");
+    assert_eq!(std::fs::read_to_string(base.join("offlimits/target")).unwrap_or_default(), "SECRET", "root's file was changed");
+    for d in [&base.join("out"), other] { assert_eq!(holds_secret(d), None, "root's file got out"); }
+}
+
+#[test] #[ignore]
+fn delete_while_a_parent_is_swapped() { with_a_swapped_parent("delete", Path::new("/data/none"), |p, _| delete(p).map(|_| ())); }
+#[test] #[ignore]
+fn rename_while_a_parent_is_swapped() {
+    with_a_swapped_parent("rename", Path::new("/data/none"), |p, _| {
+        let to = p.with_file_name(format!("r{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        rename(p, to.file_name().unwrap().to_str().unwrap()).map(|_| ())
+    });
+}
+#[test] #[ignore]
+fn move_while_a_parent_is_swapped() { with_a_swapped_parent("move", Path::new("/data/none"), |p, out| move_into(p, out).map(|_| ())); }
+#[test] #[ignore]
+fn copy_while_a_parent_is_swapped() { with_a_swapped_parent("copy", Path::new("/data/none"), |p, out| copy_into(p, out).map(|_| ())); }
+#[test] #[ignore]
+fn move_to_another_drive_while_a_parent_is_swapped() {
+    let other = Path::new("/mnt/shared/parent-swap");
+    with_a_swapped_parent("xdev", other, |p, out| {
+        let d = other.join(out.file_name().unwrap());
+        std::fs::create_dir_all(&d)?;
+        move_into(p, &d).map(|_| ())
+    });
+}
+#[test] #[ignore]
+fn trash_while_a_parent_is_swapped() {
+    let bin = Path::new("/data/parent-trash-can");
+    with_a_swapped_parent("trash", bin, |p, _| trash_with(p, bin).map(|_| ()));
+}
+
 /// Everyday use on whatever drive BM_DIR is on, with BM_OTHER on a different drive. Run per
 /// filesystem by packaging/fs-matrix.sh, as root and as a normal user.
 #[test] #[ignore]
