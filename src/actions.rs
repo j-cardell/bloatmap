@@ -153,52 +153,108 @@ fn uri_escapes_spaces_and_unicode() {
     assert_eq!(file_uri(Path::new("/home/a b/ü#.txt")), "file:///home/a%20b/%C3%BC%23.txt");
 }
 
-/// Run file operations as root, in order, after one password (pkexec asks every time: it doesn't
-/// remember). Ok(false): the password dialog was dismissed.
-pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
-    let fail = |msg: String, partial| crate::ops::Fail { msg, partial, denied: false };
-    let mut c = Command::new("pkexec");
-    match APPIMAGE.get() {
-        Some(a) => {
-            c.arg("env").arg(tmpdir_arg().map_err(|e| fail(e.to_string(), false))?);
-            c.arg("APPIMAGE_EXTRACT_AND_RUN=1").arg(a);
-        }
-        None => { c.arg(std::env::current_exe().map_err(|e| fail(e.to_string(), false))?); }
+/// What the root helper says on stdout: that it's running, and after each operation that worked.
+pub const STARTED: &str = "bloatmap: started";
+pub const DONE: &str = "bloatmap: done";
+pub fn tell(line: &str) { use std::io::Write; let mut o = std::io::stdout(); let _ = writeln!(o, "{line}").and_then(|()| o.flush()); }
+
+/// Why an operation as root didn't happen when the password dialog was closed.
+pub const DISMISSED: &str = "not authenticated";
+
+/// This program, as `env` starts it from an AppImage.
+fn appimage_args(a: &std::ffi::OsStr) -> std::io::Result<[std::ffi::OsString; 3]> {
+    if a.as_bytes().contains(&b'=') { // env would take it for a setting, and run the next argument instead
+        return Err(std::io::Error::other("the AppImage can't be started as root from a path with \"=\" in it. Rename or move it"));
     }
+    Ok([tmpdir_arg()?, "APPIMAGE_EXTRACT_AND_RUN=1".into(), a.into()])
+}
+
+/// Run file operations as root, in order, after one password (pkexec asks every time: it doesn't
+/// remember). How many worked, and why it stopped if that isn't all of them.
+pub fn as_root(ops: &[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>) {
+    let run = || -> std::io::Result<std::process::Output> {
+        let mut c = Command::new("pkexec");
+        match APPIMAGE.get() {
+            Some(a) => { c.arg("env").args(appimage_args(a)?); }
+            None => { c.arg(std::env::current_exe()?); }
+        }
+        unlock_too(&mut c);
+        c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("couldn't start pkexec: {e}")))
+    };
+    match run() {
+        Ok(out) => outcome(out.status.code(), &out.stdout, &out.stderr, ops.len()),
+        Err(e) => (0, Some(crate::ops::Fail { msg: e.to_string(), partial: false, denied: false })),
+    }
+}
+
+/// What came of `n` operations as root, from the helper's exit code and what it said. If it never said it
+/// started, the code is from pkexec or env, and nothing was changed.
+fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8], n: usize) -> (usize, Option<crate::ops::Fail>) {
+    let said = |what: &str| stdout.split(|&b| b == b'\n').filter(|l| *l == what.as_bytes()).count();
+    let msg = String::from_utf8_lossy(stderr).trim().to_string();
+    let fail = |msg: &str, partial| Some(crate::ops::Fail { msg: msg.into(), partial, denied: false });
+    let or = |other: &'static str| if msg.is_empty() { other } else { &msg };
+    let finished = said(DONE).min(n);
+    match code {
+        Some(0) => (n, None),
+        Some(2) if said(STARTED) > 0 => (finished, fail(or("refused"), false)),
+        _ if said(STARTED) > 0 => (finished, fail(or("the operation as root stopped unexpectedly"), true)),
+        Some(126) if msg.contains("dismissed") => (0, fail(DISMISSED, false)),
+        _ => (0, fail(&format!("couldn't do it as root: {}", or("pkexec stopped unexpectedly").trim_start_matches("Error executing command as another user: ").lines().next().unwrap_or_default()), false)),
+    }
+}
+
+#[test]
+fn only_a_dismissed_password_counts_as_cancelled() {
+    let o = |code, stdout: &str, stderr: &str| { let (k, e) = outcome(code, stdout.as_bytes(), stderr.as_bytes(), 3); (k, e.map(|e| (e.msg, e.partial))) };
+    let (s, d) = (format!("{STARTED}\n"), format!("{DONE}\n"));
+    assert_eq!(o(Some(0), &s, ""), (3, None));
+    assert_eq!(o(Some(126), "", "Error executing command as another user: Request dismissed\n"), (0, Some((DISMISSED.into(), false))));
+    let (_, e) = o(Some(127), "", "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n");
+    assert_eq!(e, Some(("couldn't do it as root: Not authorized".into(), false)));
+    let (_, e) = o(Some(126), "", "env: '/x/bloatmap.AppImage': Permission denied\n");
+    assert!(e.is_some_and(|(m, p)| m.contains("Permission denied") && !p), "not the password's fault: say what was");
+    // The helper ran: killed (an AppImage makes that 127), or stopped at the third.
+    let (k, e) = o(Some(127), &format!("{s}{d}"), "");
+    assert!(k == 1 && e.is_some_and(|(_, partial)| partial), "something may have been changed");
+    assert_eq!(o(None, &s, "").1.map(|e| e.1), Some(true));
+    assert_eq!(o(Some(3), &format!("{s}{d}{d}"), "“c”: no\n"), (2, Some(("“c”: no".into(), true))));
+    assert_eq!(o(Some(2), &s, "“a”: no\n"), (0, Some(("“a”: no".into(), false))));
+    assert!(appimage_args("/x/a=b.AppImage".as_ref()).unwrap_err().to_string().contains("\"=\""));
+}
+
+/// Pass on that a backup is unlocked, and until when.
+fn unlock_too(c: &mut Command) {
     if let Some((root, left)) = crate::backups::unlocked() {
         let until = (std::time::SystemTime::now() + left).duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         c.args(crate::ops::AsRoot::Unlock(root, until).args());
-    }
-    let out = c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
-    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(126 | 127) => Ok(false),
-        Some(2) => Err(fail(msg, false)),
-        _ => Err(fail(if msg.is_empty() { "the operation as root stopped unexpectedly".into() } else { msg }, true)),
     }
 }
 
 /// Start a second bloatmap as root on `path` through pkexec (the desktop's password dialog).
 /// pkexec clears the environment, so pass what a Wayland app needs to reach this session.
-/// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if authentication was refused.
+/// Returns when pkexec exits: Ok(true) if the root instance ran, Ok(false) if the password dialog was closed.
 pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
     // From an AppImage, run the .AppImage file itself: its private mount is unreadable to root.
-    let (exe, appimage) = match APPIMAGE.get() {
-        Some(a) => (a.into(), true),
-        None => (std::env::current_exe()?, false),
-    };
     let user = std::env::var("USER").unwrap_or_default();
     let mut c = Command::new("pkexec");
     c.arg("env");
     for k in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "TERMINAL"] {
         if let Ok(v) = std::env::var(k) { c.arg(format!("{k}={v}")); }
     }
-    if appimage {
-        c.arg(tmpdir_arg()?);
-        c.arg("APPIMAGE_EXTRACT_AND_RUN=1"); // root unpacks it instead of mounting
+    c.arg(format!("BLOATMAP_REAL_USER={user}"));
+    match APPIMAGE.get() {
+        Some(a) => { c.args(appimage_args(a)?); } // root unpacks it instead of mounting
+        None => { c.arg(std::env::current_exe()?); }
     }
-    c.arg(format!("BLOATMAP_REAL_USER={user}")).arg(exe).arg(path);
-    // 126/127: the password dialog was dismissed or authentication failed.
-    Ok(!matches!(c.status()?.code(), Some(126 | 127)))
+    // Its stderr goes straight to ours: through a pipe, whatever it says after this window closes would be lost,
+    // and programs it starts would inherit a broken one.
+    let status = c.arg(path).status().map_err(|e| std::io::Error::new(e.kind(), format!("couldn't start pkexec: {e}")))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(126) => Ok(false), // shortcut: env also says 126 if root can't run the file; the reason is on the console
+        Some(127) => Err(std::io::Error::other("not authorized, or it couldn't be started as root (the console says which)")),
+        _ => Err(std::io::Error::other(format!("the root window stopped unexpectedly ({status})"))),
+    }
 }

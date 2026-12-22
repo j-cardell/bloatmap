@@ -615,8 +615,8 @@ fn backups_are_never_changed() {
         refused(&format!("trash {}", d.display()), trash(d).map(|_| ()));
         refused(&format!("rename {}", d.display()), rename(d, "x").map(|_| ()));
         refused(&format!("move {} to another drive", d.display()), move_into(d, p("/mnt/small")).map(|_| ()));
-        refused(&format!("delete {} as root", d.display()), AsRoot::run_all(&[AsRoot::Delete(d.into())]));
-        refused(&format!("delete {} and a file as root", d.display()), AsRoot::run_all(&[AsRoot::Delete("/data/restored".into()), AsRoot::Delete(d.into())]));
+        refused(&format!("delete {} as root", d.display()), AsRoot::run_all(&[AsRoot::Delete(d.into())], || ()));
+        refused(&format!("delete {} and a file as root", d.display()), AsRoot::run_all(&[AsRoot::Delete("/data/restored".into()), AsRoot::Delete(d.into())], || ()));
     }
     // A link in a backup that leads out of it is part of the backup.
     let link = ts.join("etc/alternatives");
@@ -718,7 +718,7 @@ fn batches_stop_at_a_backup() {
 
     // The same list after a password.
     let ops = [AsRoot::Delete(mk("p1")), AsRoot::Delete(borg.clone()), AsRoot::Delete(mk("p2"))];
-    let r = AsRoot::run_all(&ops); show(&r);
+    let r = AsRoot::run_all(&ops, || ()); show(&r);
     assert!(r.as_ref().is_err_and(|e| !e.partial), "nothing was changed yet");
     assert!(exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
 

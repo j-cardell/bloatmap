@@ -24,6 +24,8 @@ impl Undo {
             Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
         }
     }
+    /// How many items it brings back.
+    pub fn count(&self) -> usize { if let Undo::Batch(us) = self { us.len() } else { 1 } }
 }
 
 /// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
@@ -646,7 +648,9 @@ pub fn delete(path: &Path) -> Result<Change> {
         guard(p)?;
         nothing_protected_inside(p, true)?;
         // Stopped by permissions partway: finishing as root is still what was asked for.
-        remove(p).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })
+        // A single file is there or gone; of a folder, some may be gone already.
+        let is_dir = std::fs::symlink_metadata(p)?.is_dir();
+        remove(p).map_err(|e| Fail { partial: is_dir, ..e.into() })
     })?;
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
@@ -983,19 +987,26 @@ impl AsRoot {
     }
 
     /// In order, stopping at the first failure; any earlier success makes it partial. Several: all of them are
-    /// checked for backups before the first is changed.
-    pub fn run_all(list: &[AsRoot]) -> Result<()> {
+    /// checked for backups before the first is changed. `done` is called after each one that worked.
+    pub fn run_all(list: &[AsRoot], mut done: impl FnMut()) -> Result<()> {
         let mut changed = false;
         let (unlocks, list): (Vec<_>, Vec<_>) = list.iter().partition(|op| matches!(op, AsRoot::Unlock(..)));
         for op in unlocks { op.run()?; }
         if list.len() > 1 {
-            for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p)?; } }
+            for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p).map_err(|e| op.named(e))?; } }
         }
         list.iter().try_for_each(|op| {
-            op.run().map_err(|e| Fail { partial: e.partial || changed, ..e })?;
+            op.run().map_err(|e| { let e = Fail { partial: e.partial || changed, ..e }; if list.len() > 1 { op.named(e) } else { e } })?;
             changed = true;
+            done();
             Ok(())
         })
+    }
+
+    /// `e`, saying which item it's about.
+    fn named(&self, e: Fail) -> Fail {
+        let (AsRoot::Unlock(p, _) | AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) | AsRoot::Copy(p, _)) = self;
+        Fail { msg: format!("“{}”: {}", disp_name(p), e.msg), ..e }
     }
 
     pub fn run(&self) -> Result<Change> {
@@ -1064,8 +1075,8 @@ fn a_folder_with_a_backup_in_it_stays() {
         let p = t.join(d);
         for (how, r) in [("delete", delete(&p).map(|_| ())), ("rename", rename(&p, "x").map(|_| ())), ("move", move_into(&p, &t.join("to")).map(|_| ())),
             ("trash", trash_with(&p, &home_trash).map(|_| ())), ("undo", undo(Undo::MoveBack { now: p.clone(), was: t.join("x") }).map(|_| ())),
-            ("delete as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())])),
-            ("several as root", AsRoot::run_all(&[AsRoot::Delete(t.join("to")), AsRoot::Delete(p.clone())]))] {
+            ("delete as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())], || ())),
+            ("several as root", AsRoot::run_all(&[AsRoot::Delete(t.join("to")), AsRoot::Delete(p.clone())], || panic!("changed something first")))] {
             let e = r.expect_err(&format!("{how} {d} went through"));
             assert!(e.msg.contains(" in it is ") && !e.partial && !e.denied, "{how} {d}: {}", e.msg);
         }
@@ -1144,6 +1155,25 @@ fn the_trash_takes_what_it_can_and_says_why_not() {
         for b in ["bin2", "bin3"] { assert!(trash_with(&f, &t.join(b)).unwrap_err().msg.contains("only you control"), "{b}"); }
         assert!(f.is_file() && std::fs::read_dir(t.join("elsewhere")).unwrap().next().is_none(), "made something behind the link");
     }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn a_refused_delete_says_whether_something_may_be_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; } // nothing is refused
+    let t = crate::test_dir("refused-delete");
+    std::fs::create_dir_all(t.join("closed/sub")).unwrap();
+    std::fs::write(t.join("closed/f"), "f").unwrap();
+    let mode = |m| std::fs::set_permissions(t.join("closed"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(t.join("closed/probe"), "").is_err() { // else a drive without permissions
+        let e = delete(&t.join("closed/f")).unwrap_err();
+        assert!(e.denied && !e.partial, "a file is still all there");
+        let e = delete(&t.join("closed")).unwrap_err();
+        assert!(e.denied && e.partial);
+    }
+    mode(0o755);
     std::fs::remove_dir_all(&t).unwrap();
 }
 

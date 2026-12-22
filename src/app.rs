@@ -149,6 +149,7 @@ pub struct App {
     places: Option<(Instant, Vec<(String, PathBuf)>)>, // the Places menu, refreshed every few seconds
     is_root: bool,
     confirm_root: bool,
+    closing: bool, // you closed the window while something was running: ask
     relaunch: Option<Receiver<std::io::Result<bool>>>,
     op: Option<Op>,
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
@@ -179,7 +180,8 @@ struct Kept { focus: Option<PathBuf>, open: Vec<PathBuf>, selected: Vec<PathBuf>
 type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, Option<ops::Fail>), ops::Fail>;
 type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
 // `label`: what an undo it returns is listed as (Ctrl+Z puts back what it couldn't undo under the old name).
-struct Op { done: String, fail: String, label: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+// `n`: how many items it's about.
+struct Op { done: String, fail: String, label: String, n: usize, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// How a key found its item: under the pointer on the map or in the folder list, or named by an open right-click menu.
 #[derive(Clone, Copy, PartialEq)]
@@ -198,10 +200,10 @@ fn running(done: &str) -> String {
 /// The work of `App::run_batch`, apart from the window so tests can run it. `as_root` asks for the password.
 /// `check`: whether an item may be changed at all. With several, that's asked about each before the first is changed.
 pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> ops::Result<()>, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
-         root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> Result<bool, ops::Fail>) -> Done {
+         root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> (usize, Option<ops::Fail>)) -> Done {
     let mut all = ops::Change { removed: vec![], added: vec![] };
     let (mut undos, mut later, mut ok, mut warn) = (vec![], vec![], 0, None);
-    let mut begun = false; // an item left for root is already partly done
+    let mut begun = vec![]; // items left for root that may be partly done already
     let n = paths.len();
     let name = |p: &Path, e: ops::Fail| if n == 1 { e } else { ops::Fail { msg: format!("“{}”: {}", disp(p), e.msg), ..e } };
     if n > 1 {
@@ -211,17 +213,20 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> o
     for p in paths {
         match each(p) {
             Ok((c, u)) => { all.removed.extend(c.removed); all.added.extend(c.added); undos.extend(u); ok += 1; }
-            Err(e) if e.denied && !is_root && root.is_some() => { begun |= e.partial; later.push(root.as_ref().unwrap()(p.clone())); }
+            Err(e) if e.denied && !is_root && root.is_some() => { if e.partial { begun.push(p.clone()); } later.push(root.as_ref().unwrap()(p.clone())); }
             Err(e) => { warn = Some(name(p, e)); break; }
         }
     }
     if warn.is_none() && !later.is_empty() {
-        match as_root(&later) {
-            Ok(true) => for op in &later { let c = op.change(); all.removed.extend(c.removed); all.added.extend(c.added); ok += 1; },
-            Ok(false) => warn = Some(ops::Fail { msg: "not authenticated".into(), partial: false, denied: false }),
-            Err(e) => warn = Some(e),
-        }
-        if begun && let Some(e) = &mut warn { e.partial = true; e.msg += ". Part of it was already done with your own permissions"; }
+        let (k, e) = as_root(&later);
+        for op in &later[..k] { let c = op.change(); all.removed.extend(c.removed); all.added.extend(c.added); ok += 1; }
+        warn = e;
+    }
+    // Whatever stopped it, root never got to these: they stay half done.
+    begun.retain(|p| !all.removed.contains(p));
+    if !begun.is_empty() && let Some(e) = &mut warn {
+        e.partial = true;
+        e.msg += &format!(". Part of {} may already be done with your own permissions", if n == 1 { "it".into() } else { what(&begun) });
     }
     let undo = if undos.len() > 1 { Some(ops::Undo::Batch(undos)) } else { undos.pop() };
     match warn {
@@ -360,6 +365,29 @@ fn an_emptied_folder_hands_over_to_the_one_above() {
     std::fs::remove_dir_all(&t).unwrap();
 }
 
+/// If `dir` isn't in `t` because it was made after the scan: the nearest folder above it that is. Not for one
+/// left out on purpose, like another drive's.
+fn new_since(t: &Tree, dir: &Path) -> Option<usize> {
+    if t.find(dir).is_some() { return None; }
+    dir.ancestors().find_map(|a| t.find(a)).filter(|&i| t.is_dir(i) && t.nodes[i].flags & SKIPPED == 0)
+}
+
+#[test]
+fn a_folder_made_after_the_scan_is_looked_up_near_it() {
+    let t = crate::test_dir("new-since");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("a/one")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    let mut tree = scan::scan(&t, &Progress::default()).unwrap();
+    let a = tree.find(&t.join("a"));
+    assert_eq!(new_since(&tree, &t.join("a/new/deeper")), a);
+    assert_eq!(new_since(&tree, &t.join("new")), Some(0));
+    assert_eq!((new_since(&tree, &t.join("a/one")), new_since(&tree, &t), new_since(&tree, Path::new("/elsewhere"))), (None, None, None));
+    tree.nodes[a.unwrap()].flags |= SKIPPED;
+    assert_eq!(new_since(&tree, &t.join("a/new")), None, "another drive's");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
 /// Whether a node takes up space on the map: an empty folder doesn't.
 fn has_block(t: &Tree, i: usize) -> bool { t.nodes[i].size > 0 && t.nodes[i].flags & SKIPPED == 0 }
 
@@ -489,7 +517,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -830,7 +858,7 @@ impl App {
     }
 
     /// Whether a dialog is waiting for an answer.
-    fn asking(&self) -> bool { self.ask.is_some() || self.confirm_root }
+    fn asking(&self) -> bool { self.ask.is_some() || self.confirm_root || self.closing }
 
     fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
 
@@ -842,7 +870,7 @@ impl App {
     }
 
     fn spawn_op(&mut self, done: String, fail: String, involved: Vec<PathBuf>, f: impl FnOnce() -> Done + Send + 'static) {
-        if self.busy() { return self.toast("Not done: something else is still running".into()); } // a scan began while a dialog was open
+        if self.busy() { return self.wait(); } // a scan began while a dialog was open
         let (tx, rx) = channel();
         let root = self.full.root_path.clone();
         // Copying and scanning go one call deeper per folder.
@@ -855,7 +883,7 @@ impl App {
             });
             let _ = tx.send(r);
         });
-        self.op = Some(Op { label: done.clone(), done, fail, involved, rx });
+        self.op = Some(Op { label: done.clone(), n: 1, done, fail, involved, rx });
     }
 
     /// `each` on every path in order, stopping at the first failure. Paths your own permissions stop
@@ -868,17 +896,22 @@ impl App {
         let fail = if n == 1 { format!("{fail} {}", what(&paths)) } else { fail.to_string() };
         let mut involved = paths.clone();
         involved.extend(extra);
+        if self.busy() { return self.wait(); }
         self.spawn_op(done, fail, involved, move || batch(&paths, is_root, check, each, root, actions::as_root));
+        if let Some(op) = &mut self.op { op.n = n; }
     }
 
-    /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was.
-    fn apply(&mut self, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) {
+    /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was. Returns the
+    /// folders to scan again (in `full`), because something went into one inside them that the map doesn't have.
+    fn apply(&mut self, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) -> Vec<usize> {
         let kept = self.kept();
         self.tree = Arc::default(); // the view may share `full`: let go so make_mut doesn't copy millions of nodes
         let full = Arc::make_mut(&mut self.full);
         for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
+        let mut missed = vec![];
         for (p, sub) in added {
             let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+            missed.extend(new_since(full, dir));
             if full.find(&p).is_none() && let Some(d) = full.find(dir).filter(|&d| full.is_dir(d) && full.nodes[d].flags & SKIPPED == 0) {
                 full.add_child(d, std::os::unix::ffi::OsStrExt::as_bytes(name), sub);
             }
@@ -887,6 +920,9 @@ impl App {
         self.reclassify();
         self.show_at(self.filter, kept);
         if self.focus != 0 { self.pending_zoom = Some(self.focus); }
+        missed.sort_unstable();
+        missed.dedup();
+        missed
     }
 
     fn poll_op(&mut self, ctx: &egui::Context) {
@@ -900,9 +936,18 @@ impl App {
         self.backups.clear(); // what was a backup may have moved, or a folder became one
         match r {
             Ok((removed, added, undo, warn)) => {
-                if !removed.is_empty() || !added.is_empty() { self.apply(&removed, added); }
-                if let Some(u) = undo { self.undo.push((op.label.clone(), u)); }
+                let missed = if removed.is_empty() && added.is_empty() { vec![] } else { self.apply(&removed, added) };
+                if let Some(u) = undo {
+                    // What root did, or what never happened, isn't in it.
+                    let label = if u.count() < op.n { format!("{} (only {} of {})", op.label, u.count(), op.n) } else { op.label.clone() };
+                    self.undo.push((label, u));
+                }
                 match warn { None => self.done(op.done), Some(e) => self.failed(&op, e) }
+                match (&missed[..], &self.scan) {
+                    ([], _) => {}
+                    (&[i], None) if i != 0 => self.start_scan(self.full.path(i), Some(i)),
+                    _ => self.start_scan(self.root.clone(), None),
+                }
             }
             Err(e) => self.failed(&op, e),
         }
@@ -910,9 +955,8 @@ impl App {
 
     fn failed(&mut self, op: &Op, e: ops::Fail) {
         let msg = format!("{}: {}", op.fail, e.msg);
-        log(&msg);
         // Closing the password dialog was your choice: no need to keep that up.
-        if e.msg == "not authenticated" { self.toast(msg); } else { self.failures.push(format!("{}  {msg}", &ops::local_time()[11..16])); }
+        if e.msg == actions::DISMISSED { self.toast(msg); } else { self.report(&msg); }
         // Something changed before it failed: the tree can't be trusted there, so look again.
         // One item (and maybe where it went): just that area. Several, possibly far apart: everything.
         if e.partial && op.involved.len() > 2 { self.start_scan(self.root.clone(), None); }
@@ -925,7 +969,7 @@ impl App {
 
     fn trash_paths(&mut self, mut paths: Vec<PathBuf>) {
         paths.retain(|p| crate::trash::item(p).is_none()); // already there: again would lose where it came from
-        if self.busy() || paths.is_empty() { return; }
+        if paths.is_empty() { return; }
         // Not retried as root: root's trash is no use to you, and yours can't hold root's files.
         self.run_batch((format!("Moved {} to {}", what(&paths), self.the_trash()), "Couldn't trash"), paths, None, ops::may_change,
             |p| ops::trash(p).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
@@ -941,9 +985,8 @@ impl App {
         let is_root = self.is_root;
         move || match f() {
             Err(e) if e.denied && !is_root => match actions::as_root(std::slice::from_ref(&op)) {
-                Ok(true) => Ok((op.change(), None)),
-                Ok(false) => Err(ops::Fail { msg: "not authenticated".into(), ..e }),
-                Err(e) => Err(e),
+                (_, None) => Ok((op.change(), None)),
+                (_, Some(e)) => Err(e),
             },
             r => r,
         }
@@ -969,11 +1012,11 @@ impl App {
         let Some(mut paths) = self.paths_of(items) else { return };
         paths.retain(|p| crate::trash::item(p).is_none()); // already in the trash
         if paths.is_empty() { return; }
-        if ask || self.settings.confirm_trash || paths.len() > 1 { if !self.busy() { self.ask = Some(Ask::Trash { paths }); } } else { self.trash_paths(paths); }
+        if ask || self.settings.confirm_trash || paths.len() > 1 { if self.busy() { return self.wait(); } self.ask = Some(Ask::Trash { paths }); } else { self.trash_paths(paths); }
     }
 
     fn ask_move(&mut self, items: &[usize], copy: bool) {
-        if self.busy() { return; }
+        if self.busy() { return self.wait(); }
         // Copying out of a backup is fine, so only moves are stopped here.
         let paths: Vec<PathBuf> = if copy { items.iter().filter(|&&i| i != 0).map(|&i| self.tree.path(i)).collect() } else { match self.paths_of(items) { Some(p) => p, None => return } };
         let Some(first) = paths.first() else { return };
@@ -1013,14 +1056,15 @@ impl App {
     }
 
     fn ask_rename(&mut self, i: usize) {
-        if self.busy() || !self.editable(i) { return; }
+        if !self.editable(i) { return; }
+        if self.busy() { return self.wait(); }
         let path = self.tree.path(i);
         if self.backup_blocks(&path) { return; }
         self.ask = Some(Ask::Rename { name: disp(&path), path });
     }
 
     fn ask_delete(&mut self, items: &[usize]) {
-        if self.busy() { return; }
+        if self.busy() { return self.wait(); }
         let Some(paths) = self.paths_of(items) else { return };
         let size = items.iter().filter(|&&i| self.editable(i)).map(|&i| self.tree.nodes[i].size).sum();
         self.ask = Some(Ask::Delete { paths, size });
@@ -1061,8 +1105,40 @@ impl App {
         }
     }
 
+    /// What closing the window would cut short.
+    fn unfinished_work(&self) -> Option<String> {
+        self.op.as_ref().map(|op| running(&op.done))
+            .or_else(|| self.dupes.as_ref().is_some_and(|d| d.merging.is_some()).then(|| "Merging duplicates…".into()))
+    }
+
+    fn ask_closing(&mut self, ctx: &egui::Context) {
+        let Some(work) = self.unfinished_work() else { self.closing = false; return };
+        // The second time is the button below, or someone who means it.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+        if !self.closing { return; }
+        let resp = egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading("Quit now?");
+            ui.add_space(6.0);
+            ui.label(&work);
+            ui.label("Quitting leaves it half done. What's being moved or copied stays where it was, but a copy that isn't finished stays behind too, as a hidden “.bloatmap-part” item.");
+            ui.label(egui::RichText::new("Anything running as root after your password goes on by itself.").weak());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let stay = ui.button("Keep going").clicked();
+                if ui.button(egui::RichText::new("Quit anyway").color(Color32::from_rgb(242, 120, 92))).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                stay
+            }).inner
+        });
+        if resp.inner || resp.should_close() { self.closing = false; }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn undo_last(&mut self) {
-        if self.busy() { return; }
+        if self.busy() { return self.wait(); }
         let Some((label, u)) = self.undo.pop() else { return self.toast("Nothing to undo".into()) };
         let involved = u.paths();
         // What couldn't be undone goes back on the list, so Ctrl+Z can try again once the way is clear.
@@ -1222,7 +1298,12 @@ impl App {
             self.frees.push(FreesCheck { key, job, rx, result: None });
         }
         let f = self.frees.iter_mut().find(|f| f.key == key).unwrap();
-        if let Ok(r) = f.rx.try_recv() { f.result = r; }
+        match f.rx.try_recv() {
+            Ok(r) => f.result = r,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) if f.result.is_none() => // it died: not known, instead of checking forever
+                f.result = Some(crate::frees::Frees { unchecked: self.tree.nodes[i].size.max(1), ..Default::default() }),
+            Err(_) => {}
+        }
         let weak = |ui: &mut egui::Ui, s: String| { ui.label(egui::RichText::new(s).weak().size(12.0)); };
         match f.result {
             None => {
@@ -1259,14 +1340,18 @@ impl App {
     /// The duplicates window: progress while searching, then groups with Merge buttons.
     fn dupes_window(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.dupes else { return };
-        if !d.done && let Ok(r) = d.rx.try_recv() {
-            d.done = true;
-            match r { Some(g) => d.groups = g.into_iter().map(|g| (g, MergeState::Pending)).collect(), None => { self.dupes = None; return; } }
-        }
+        if !d.done { match d.rx.try_recv() {
+            Ok(Some(g)) => { d.done = true; d.groups = g.into_iter().map(|g| (g, MergeState::Pending)).collect(); }
+            Ok(None) => { self.dupes = None; return; }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => { self.dupes = None; return self.report("Couldn't look for duplicates: it stopped unexpectedly"); }
+        } }
         if let Some(rx) = &d.merging {
-            while let Ok((k, r)) = rx.try_recv() {
-                d.groups[k].1 = match r { (b, None) => MergeState::Merged(b), (b, Some(e)) => MergeState::Failed(b, e.to_string()) };
-            }
+            let ended = loop { match rx.try_recv() {
+                Ok((k, r)) => d.groups[k].1 = match r { (b, None) => MergeState::Merged(b), (b, Some(e)) => MergeState::Failed(b, e.to_string()) },
+                Err(e) => break e == std::sync::mpsc::TryRecvError::Disconnected,
+            } };
+            if ended { for g in &mut d.groups { if g.1 == MergeState::Merging { g.1 = MergeState::Failed(0, "it stopped unexpectedly".into()); } } }
             if !d.groups.iter().any(|g| g.1 == MergeState::Merging) { d.merging = None; }
         }
         let mut open = d.open;
@@ -1602,6 +1687,8 @@ impl App {
         });
     }
 
+    /// For keys and buttons that can't do anything right now.
+    fn wait(&mut self) { self.toast(if self.op.is_some() { "Wait for the current operation to finish" } else { "Wait for the scan to finish" }.into()); }
     fn toast(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), false)); }
     fn done(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), true)); }
 
@@ -1755,6 +1842,32 @@ impl App {
         if let Err(e) = result { self.toast(format!("Couldn't run that: {e}")); }
     }
 
+    /// The line at the bottom: what's running and what just happened. Always there and always one line high, so
+    /// that a message doesn't push the map around.
+    fn status_strip(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status").exact_size(30.0).show(ui, |ui| ui.horizontal_centered(|ui| {
+            let running_now = self.op.as_ref().map(|op| running(&op.done));
+            if let Some(text) = &running_now { ui.spinner(); ui.label(text); }
+            if self.scan.as_ref().is_some_and(|s| s.target.is_some()) {
+                ui.spinner();
+                ui.label("Rescanning…");
+                if ui.button("Cancel").clicked() { self.cancel_scan(); }
+            }
+            let shown = self.toast.clone().filter(|(msg, t, good)| t.elapsed() < Duration::from_secs(if self.undoable(msg, *good) { 10 } else { 5 }));
+            if let Some((msg, _, good)) = shown {
+                if self.undoable(&msg, good) && ui.add_enabled(!self.busy(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() { self.undo_last(); }
+                let col = if good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) };
+                ui.add(egui::Label::new(egui::RichText::new(&msg).color(col)).truncate()).on_hover_text(msg);
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            } else if !self.busy() {
+                ui.label(egui::RichText::new("Scroll to zoom  ·  right-click for actions  ·  Ctrl+click to pick several  ·  all keys: Help > Keyboard shortcuts").weak().size(11.5));
+            }
+        }));
+    }
+
+    /// Whether the message on screen is about the last thing Ctrl+Z would undo.
+    fn undoable(&self, msg: &str, good: bool) -> bool { good && self.undo.last().is_some_and(|(l, _)| l.starts_with(msg)) }
+
     fn scanning_screen(&mut self, ui: &mut egui::Ui) {
         let mut cancel = false;
         let Some(s) = &self.scan else { return };
@@ -1783,6 +1896,19 @@ impl App {
         self.toast(msg.into());
     }
 
+    fn scan_failed(&mut self, why: &str) {
+        let Some(s) = &self.scan else { return };
+        let dir = s.target.map_or_else(|| self.root.clone(), |i| self.full.path(i));
+        self.report(&format!("Couldn't scan {}: {why}", dir.display()));
+        self.give_up_scan("Scan failed");
+    }
+
+    /// Keep a failure on screen until it's dismissed, and in the log.
+    fn report(&mut self, msg: &str) {
+        log(msg);
+        self.failures.push(format!("{}  {msg}", &ops::local_time()[11..16]));
+    }
+
     fn cancel_scan(&mut self) {
         if let Some(s) = &mut self.scan { s.progress.cancel.store(true, Relaxed); s.cancelled.get_or_insert_with(Instant::now); }
     }
@@ -1801,6 +1927,7 @@ impl eframe::App for App {
         self.poll_op(&ctx);
         self.poll_updates(&ctx);
         self.ask_dialog(&ctx);
+        self.ask_closing(&ctx);
         self.windows(&ctx);
         if self.keys {
             let (quit, prefs, rescan) = ctx.input_mut(|i| (
@@ -1823,7 +1950,8 @@ impl eframe::App for App {
                 // Cancelled: what came back is half a scan, with unreached folders marked as skipped. Keep the old map.
                 Ok(_) if s.cancelled.is_some() => self.give_up_scan("Scan cancelled"),
                 Ok(Ok(t)) => { let (st, tg) = (s.started, s.target); self.scan = None; self.finish_scan(t, st, tg); }
-                Ok(Err(e)) => { log(&format!("Scan failed: {}: {e}", self.root.display())); self.give_up_scan(&format!("Scan failed: {e}")) }
+                Ok(Err(e)) => self.scan_failed(&e.to_string()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scan_failed("it stopped unexpectedly"),
                 // Stuck inside one call to a share that's gone: stop waiting, the thread ends when it answers.
                 Err(_) if s.cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) =>
                     self.give_up_scan("Stopped waiting: the folder isn't answering. If it's on a network share, it may be down."),
@@ -1868,8 +1996,9 @@ impl eframe::App for App {
         if let Some(rx) = &self.relaunch {
             match rx.try_recv() {
                 Ok(Ok(true)) => self.relaunch = None,
-                Ok(Ok(false)) => { self.relaunch = None; self.toast("Root scan cancelled: not authenticated".into()); }
-                Ok(Err(e)) => { self.relaunch = None; self.toast(format!("Couldn't start pkexec: {e}")); }
+                Ok(Ok(false)) => { self.relaunch = None; self.toast("Root scan cancelled".into()); }
+                Ok(Err(e)) => { self.relaunch = None; self.report(&format!("Rescan as root: {e}")); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.relaunch = None; self.report("Rescan as root: it stopped unexpectedly"); }
                 Err(_) => ctx.request_repaint_after(Duration::from_millis(250)),
             }
         }
@@ -1878,7 +2007,8 @@ impl eframe::App for App {
                 ui.set_max_width(440.0);
                 ui.heading("Rescan as root?");
                 ui.add_space(6.0);
-                ui.label(format!("{unread} folders are hidden from you now. A root copy of bloatmap sees everything.", unread = self.skipped[2]));
+                let hidden = match self.skipped[2] { 0 => String::new(), 1 => "1 folder is hidden from you now. ".into(), n => format!("{n} folders are hidden from you now. ") };
+                ui.label(format!("{hidden}A root copy of bloatmap sees everything."));
                 ui.add_space(6.0);
                 ui.colored_label(Color32::from_rgb(242, 120, 92), "As root, every action works on every file with no password asked, including system files. One wrong click can break your system.");
                 ui.add_space(6.0);
@@ -1889,7 +2019,7 @@ impl eframe::App for App {
                     if ui.button(egui::RichText::new("Rescan as root").color(Color32::from_rgb(242, 120, 92))).clicked() {
                         self.confirm_root = false;
                         let (tx, rx) = channel();
-                        let path = self.full.root_path.clone();
+                        let path = self.root.clone(); // not the map's: after a failed first scan that's empty
                         std::thread::spawn(move || { let _ = tx.send(actions::relaunch_as_root(&path)); });
                         self.relaunch = Some(rx);
                     }
@@ -1943,6 +2073,7 @@ impl eframe::App for App {
         });
         if clear_filter { self.focus = 0; self.show(Filter::default()); }
 
+        self.status_strip(ui);
         self.updates_strip(ui);
         if !self.failures.is_empty() { egui::Panel::bottom("failures").show(ui, |ui| {
             ui.add_space(4.0);
@@ -2065,26 +2196,6 @@ impl eframe::App for App {
                 if clicked { pick = Some(Filter { age: if on { 0 } else { k as u8 + 1 }, ..self.filter }); }
             }
             if let Some(k) = pick { self.focus = 0; self.show(k); }
-            ui.separator();
-            ui.label(egui::RichText::new("Scroll to zoom · right-click for actions · Ctrl+click to pick several\nAll keys: Help > Keyboard shortcuts").weak().size(11.5));
-            if let Some(op) = &self.op {
-                ui.separator();
-                ui.horizontal(|ui| { ui.spinner(); ui.label(running(&op.done)); });
-            }
-            if self.scan.as_ref().is_some_and(|s| s.target.is_some()) {
-                ui.separator();
-                let cancel = ui.horizontal(|ui| { ui.spinner(); ui.label("Rescanning…"); ui.button("Cancel").clicked() }).inner;
-                if cancel { self.cancel_scan(); }
-            }
-            if let Some((msg, t, good)) = self.toast.clone() {
-                let undoable = good && self.undo.last().is_some_and(|(l, _)| *l == msg);
-                if t.elapsed() < Duration::from_secs(if undoable { 10 } else { 5 }) {
-                    ui.separator();
-                    ui.colored_label(if good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) }, &msg);
-                    if undoable && ui.add_enabled(!self.busy(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() { self.undo_last(); }
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                }
-            }
         })); }
 
         (self.panel_hover, self.panel_menu_open) = (None, false);
@@ -2287,14 +2398,15 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
     let fine = |_: &Path| Ok(());
     let p = |v: &[&str]| v.iter().map(|s| PathBuf::from(format!("/t/{s}"))).collect::<Vec<_>>();
     let asked = std::cell::Cell::new(0);
-    let yes = |ops: &[ops::AsRoot]| { asked.set(asked.get() + 1); assert_eq!(ops.len(), 2, "both root items in one prompt"); Ok(true) };
+    let yes = |ops: &[ops::AsRoot]| { asked.set(asked.get() + 1); assert_eq!(ops.len(), 2, "both root items in one prompt"); (2, None) };
+    let no = |_: &[ops::AsRoot]| (0, Some(ops::Fail { msg: actions::DISMISSED.into(), partial: false, denied: false }));
     let root = || Some(Box::new(ops::AsRoot::Delete) as Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>);
 
     let (c, u, warn) = batch(&p(&["a", "r1", "b", "r2"]), false, fine, each, root(), yes).unwrap();
     assert_eq!((c.removed.len(), asked.get(), warn.is_none()), (4, 1, true));
     assert!(matches!(u, Some(ops::Undo::Batch(ref v)) if v.len() == 2), "undo covers what you did yourself");
 
-    let (c, _, warn) = batch(&p(&["a", "x", "b", "r1"]), false, fine, each, root(), |_: &[ops::AsRoot]| -> Result<bool, ops::Fail> { panic!("no password after a failure") }).unwrap();
+    let (c, _, warn) = batch(&p(&["a", "x", "b", "r1"]), false, fine, each, root(), |_: &[ops::AsRoot]| -> (usize, Option<ops::Fail>) { panic!("no password after a failure") }).unwrap();
     let warn = warn.unwrap();
     assert_eq!(c.removed, p(&["a"]), "stops at x: b and r1 untouched");
     assert!(warn.msg.contains("“x”") && warn.msg.contains("1 of 4"), "{}", warn.msg);
@@ -2305,15 +2417,24 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
     assert!(e.msg.contains("“x”") && e.msg.contains("a backup") && !e.partial, "{}", e.msg);
 
     assert!(batch(&p(&["x", "a"]), false, fine, each, root(), yes).is_err(), "nothing done: a plain error");
-    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, fine, each, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, fine, each, root(), no).unwrap();
     assert_eq!((c.removed.len(), warn.unwrap().msg.contains("not authenticated")), (1, true), "cancelled password keeps what you did");
     let (_, u, _) = batch(&p(&["a"]), false, fine, each, None, yes).unwrap();
     assert!(matches!(u, Some(ops::Undo::MoveBack { .. })), "one item: a plain undo, not a batch of one");
     assert!(batch(&p(&["r1"]), true, fine, each, root(), yes).is_err(), "already root: no second password");
     // A delete your permissions stopped halfway, then no password: what's gone is gone, so the map must be refreshed.
     let half = |_: &Path| Err(ops::Fail { msg: "permission".into(), partial: true, denied: true });
-    let (_, _, warn) = batch(&p(&["r1"]), false, fine, half, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    let (_, _, warn) = batch(&p(&["r1"]), false, fine, half, root(), no).unwrap();
     assert!(warn.unwrap().partial);
+    // The same when it's another item that stops it.
+    let half = |p: &Path| if disp(p) == "h" { Err(ops::Fail { msg: "permission".into(), partial: true, denied: true }) } else { each(p) };
+    let (_, _, warn) = batch(&p(&["h", "x"]), false, fine, half, root(), no).unwrap();
+    let warn = warn.unwrap();
+    assert!(warn.partial && warn.msg.contains("“x”") && warn.msg.contains("Part of “h” may already be done"), "{}", warn.msg);
+    // Root did one of two: that one is off the map and counted, and what root said is passed on.
+    let one = |_: &[ops::AsRoot]| (1, Some(ops::Fail { msg: "“r2”: busy".into(), partial: true, denied: false }));
+    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, fine, each, root(), one).unwrap();
+    assert_eq!((c.removed, warn.unwrap().msg), (p(&["a", "r1"]), "“r2”: busy (2 of 3 done)".into()));
 }
 
 #[test]

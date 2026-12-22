@@ -63,7 +63,10 @@ fn main() -> eframe::Result {
     // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(list) = ops::AsRoot::parse_all(&args) {
-        let r = std::thread::Builder::new().stack_size(DEEP_STACK).spawn(move || ops::AsRoot::run_all(&list)).unwrap().join().unwrap();
+        let r = std::thread::Builder::new().stack_size(DEEP_STACK).spawn(move || {
+            actions::tell(actions::STARTED);
+            ops::AsRoot::run_all(&list, || actions::tell(actions::DONE))
+        }).unwrap().join().unwrap();
         if let Some(d) = &extracted { let _ = std::fs::remove_dir_all(d); }
         if let Err(e) = r { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
         return Ok(());
