@@ -196,13 +196,18 @@ fn running(done: &str) -> String {
 }
 
 /// The work of `App::run_batch`, apart from the window so tests can run it. `as_root` asks for the password.
-pub(crate) fn batch(paths: &[PathBuf], is_root: bool, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
+/// `check`: whether an item may be changed at all. With several, that's asked about each before the first is changed.
+pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> ops::Result<()>, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
          root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> Result<bool, ops::Fail>) -> Done {
     let mut all = ops::Change { removed: vec![], added: vec![] };
     let (mut undos, mut later, mut ok, mut warn) = (vec![], vec![], 0, None);
     let mut begun = false; // an item left for root is already partly done
     let n = paths.len();
     let name = |p: &Path, e: ops::Fail| if n == 1 { e } else { ops::Fail { msg: format!("“{}”: {}", disp(p), e.msg), ..e } };
+    if n > 1 {
+        // Not readable without a password: `each` finds that too, and root checks again.
+        for p in paths { if let Err(e) = check(p) && !e.denied { return Err(name(p, e)); } }
+    }
     for p in paths {
         match each(p) {
             Ok((c, u)) => { all.removed.extend(c.removed); all.added.extend(c.added); undos.extend(u); ok += 1; }
@@ -854,14 +859,14 @@ impl App {
     /// `each` on every path in order, stopping at the first failure. Paths your own permissions stop
     /// (nothing changed yet) are done last, all together as root after one password, if `root` is given.
     /// `fail` names the action ("Couldn't delete"); `done` is the success message.
-    fn run_batch(&mut self, done: String, fail: &str, paths: Vec<PathBuf>, extra: Option<PathBuf>,
+    fn run_batch(&mut self, (done, fail): (String, &str), paths: Vec<PathBuf>, extra: Option<PathBuf>, check: fn(&Path) -> ops::Result<()>,
                  each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static,
                  root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>) {
         let (n, is_root) = (paths.len(), self.is_root);
         let fail = if n == 1 { format!("{fail} {}", what(&paths)) } else { fail.to_string() };
         let mut involved = paths.clone();
         involved.extend(extra);
-        self.spawn_op(done, fail, involved, move || batch(&paths, is_root, each, root, actions::as_root));
+        self.spawn_op(done, fail, involved, move || batch(&paths, is_root, check, each, root, actions::as_root));
     }
 
     /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was.
@@ -890,6 +895,7 @@ impl App {
             Err(_) => Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true, denied: false }),
         };
         let op = self.op.take().unwrap();
+        self.backups.clear(); // what was a backup may have moved, or a folder became one
         match r {
             Ok((removed, added, undo, warn)) => {
                 if !removed.is_empty() || !added.is_empty() { self.apply(&removed, added); }
@@ -914,9 +920,10 @@ impl App {
     fn trash_paths(&mut self, paths: Vec<PathBuf>) {
         if self.busy() || paths.is_empty() { return; }
         // Not retried as root: root's trash is no use to you, and yours can't hold root's files.
-        self.run_batch(format!("Moved {} to the trash", what(&paths)), "Couldn't trash", paths, None,
+        self.run_batch((format!("Moved {} to the trash", what(&paths)), "Couldn't trash"), paths, None, ops::may_change,
             |p| ops::trash(p).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
-                ops::Fail { msg: "you don't have permission to move it, so it can't go to your trash. Delete permanently asks for your password instead".into(), ..e }
+                let why = if e.msg.starts_with("Permission denied") { "you don't have permission to move it, so it can't go to your trash" } else { &e.msg };
+                ops::Fail { msg: format!("{why}. Delete permanently asks for your password instead"), ..e }
             } else { e }), None);
     }
 
@@ -1016,6 +1023,7 @@ impl App {
         match ask {
             Ask::Unlock { root, what, .. } => {
                 backups::unlock(&root);
+                self.backups.clear();
                 self.toast(format!("Changes unlocked in {what} for 10 minutes. The lock comes back on its own."));
             }
             Ask::Trash { paths } => self.trash_paths(paths),
@@ -1032,15 +1040,15 @@ impl App {
                 let to = dir.join(paths[0].file_name().unwrap_or_default());
                 let d = dir.clone();
                 if copy {
-                    self.run_batch(done, "Couldn't copy", paths, Some(to), move |p| ops::copy_into(p, &dir).map(|c| (c, None)),
+                    self.run_batch((done, "Couldn't copy"), paths, Some(to), |_| Ok(()), move |p| ops::copy_into(p, &dir).map(|c| (c, None)),
                         Some(Box::new(move |p| ops::AsRoot::Copy(p, d.clone()))));
                 } else {
-                    self.run_batch(done, "Couldn't move", paths, Some(to), move |p| ops::move_into(p, &dir).map(|(c, u)| (c, Some(u))),
+                    self.run_batch((done, "Couldn't move"), paths, Some(to), ops::may_change, move |p| ops::move_into(p, &dir).map(|(c, u)| (c, Some(u))),
                         Some(Box::new(move |p| ops::AsRoot::Move(p, d.clone()))));
                 }
             }
             Ask::Delete { paths, .. } => {
-                self.run_batch(format!("Deleted {}", what(&paths)), "Couldn't delete", paths, None, |p| ops::delete(p).map(|c| (c, None)),
+                self.run_batch((format!("Deleted {}", what(&paths)), "Couldn't delete"), paths, None, ops::may_change, |p| ops::delete(p).map(|c| (c, None)),
                     Some(Box::new(ops::AsRoot::Delete)));
             }
         }
@@ -2269,29 +2277,35 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
         if n.starts_with('r') { return Err(ops::Fail { msg: "permission".into(), partial: false, denied: true }); }
         Ok((ops::Change { removed: vec![p.to_path_buf()], added: vec![] }, Some(ops::Undo::MoveBack { now: p.into(), was: p.into() })))
     };
+    let fine = |_: &Path| Ok(());
     let p = |v: &[&str]| v.iter().map(|s| PathBuf::from(format!("/t/{s}"))).collect::<Vec<_>>();
     let asked = std::cell::Cell::new(0);
     let yes = |ops: &[ops::AsRoot]| { asked.set(asked.get() + 1); assert_eq!(ops.len(), 2, "both root items in one prompt"); Ok(true) };
     let root = || Some(Box::new(ops::AsRoot::Delete) as Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>);
 
-    let (c, u, warn) = batch(&p(&["a", "r1", "b", "r2"]), false, each, root(), yes).unwrap();
+    let (c, u, warn) = batch(&p(&["a", "r1", "b", "r2"]), false, fine, each, root(), yes).unwrap();
     assert_eq!((c.removed.len(), asked.get(), warn.is_none()), (4, 1, true));
     assert!(matches!(u, Some(ops::Undo::Batch(ref v)) if v.len() == 2), "undo covers what you did yourself");
 
-    let (c, _, warn) = batch(&p(&["a", "x", "b", "r1"]), false, each, root(), |_: &[ops::AsRoot]| -> Result<bool, ops::Fail> { panic!("no password after a failure") }).unwrap();
+    let (c, _, warn) = batch(&p(&["a", "x", "b", "r1"]), false, fine, each, root(), |_: &[ops::AsRoot]| -> Result<bool, ops::Fail> { panic!("no password after a failure") }).unwrap();
     let warn = warn.unwrap();
     assert_eq!(c.removed, p(&["a"]), "stops at x: b and r1 untouched");
     assert!(warn.msg.contains("“x”") && warn.msg.contains("1 of 4"), "{}", warn.msg);
 
-    assert!(batch(&p(&["x", "a"]), false, each, root(), yes).is_err(), "nothing done: a plain error");
-    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, each, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    // What may not be changed at all is found before the first item is touched.
+    let check = |p: &Path| if disp(p) == "x" { Err(ops::Fail { msg: "a backup".into(), partial: false, denied: false }) } else { Ok(()) };
+    let e = batch(&p(&["a", "x"]), false, check, |_: &Path| panic!("changed something first"), root(), yes).err().unwrap();
+    assert!(e.msg.contains("“x”") && e.msg.contains("a backup") && !e.partial, "{}", e.msg);
+
+    assert!(batch(&p(&["x", "a"]), false, fine, each, root(), yes).is_err(), "nothing done: a plain error");
+    let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, fine, each, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
     assert_eq!((c.removed.len(), warn.unwrap().msg.contains("not authenticated")), (1, true), "cancelled password keeps what you did");
-    let (_, u, _) = batch(&p(&["a"]), false, each, None, yes).unwrap();
+    let (_, u, _) = batch(&p(&["a"]), false, fine, each, None, yes).unwrap();
     assert!(matches!(u, Some(ops::Undo::MoveBack { .. })), "one item: a plain undo, not a batch of one");
-    assert!(batch(&p(&["r1"]), true, each, root(), yes).is_err(), "already root: no second password");
+    assert!(batch(&p(&["r1"]), true, fine, each, root(), yes).is_err(), "already root: no second password");
     // A delete your permissions stopped halfway, then no password: what's gone is gone, so the map must be refreshed.
     let half = |_: &Path| Err(ops::Fail { msg: "permission".into(), partial: true, denied: true });
-    let (_, _, warn) = batch(&p(&["r1"]), false, half, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
+    let (_, _, warn) = batch(&p(&["r1"]), false, fine, half, root(), |_: &[ops::AsRoot]| Ok(false)).unwrap();
     assert!(warn.unwrap().partial);
 }
 

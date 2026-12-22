@@ -120,10 +120,10 @@ Right-click and the Del and F2 keys work the same on the map and in the folder l
 
 bloatmap only reads unless you ask it to do something. Nothing ever overwrites an existing file: if the destination exists, the action stops. A copy is written under a temporary name and only gets its real name once it's complete, so one that fails partway (a full drive, a share that drops out) never leaves a half-written file looking like the real thing. It won't move or delete mount points, bind mounts, btrfs subvolumes or snapshots, and it won't delete a folder (or move it to another drive) if another drive is mounted somewhere inside it. On shared drives it only uses a trash folder that belongs to you, and Restore only works from real trash folders and only puts things back on the same drive. In root mode, copies and moves keep the original owner. Permanent delete always asks first, and the trash is the default.
 
-Backups get extra care, since they're what you reach for on your worst day. bloatmap checks the real location of everything it's about to change, through symlinks and bind mounts and every folder above it:
+Backups get extra care, since they're what you reach for on your worst day. bloatmap checks the real location of everything it's about to change, through symlinks and every folder above it, and looks through everything in a folder before it moves, renames or deletes it. With several items picked, all of them are checked before the first is changed:
 
-- btrfs snapshots (confirmed by the kernel), ZFS snapshots, Snapper snapshots, Borg, restic and Kopia repositories and Windows restore points are never changed. There's no override. You can still look around and copy things out.
-- Timeshift (rsync mode), Back In Time and rsnapshot backups are plain folders, so they're read-only by default. If you really need to change one, you can unlock it after a few warnings, for 10 minutes. The top bar stays red while it's unlocked.
+- btrfs snapshots (confirmed by the kernel, also through bind mounts), ZFS snapshots, Snapper snapshots, Borg, restic and Kopia repositories and Windows restore points are never changed. There's no override. You can still look around and copy things out.
+- Timeshift (rsync mode), Back In Time and rsnapshot backups are plain folders, so they're read-only by default. If you really need to change one, you can unlock it after a few warnings, for 10 minutes. That goes for a folder that has one in it, too. The top bar stays red while it's unlocked.
 - A folder that only has a backup-sounding name gets a note, and nothing else.
 
 A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.

@@ -120,24 +120,41 @@ fn guard(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removing a folder recursively would also empty any drive mounted somewhere inside it.
-fn no_mounts_inside(dir: &Path) -> Result<()> {
-    fn walk(d: &Path, at: (u32, u32, u64)) -> std::io::Result<Option<PathBuf>> {
-        for e in std::fs::read_dir(d)? {
+/// Look through everything in the folder `top` before it goes anywhere: no backup may go along. With
+/// `emptying`, its files are about to be removed one by one, which would also empty any drive or subvolume
+/// mounted somewhere inside.
+fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
+    if !std::fs::symlink_metadata(top)?.is_dir() { return Ok(()); }
+    let (rules, named) = (crate::backups::Rules::read(), real(top)); // backups are recognised by their real path
+    let mut stack = vec![(top.to_path_buf(), where_(top)?, false)];
+    while let Some((d, at, subvol)) = stack.pop() {
+        let shown = named.join(d.strip_prefix(top).expect("inside top"));
+        let entries = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == ErrorKind::NotFound && d != top => continue, // gone since we listed it
+            // Not "nothing there": as root it can be looked into.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(Fail { denied: true, ..fail(format!("{} can't be read, so there's no telling if a backup is in it", shown.display())) }),
+            r => r?,
+        };
+        let mut names = vec![];
+        for e in entries {
             let e = e?;
+            names.push(e.file_name());
             if !e.file_type()?.is_dir() { continue; } // file_type doesn't follow symlinks
             let p = e.path();
-            if where_(&p)? != at { return Ok(Some(p)); }
-            if let Some(m) = walk(&p, at)? { return Ok(Some(m)); }
+            let w = match where_(&p) { Err(e) if e.kind() == ErrorKind::NotFound => continue, w => w? };
+            if emptying && w != at { return Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()))); }
+            if w.2 == at.2 { stack.push((p, w, w != at)); } // another drive mounted there stays where it is
         }
-        Ok(None)
+        if let Some(e) = rules.refusal_below(&shown, &names, subvol) { return Err(fail(e)); }
     }
-    if !std::fs::symlink_metadata(dir)?.is_dir() { return Ok(()); }
-    match walk(dir, where_(dir)?)? {
-        Some(m) => Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", m.display()))),
-        None => Ok(()),
-    }
+    Ok(())
 }
+
+/// `p`, and everything in it, may be moved or renamed.
+fn unprotected(p: &Path) -> Result<()> { not_backup(p)?; nothing_protected_inside(p, false) }
+
+/// The same question about a path from the window, before the first of several items is changed.
+pub(crate) fn may_change(path: &Path) -> Result<()> { pinned([path], |[p]| unprotected(p)) }
 
 /// `p` with its parent folder's symlinks resolved, so "is this inside that" checks can't be fooled.
 fn real(p: &Path) -> PathBuf {
@@ -246,7 +263,7 @@ fn move_path(from: &Path, to: &Path) -> Result<()> {
     if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
     match rename_noreplace(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            no_mounts_inside(from)?;
+            nothing_protected_inside(from, true)?;
             copy_new(from, to, true)?;
             remove(from).map_err(|e| partial(format!("copied to {}, but couldn't remove all of the original: {e}", to.display())))
         }
@@ -408,7 +425,7 @@ pub fn delete(path: &Path) -> Result<Change> {
     pinned([path], |[p]| {
         not_backup(p)?;
         guard(p)?;
-        no_mounts_inside(p)?;
+        nothing_protected_inside(p, true)?;
         // Stopped by permissions partway: finishing as root is still what was asked for.
         remove(p).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })
     })?;
@@ -420,15 +437,15 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
         return Err(fail("names can't be empty or contain /"));
     }
     let to = path.with_file_name(new_name);
-    pinned([path], |[p]| { not_backup(p)?; move_path(p, &p.with_file_name(new_name)) })?;
+    pinned([path], |[p]| { unprotected(p)?; move_path(p, &p.with_file_name(new_name)) })?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
     pinned([path, &to], |[p, to]| {
-        not_backup(p)?;
         not_backup(to)?;
+        unprotected(p)?;
         fits_on(p, to.parent().unwrap())?;
         move_path(p, to)
     })?;
@@ -463,7 +480,7 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
         Undo::MoveBack { now, was } => (|| {
-            pinned([now, was], |[now, was]| { not_backup(now)?; not_backup(was)?; move_path(now, was) })?;
+            pinned([now, was], |[now, was]| { not_backup(was)?; unprotected(now)?; move_path(now, was) })?;
             Ok(Change { removed: vec![now.clone()], added: vec![was.clone()] })
         })(),
         Undo::Batch(_) => {
@@ -496,7 +513,7 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
 
 /// `from` is `path`, pinned.
 fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
-    not_backup(from)?;
+    unprotected(from)?;
     guard(from)?;
     let dev = std::fs::symlink_metadata(from)?.dev();
     let uid = rustix::process::geteuid().as_raw();
@@ -645,13 +662,14 @@ fn trash_rename_move_copy_and_undo() {
 /// An operation to run as root (`bloatmap --as-root …` under pkexec) when the user's own permissions aren't enough.
 /// Root runs the same checked functions, so mounts, backups and overwrites are refused the same way.
 #[derive(Clone, Debug)]
-pub enum AsRoot { /// Carry over "Unlock changes" on this backup; comes before the operations it's for.
-    Unlock(PathBuf), Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
+pub enum AsRoot { /// Carry over "Unlock changes" on this backup, until this Unix time; comes before the operations it's for.
+    Unlock(PathBuf, u64), Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
 
 impl AsRoot {
     pub fn args(&self) -> Vec<OsString> {
+        let until = if let AsRoot::Unlock(_, t) = self { t.to_string() } else { String::new() };
         let (verb, path, arg): (&str, &Path, Option<&OsStr>) = match self {
-            AsRoot::Unlock(p) => ("unlock", p, None),
+            AsRoot::Unlock(p, _) => ("unlock", p, Some(OsStr::new(&until))),
             AsRoot::Delete(p) => ("delete", p, None),
             AsRoot::Rename(p, n) => ("rename", p, Some(OsStr::new(n))),
             AsRoot::Move(p, d) => ("move", p, Some(d.as_os_str())),
@@ -666,7 +684,7 @@ impl AsRoot {
         if flag != "--as-root" { return None; }
         let path = PathBuf::from(path);
         Some(match (verb.to_str()?, rest) {
-            ("unlock", []) => AsRoot::Unlock(path),
+            ("unlock", [t]) => AsRoot::Unlock(path, t.to_str()?.parse().ok()?),
             ("delete", []) => AsRoot::Delete(path),
             ("rename", [n]) => AsRoot::Rename(path, n.to_str()?.to_string()),
             ("move", [d]) => AsRoot::Move(path, d.into()),
@@ -680,26 +698,32 @@ impl AsRoot {
         let mut out = vec![];
         let mut rest = a;
         while !rest.is_empty() {
-            let n = if rest.get(1)? == "delete" || rest.get(1)? == "unlock" { 3 } else { 4 };
+            let n = if rest.get(1)? == "delete" { 3 } else { 4 };
             out.push(AsRoot::parse(rest.get(..n)?)?);
             rest = &rest[n..];
         }
         (!out.is_empty()).then_some(out)
     }
 
-    /// In order, stopping at the first failure; any earlier success makes it partial.
+    /// In order, stopping at the first failure; any earlier success makes it partial. Several: all of them are
+    /// checked for backups before the first is changed.
     pub fn run_all(list: &[AsRoot]) -> Result<()> {
         let mut changed = false;
+        let (unlocks, list): (Vec<_>, Vec<_>) = list.iter().partition(|op| matches!(op, AsRoot::Unlock(..)));
+        for op in unlocks { op.run()?; }
+        if list.len() > 1 {
+            for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p)?; } }
+        }
         list.iter().try_for_each(|op| {
             op.run().map_err(|e| Fail { partial: e.partial || changed, ..e })?;
-            changed |= !matches!(op, AsRoot::Unlock(_));
+            changed = true;
             Ok(())
         })
     }
 
     pub fn run(&self) -> Result<Change> {
         match self {
-            AsRoot::Unlock(p) => { crate::backups::unlock(p); Ok(Change::default()) }
+            AsRoot::Unlock(p, until) => crate::backups::unlock_until(p, *until).map(|()| Change::default()).map_err(fail),
             AsRoot::Delete(p) => delete(p),
             AsRoot::Rename(p, n) => rename(p, n).map(|r| r.0),
             AsRoot::Move(p, d) => move_into(p, d).map(|r| r.0),
@@ -711,7 +735,7 @@ impl AsRoot {
     pub fn change(&self) -> Change {
         let to = |p: &Path, d: &Path| d.join(p.file_name().unwrap_or_default());
         match self {
-            AsRoot::Unlock(_) => Change::default(),
+            AsRoot::Unlock(..) => Change::default(),
             AsRoot::Delete(p) => Change { removed: vec![p.clone()], added: vec![] },
             AsRoot::Rename(p, n) => Change { removed: vec![p.clone()], added: vec![p.with_file_name(n)] },
             AsRoot::Move(p, d) => Change { removed: vec![p.clone()], added: vec![to(p, d)] },
@@ -722,7 +746,7 @@ impl AsRoot {
 
 #[test]
 fn as_root_args_round_trip() {
-    for op in [AsRoot::Unlock("/bk".into()), AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
+    for op in [AsRoot::Unlock("/bk".into(), 1_800_000_000), AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
         assert_eq!(format!("{:?}", AsRoot::parse(&op.args())), format!("{:?}", Some(op)));
     }
     assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
@@ -732,6 +756,57 @@ fn as_root_args_round_trip() {
     assert_eq!(format!("{:?}", AsRoot::parse_all(&args)), format!("{:?}", Some(ops)));
     assert!(AsRoot::parse_all(&args[..args.len() - 1]).is_none(), "a cut-off list is refused whole");
     assert!(AsRoot::parse_all(&[]).is_none());
+    // An unlock is over when it's over, also if the password took that long; and never longer than the window gives.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for t in [now - 1, now + 700] { assert!(AsRoot::Unlock("/bk".into(), t).run().is_err(), "{t}"); }
+}
+
+#[test]
+fn a_folder_with_a_backup_in_it_stays() {
+    let t = crate::test_dir("holds-backup");
+    let _ = std::fs::remove_dir_all(&t);
+    let home_trash = t.join("Trash");
+    let mk = |p: &str, files: &[(&str, &str)]| {
+        std::fs::create_dir_all(t.join(p)).unwrap();
+        for (f, s) in files { std::fs::write(t.join(p).join(f), s).unwrap(); }
+    };
+    mk("borg/a/b/data", &[("0", "chunk")]); mk("borg/a/b", &[("README", "This is a Borg Backup repository.\n")]);
+    for d in ["keys", "snapshots", "data", "index"] { mk(&format!("restic/a/{d}"), &[]); }
+    mk("restic/a", &[("config", "x")]);
+    mk("kopia/a", &[("kopia.repository.f", "{}")]);
+    mk("snapper/.snapshots/7/snapshot", &[("f", "f")]);
+    mk("timeshift/snapshots/2026-12-12_10-00-01/localhost", &[("f", "f")]); mk("timeshift/snapshots/2026-12-12_10-00-01", &[("info.json", "{}")]);
+    mk("bit/a/20261212-100000-123/backup", &[("f", "f")]); mk("bit/a/20261212-100000-123", &[("fileinfo.bz2", "")]);
+    mk("rsnapshot/a/daily.0", &[("f", "f")]); mk("rsnapshot/a/daily.1", &[("f", "f")]);
+    std::fs::create_dir_all(t.join("to")).unwrap();
+    for d in ["borg", "restic", "kopia", "snapper", "timeshift", "bit", "rsnapshot"] {
+        let p = t.join(d);
+        for (how, r) in [("delete", delete(&p).map(|_| ())), ("rename", rename(&p, "x").map(|_| ())), ("move", move_into(&p, &t.join("to")).map(|_| ())),
+            ("trash", trash_with(&p, &home_trash).map(|_| ())), ("undo", undo(Undo::MoveBack { now: p.clone(), was: t.join("x") }).map(|_| ())),
+            ("delete as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())])),
+            ("several as root", AsRoot::run_all(&[AsRoot::Delete(t.join("to")), AsRoot::Delete(p.clone())]))] {
+            let e = r.expect_err(&format!("{how} {d} went through"));
+            assert!(e.msg.contains(" in it is ") && !e.partial && !e.denied, "{how} {d}: {}", e.msg);
+        }
+        assert!(p.is_dir() && t.join("to").is_dir());
+    }
+    // Unlocked on purpose, a plain-folder backup goes along.
+    let ts = std::fs::canonicalize(t.join("timeshift/snapshots/2026-12-12_10-00-01")).unwrap();
+    crate::backups::unlock(&ts);
+    let (_, u) = rename(&t.join("timeshift"), "timeshift-x").map_err(|e| e.msg).unwrap();
+    crate::backups::unlock(&std::fs::canonicalize(t.join("timeshift-x/snapshots/2026-12-12_10-00-01")).unwrap());
+    undo(u).map_err(|e| e.msg).unwrap();
+    crate::backups::lock();
+    // A folder that can't be read might hold one: not "no".
+    if !rustix::process::geteuid().is_root() && has_owners(&t) {
+        use std::os::unix::fs::PermissionsExt;
+        mk("closed/in", &[]);
+        std::fs::set_permissions(t.join("closed/in"), std::fs::Permissions::from_mode(0o0)).unwrap();
+        let e = rename(&t.join("closed"), "x").unwrap_err();
+        assert!(e.denied && e.msg.contains("can't be read"), "{}", e.msg);
+        std::fs::set_permissions(t.join("closed/in"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[cfg(test)]

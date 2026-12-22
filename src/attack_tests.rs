@@ -550,6 +550,26 @@ fn backups_are_never_changed() {
     // Copying out is how people restore: allowed.
     copy_into(&ts.join("etc"), p("/data/restored")).map_err(|e| e.msg).unwrap();
     assert_eq!(read("/data/restored/etc/passwd"), "root\n");
+    // The folders around them can't go either, alone or with others, as you or as root.
+    let count = || crate::scan::scan(p("/data/bk"), &Default::default()).unwrap().nodes.len();
+    let before = count();
+    for d in ["/data/bk", "/data/bk/timeshift", "/data/bk/timeshift/snapshots", "/data/bk/backintime", "/data/bk/backintime/h/u", "/data/bk/.snapshots", "/data/bk/.snapshots/7", "/data/bk/borg", "/data/bk/restic"] {
+        let d = p(d);
+        refused(&format!("delete {}", d.display()), delete(d).map(|_| ()));
+        refused(&format!("trash {}", d.display()), trash(d).map(|_| ()));
+        refused(&format!("rename {}", d.display()), rename(d, "x").map(|_| ()));
+        refused(&format!("move {} to another drive", d.display()), move_into(d, p("/mnt/small")).map(|_| ()));
+        refused(&format!("delete {} as root", d.display()), AsRoot::run_all(&[AsRoot::Delete(d.into())]));
+        refused(&format!("delete {} and a file as root", d.display()), AsRoot::run_all(&[AsRoot::Delete("/data/restored".into()), AsRoot::Delete(d.into())]));
+    }
+    // A link in a backup that leads out of it is part of the backup.
+    let link = ts.join("etc/alternatives");
+    if std::os::unix::fs::symlink("/data/restored", &link).is_ok() {
+        refused("delete a link in a Timeshift backup", delete(&link).map(|_| ()));
+        refused("rename a link in a Timeshift backup", rename(&link, "x").map(|_| ()));
+        std::fs::remove_file(&link).unwrap();
+    }
+    assert_eq!((count(), exists("/data/restored/etc/passwd")), (before, true), "something is gone");
     // A guarded backup can be unlocked on purpose, for a while; a locked one can't.
     backups::unlock(ts_root);
     let (_, u) = rename(&ts.join("etc/passwd"), "passwd.old").map_err(|e| e.msg).expect("unlocked Timeshift backup should allow changes");
@@ -624,8 +644,8 @@ fn password_operations_keep_every_check() {
     assert!(!exists("/data/rootonly/f") && !exists("/data/rootonly/g"));
 }
 
-/// Several items at once (multi-select): a batch stops at the first item it may not change, so
-/// a backup in the middle of a selection stops everything after it, as you, as root, and in undo.
+/// Several items at once (multi-select): a backup in the middle of a selection stops all of it before
+/// anything is changed, as you and as root.
 #[test] #[ignore]
 fn batches_stop_at_a_backup() {
     throwaway_only();
@@ -636,21 +656,19 @@ fn batches_stop_at_a_backup() {
     let borg = PathBuf::from("/data/bk/borg/data/0");
 
     let list = [mk("a"), borg.clone(), mk("c")];
-    let (c, _, warn) = crate::app::batch(&list, false, |p| delete(p).map(|c| (c, None)), None, |_: &[AsRoot]| panic!("no password")).unwrap();
-    let warn = warn.expect("must stop at the backup");
-    println!("    delete a, a backup file, c: {}", warn.msg);
-    assert!(!exists("/data/batch/a") && exists("/data/batch/c") && exists("/data/bk/borg/data/0"), "went past the backup");
-    assert_eq!(c.removed, [d.join("a")]);
+    let e = crate::app::batch(&list, false, may_change, |p| delete(p).map(|c| (c, None)), None, |_: &[AsRoot]| panic!("no password")).map(|_| ()).expect_err("must stop at the backup");
+    println!("    delete a, a backup file, c: {}", e.msg);
+    assert!(list.iter().all(|p| p.exists()), "changed something first");
 
-    // The same list after a password: root stops at the backup too, and says it changed something.
+    // The same list after a password.
     let ops = [AsRoot::Delete(mk("p1")), AsRoot::Delete(borg.clone()), AsRoot::Delete(mk("p2"))];
     let r = AsRoot::run_all(&ops); show(&r);
-    assert!(r.as_ref().is_err_and(|e| e.partial), "root batch must fail as partial");
-    assert!(!exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
+    assert!(r.as_ref().is_err_and(|e| !e.partial), "nothing was changed yet");
+    assert!(exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
 
     // Trash several, then one Ctrl+Z puts them all back.
     let list = [mk("t1"), mk("t2"), mk("t3")];
-    match crate::app::batch(&list, false, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")) {
+    match crate::app::batch(&list, false, may_change, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")) {
         // An SMB share mounted for a user shows every file as theirs, so root has no trash it controls there.
         Err(e) if e.msg.contains("only you control") => {
             assert!(list.iter().all(|p| p.exists()), "trash was refused but something moved");
@@ -667,7 +685,7 @@ fn batches_stop_at_a_backup() {
 
     // Moving several into a backup is refused on the first one; nothing moves.
     let list = [mk("m1"), mk("m2")];
-    let r = crate::app::batch(&list, false, |p| move_into(p, Path::new("/data/bk/borg/data")).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password"));
+    let r = crate::app::batch(&list, false, may_change, |p| move_into(p, Path::new("/data/bk/borg/data")).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password"));
     assert!(r.is_err() && list.iter().all(|p| p.exists()), "moved into a backup");
     std::fs::remove_dir_all(d).unwrap();
 }

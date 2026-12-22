@@ -117,6 +117,14 @@ fn restores_home_and_drive_trash_without_overwriting() {
     assert_eq!(std::fs::read_to_string(t.join("docs/a.txt")).unwrap(), "keep me");
     assert!(it.exists() && info.exists());
 
+    // Deleted from a backup, folders and all: it stays in the trash, and nothing is made in the backup on the way.
+    std::fs::create_dir_all(t.join("borg/data")).unwrap();
+    std::os::unix::fs::symlink(t.join("borg/data"), t.join("link")).unwrap();
+    std::fs::write(t.join("borg/README"), "This is a Borg Backup repository.\n").unwrap();
+    std::fs::write(&info, "[Trash Info]\nPath=link/0/1/a.txt\n").unwrap();
+    assert!(restore(&it, &info).unwrap_err().msg.contains("Borg"));
+    assert!(it.exists() && info.exists() && !t.join("borg/data/0").exists());
+
     assert!(item(&t.join("docs/a.txt")).is_none());
     std::fs::remove_dir_all(&t).unwrap();
 }

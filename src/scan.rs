@@ -62,14 +62,20 @@ fn open_dir(dirfd: impl AsFd, name: &[u8]) -> rustix::io::Result<OwnedFd> {
 /// btrfs: a subvolume whose parent_uuid is set is a snapshot. Unprivileged since Linux 4.18.
 /// If we can't tell, say "snapshot": skipping is safer than double counting or touching it.
 pub(crate) fn is_snapshot(fd: &OwnedFd) -> bool {
-    // struct btrfs_ioctl_get_subvol_info_args: 504 bytes, parent_uuid at offset 312.
+    subvol_info(fd).is_none_or(|i| bytemuck::cast_slice::<u64, u8>(&i)[312..328].iter().any(|&b| b != 0))
+}
+
+/// When the btrfs subvolume `fd` is in was made. A snapshot's top folder has the original's dates instead.
+pub(crate) fn subvol_made(fd: &OwnedFd) -> Option<i64> { subvol_info(fd).map(|i| i[49] as i64) }
+
+fn subvol_info(fd: &OwnedFd) -> Option<[u64; 63]> {
+    // struct btrfs_ioctl_get_subvol_info_args: 504 bytes, parent_uuid at offset 312, otime at 392.
     const SIZE: u64 = 504;
     const IOC: u64 = (2 << 30) | (SIZE << 16) | (0x94 << 8) | 60; // _IOR(0x94, 60, args)
     let mut args = [0u64; 63];
     use rustix::fd::AsRawFd;
     let r = unsafe { libc::ioctl(fd.as_raw_fd(), IOC as _, args.as_mut_ptr()) };
-    let bytes: &[u8] = bytemuck::cast_slice(&args);
-    r != 0 || bytes[312..328].iter().any(|&b| b != 0)
+    (r == 0).then_some(args)
 }
 
 fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {

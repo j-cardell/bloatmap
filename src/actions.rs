@@ -151,7 +151,10 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> Result<bool, crate::ops::Fail> {
         }
         None => { c.arg(std::env::current_exe().map_err(|e| fail(e.to_string(), false))?); }
     }
-    if let Some((root, _)) = crate::backups::unlocked() { c.args(crate::ops::AsRoot::Unlock(root).args()); }
+    if let Some((root, left)) = crate::backups::unlocked() {
+        let until = (std::time::SystemTime::now() + left).duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        c.args(crate::ops::AsRoot::Unlock(root, until).args());
+    }
     let out = c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output().map_err(|e| fail(format!("couldn't start pkexec: {e}"), false))?;
     let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
     match out.status.code() {
