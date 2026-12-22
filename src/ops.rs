@@ -3,8 +3,9 @@
 //! Nothing here ever overwrites: an existing destination is an error, not a replacement.
 use crate::trash;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ impl Undo {
             Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
         }
     }
+    /// How many items it brings back.
+    pub fn count(&self) -> usize { if let Undo::Batch(us) = self { us.len() } else { 1 } }
 }
 
 /// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
@@ -74,7 +77,9 @@ pub(crate) fn proc_path(fd: &OwnedFd) -> PathBuf {
 /// only root can change.
 pub(crate) fn open_dir(dir: &Path) -> Result<OwnedFd> {
     let id = |k| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
-    if !rustix::process::geteuid().is_root() {
+    // One of our own handles (`pinned`) is taken as it is: looking its path up again could lead elsewhere,
+    // and in a rootless container `/proc/self` itself is a link that belongs to nobody we trust.
+    if !rustix::process::geteuid().is_root() || dir.parent() == Some(Path::new("/proc/self/fd")) {
         use rustix::fs::{open, Mode, OFlags};
         return Ok(open(dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(Error::from)?);
     }
@@ -120,24 +125,69 @@ fn guard(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removing a folder recursively would also empty any drive mounted somewhere inside it.
-fn no_mounts_inside(dir: &Path) -> Result<()> {
-    fn walk(d: &Path, at: (u32, u32, u64)) -> std::io::Result<Option<PathBuf>> {
-        for e in std::fs::read_dir(d)? {
+/// Look through everything in the folder `top` before it goes anywhere: no backup may go along. With
+/// `emptying`, its files are about to be removed one by one, which would also empty any drive or subvolume
+/// mounted somewhere inside.
+fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
+    if !std::fs::symlink_metadata(top)?.is_dir() { return Ok(()); }
+    let (rules, named) = (crate::backups::Rules::read(), real(top)); // backups are recognised by their real path
+    let mut stack = vec![(top.to_path_buf(), where_(top)?, false)];
+    while let Some((d, at, subvol)) = stack.pop() {
+        let shown = named.join(d.strip_prefix(top).expect("inside top"));
+        let entries = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == ErrorKind::NotFound && d != top => continue, // gone since we listed it
+            // Not "nothing there": as root it can be looked into.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(Fail { denied: true, ..fail(format!("{} can't be read, so there's no telling if a backup is in it", shown.display())) }),
+            r => r?,
+        };
+        let mut names = vec![];
+        for e in entries {
             let e = e?;
+            names.push(e.file_name());
             if !e.file_type()?.is_dir() { continue; } // file_type doesn't follow symlinks
             let p = e.path();
-            if where_(&p)? != at { return Ok(Some(p)); }
-            if let Some(m) = walk(&p, at)? { return Ok(Some(m)); }
+            let w = match where_(&p) { Err(e) if e.kind() == ErrorKind::NotFound => continue, w => w? };
+            if emptying && w != at { return Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()))); }
+            if w.2 == at.2 { stack.push((p, w, w != at)); } // another drive mounted there stays where it is
         }
-        Ok(None)
+        if let Some(e) = rules.refusal_below(&shown, &names, subvol) { return Err(fail(e)); }
     }
-    if !std::fs::symlink_metadata(dir)?.is_dir() { return Ok(()); }
-    match walk(dir, where_(dir)?)? {
-        Some(m) => Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", m.display()))),
-        None => Ok(()),
-    }
+    Ok(())
 }
+
+/// `p`, and everything in it, may be moved or renamed.
+fn unprotected(p: &Path) -> Result<()> {
+    not_backup(p)?;
+    // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
+    let p_real = real(p);
+    if let Some(m) = mount_points().into_iter().find(|m| m.starts_with(&p_real) && *m != p_real) {
+        return Err(fail(format!("{} in it is another drive or mount, and that would go along. Unmount it first", m.display())));
+    }
+    nothing_protected_inside(p, false)
+}
+
+/// Everything mounted right now.
+fn mount_points() -> Vec<PathBuf> {
+    let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    text.split(|&b| b == b'\n').filter_map(|l| l.split(|&b| b == b' ').nth(4)).map(unescape_mount).collect()
+}
+
+/// A path as the kernel writes it in its lists: space, tab, newline and backslash as `\040` and so on.
+fn unescape_mount(s: &[u8]) -> PathBuf {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let code = s.get(i + 1..i + 4).filter(|d| s[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match code {
+            Some(d) => { out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8).wrapping_add(c - b'0'))); i += 4; }
+            None => { out.push(s[i]); i += 1; }
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+/// The same question about a path from the window, before the first of several items is changed.
+pub(crate) fn may_change(path: &Path) -> Result<()> { pinned([path], |[p]| unprotected(p)) }
 
 /// `p` with its parent folder's symlinks resolved, so "is this inside that" checks can't be fooled.
 fn real(p: &Path) -> PathBuf {
@@ -147,7 +197,55 @@ fn real(p: &Path) -> PathBuf {
     }
 }
 
+fn disp_name(p: &Path) -> String { p.file_name().unwrap_or_default().to_string_lossy().into_owned() }
+
 fn name_of(path: &Path) -> Result<OsString> { Ok(path.file_name().ok_or_else(|| fail("no file name"))?.to_os_string()) }
+
+/// Whether something has this name. Only "not found" means no: a share that has dropped answers every
+/// question with an error.
+fn is_there(p: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(p) { Ok(_) => Ok(true), Err(e) if e.kind() == ErrorKind::NotFound => Ok(false), Err(e) => Err(e) }
+}
+
+/// The names in the folder of `p` that are its own but for upper and lower case.
+fn same_but_case(p: &Path) -> std::io::Result<Vec<OsString>> {
+    let low = |n: &OsStr| n.to_string_lossy().to_lowercase();
+    let want = low(p.file_name().unwrap_or_default());
+    let list = std::fs::read_dir(p.parent().unwrap_or(Path::new("/")))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+    Ok(list.into_iter().filter(|n| low(n) == want).collect())
+}
+
+/// Whether `from` and `to` are one file whose name only changes between upper and lower case, on a drive that
+/// takes both for the same name (FAT, exFAT, SMB, ext4 with casefold). Then the folder lists only the old one,
+/// though the new one is "there" too. Not by inode number: SMB makes those up.
+fn only_case_differs(from: &Path, to: &Path) -> bool {
+    real(from).parent() == real(to).parent() && from.file_name() != to.file_name()
+        && same_but_case(to).is_ok_and(|n| n.len() == 1 && Some(n[0].as_os_str()) == from.file_name())
+}
+
+/// Rename through another name: asked directly, those drives say yes and leave the name as it was.
+fn change_case(from: &Path, to: &Path) -> Result<()> {
+    let mut via = name_of(to)?;
+    via.push(format!(".renaming-{}", std::process::id()));
+    let via = to.with_file_name(via);
+    rename_noreplace(from, &via)?;
+    // SMB remembers for a second or so that a name was there. Until then it refuses, or says yes and does
+    // nothing. The folder's list knows better.
+    let give = |name: &Path| -> std::io::Result<()> {
+        for wait in [200, 1100, 1500, 2500, 0] { // asking all the time would keep the old answer alive
+            match rename_noreplace(&via, name) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && same_but_case(name)?.is_empty() => {}
+                r => { r?; if !is_there(&via)? { return Ok(()); } }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
+        Err(Error::other("the drive didn't take the new name"))
+    };
+    give(to).map_err(|e| match give(from) {
+        Ok(()) => e.into(),
+        Err(_) => partial(format!("{e}; it's called {} now", via.display())),
+    })
+}
 
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
@@ -159,7 +257,7 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         // NFS, SMB and some FUSE drives don't support the no-replace flag at all.
         // shortcut: check-then-rename can lose a race with someone creating `to` at that moment; fine for network drives.
         Err(Errno::INVAL) => {
-            if std::fs::symlink_metadata(to).is_ok() { return Err(exists()); }
+            if is_there(to)? { return Err(exists()); }
             std::fs::rename(from, to).map_err(|e| if e.raw_os_error() == Some(libc::EINVAL) {
                 Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
             } else { e })
@@ -171,20 +269,20 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// FAT and exFAT don't store owners: everything belongs to whoever mounted the drive.
 const MSDOS: i64 = 0x4d44;
 const EXFAT: i64 = 0x2011_BAB0;
+const SMB2: i64 = 0xFE53_4D42;
+const CIFS: i64 = 0xFF53_4D42;
 fn fs_type(p: &Path) -> i64 { rustix::fs::statfs(p).map_or(0, |s| s.f_type) }
 fn has_owners(p: &Path) -> bool { !matches!(fs_type(p), MSDOS | EXFAT) }
 
-const BTRFS: i64 = 0x9123_683E;
-const BCACHEFS: i64 = 0xca45_1a4e;
 const EXT4: i64 = 0xEF53; // ext2/3/4 share it
 
-/// Say before copying, not after an hour, when it can't work: FAT (most USB sticks) can't hold a file of
-/// 4 GiB or more, FAT, exFAT and most SMB shares can't hold symlinks, and a copy to another drive needs
-/// that much free space there. Hardlinked files are counted once per name, because the copy makes each
-/// one a separate file.
-fn fits_on(path: &Path, dir: &Path) -> Result<()> {
+/// Say before copying, not after an hour, when it can't work: sockets, pipes and devices can't be copied,
+/// FAT (most USB sticks) can't hold a file of 4 GiB or more, FAT, exFAT and most SMB shares can't hold
+/// symlinks, and a copy needs that much free space, unless the drive can share it with the original.
+/// Hardlinked files are counted once per name, because the copy makes each one a separate file.
+pub(crate) fn fits_on(path: &Path, dir: &Path, moving: bool) -> Result<()> {
     #[derive(Default)]
-    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64 }
+    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64, special: Option<PathBuf> }
     fn walk(p: &Path, w: &mut Walk) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
         if m.is_dir() {
@@ -195,34 +293,52 @@ fn fits_on(path: &Path, dir: &Path) -> Result<()> {
             if w.biggest.as_ref().is_none_or(|b| m.len() > b.0) { w.biggest = Some((m.len(), p.into())); }
         } else if m.is_symlink() {
             w.symlinks += 1;
-        }
+        } else { w.special.get_or_insert_with(|| p.into()); }
     }
     let (from, to) = (fs_type(path), fs_type(dir));
-    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-    // Same drive: a rename or a reflink, no new space. btrfs/bcachefs subvolumes show as different
-    // devices but still reflink. shortcut: two separate btrfs drives skip the space check too; the copy
-    // then fails when full and cleans up, as before.
-    let same = dev(path) == dev(dir) || (from == to && matches!(to, BTRFS | BCACHEFS));
-    let fat = to == MSDOS && from != MSDOS;
-    if same && !fat { return Ok(()); }
+    let dev = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.dev()).ok();
+    let same = dev(path) == dev(&dir.join("."));
+    if moving && same { return Ok(()); } // a rename: nothing is copied
     let mut w = Walk::default();
     walk(path, &mut w);
-    if let Some((len, p)) = w.biggest.filter(|b| fat && b.0 > u32::MAX as u64) {
+    if let Some(p) = w.special { return Err(fail(format!("{} is a socket, pipe or device, and those can't be copied", p.display()))); }
+    if let Some((len, p)) = w.biggest.as_ref().filter(|b| to == MSDOS && from != MSDOS && b.0 > u32::MAX as u64) {
         return Err(fail(format!(
             "“{}” is {:.1} GB, and this drive is FAT, which can't hold a single file of 4 GiB (4.29 GB) or more. Reformatting the drive as exFAT would fit it",
-            p.file_name().unwrap_or_default().to_string_lossy(), len as f64 / 1e9)));
+            p.file_name().unwrap_or_default().to_string_lossy(), *len as f64 / 1e9)));
     }
-    if same { return Ok(()); }
-    if w.symlinks > 0 && !holds_symlinks(dir) {
+    if w.symlinks > 0 && !same && !holds_symlinks(dir) {
         return Err(fail(format!("it has {} symlink{}, and this drive can't store symlinks (FAT, exFAT and most SMB shares can't)",
             w.symlinks, if w.symlinks == 1 { "" } else { "s" })));
     }
-    let Ok(s) = rustix::fs::statvfs(dir) else { return Ok(()) }; // can't tell: let the copy find out
+    // Some drives (FUSE) don't say how big they are. Then the copy has to find out.
+    let Some(s) = rustix::fs::statvfs(dir).ok().filter(|s| s.f_blocks > 0) else { return Ok(()) };
     // Root may use ext4's reserved blocks; btrfs's raw free count includes space nobody can use.
     let free = if to == EXT4 && rustix::process::geteuid().is_root() { s.f_bfree } else { s.f_bavail } * s.f_frsize;
-    if w.total <= free { return Ok(()); }
+    // shortcut: the biggest file speaks for all; if others can't share space, the copy fails when the drive is full and cleans up.
+    if w.total <= free || w.biggest.is_some_and(|(_, p)| can_clone(&p, dir)) { return Ok(()); }
     let links = if w.linked > 0 { format!(" That counts {} hardlinked files once per name, since copies of them are separate files.", w.linked) } else { String::new() };
     Err(fail(format!("this needs {:.1} GB and the drive has {:.1} GB free.{links}", w.total as f64 / 1e9, free as f64 / 1e9)))
+}
+
+/// Make `out` share its contents with `src` (a reflink): instant, and no extra space. btrfs, XFS and
+/// bcachefs can, within one drive.
+fn clone(src: &std::fs::File, out: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x40049409;
+    // SAFETY: both fds are open for the duration of the call.
+    unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, src.as_raw_fd()) == 0 }
+}
+
+/// Whether a copy of `file` in `dir` can share its space, found by making one and removing it. The
+/// filesystem type can't tell: ext4 never can, and on btrfs it depends on the file (`chattr +C`).
+fn can_clone(file: &Path, dir: &Path) -> bool {
+    let Ok(src) = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file) else { return false };
+    let probe = dir.join(format!("{PART}test-{}", std::process::id()));
+    let Ok(out) = std::fs::File::options().write(true).create_new(true).open(&probe) else { return false };
+    let ok = clone(&src, &out);
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 /// Whether symlinks can be made in `dir`, found by making one and removing it. The filesystem type can't
@@ -239,18 +355,139 @@ fn holds_symlinks(dir: &Path) -> bool {
 fn no_symlinks(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) }
 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
-/// everything, then remove the original; if the copy fails, the partial copy is removed and the original
-/// is untouched.
-fn move_path(from: &Path, to: &Path) -> Result<()> {
+/// everything, then remove what was copied from the original; if the copy fails, the partial copy is
+/// removed and the original is untouched.
+pub(crate) fn move_path(from: &Path, to: &Path) -> Result<()> {
     guard(from)?;
     if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
+    // Once SMB has been asked about the new name, it holds on to it and no longer takes the rename: don't ask.
+    if matches!(to.parent().map(fs_type), Some(SMB2 | CIFS)) && only_case_differs(from, to) { return change_case(from, to); }
     match rename_noreplace(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            no_mounts_inside(from)?;
-            copy_new(from, to, true)?;
-            remove(from).map_err(|e| partial(format!("copied to {}, but couldn't remove all of the original: {e}", to.display())))
+            nothing_protected_inside(from, true)?;
+            removable(from)?;
+            let copied = copy_new(from, to, true)?;
+            finish_move(from, to, &copied)
         }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && only_case_differs(from, to) => change_case(from, to),
         r => Ok(r?),
+    }
+}
+
+/// Whether your permissions let you remove `top` and everything in it, asked before an hour of copying.
+fn removable(top: &Path) -> Result<()> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+    use rustix::io::Errno;
+    let me = rustix::process::geteuid();
+    let no = |p: &Path| Fail { denied: true, ..fail(format!("you don't have permission to remove {}", p.display())) };
+    let may_empty = |d: &Path| match accessat(CWD, d, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS) {
+        Ok(()) => Ok(()),
+        Err(Errno::ACCESS | Errno::PERM) => Err(no(d)),
+        Err(Errno::ROFS) => Err(fail("the drive it's on is read-only, so it can be copied but not moved")),
+        Err(e) => Err(Error::from(e).into()),
+    };
+    // In a sticky folder like /tmp, only the owner of a file (or of the folder) may remove it.
+    let sticky = |d: &Path| -> std::io::Result<bool> { let m = std::fs::metadata(d)?; Ok(m.mode() & 0o1000 != 0 && m.uid() != me.as_raw()) };
+    let parent = top.parent().unwrap_or(Path::new("/"));
+    may_empty(parent)?;
+    if me.is_root() { return Ok(()); }
+    if sticky(parent)? && std::fs::symlink_metadata(top)?.uid() != me.as_raw() { return Err(no(top)); }
+    let mut stack = if std::fs::symlink_metadata(top)?.is_dir() { vec![top.to_path_buf()] } else { vec![] };
+    while let Some(d) = stack.pop() {
+        let sticky = sticky(&d)?;
+        for (i, e) in std::fs::read_dir(&d)?.enumerate() {
+            let e = e?;
+            if i == 0 { may_empty(&d)?; } // an empty folder needs no permission of its own
+            if sticky && e.metadata()?.uid() != me.as_raw() { return Err(no(&e.path())); }
+            if e.file_type()?.is_dir() { stack.push(e.path()); }
+        }
+    }
+    Ok(())
+}
+
+/// What a copy took, so that a move removes that from the original and nothing else.
+#[derive(Debug)]
+enum Copied { Item(Stamp), Folder(HashMap<OsString, Copied>) }
+
+/// How something looked when its copy began. No inode number: FAT and some shares make those up as they go.
+#[derive(Debug)]
+struct Stamp { dev: u64, size: i64, modified: (i64, i64), changed: (i64, i64), links: u64 }
+
+impl Stamp {
+    fn of(st: &rustix::fs::Stat) -> Stamp {
+        Stamp { dev: st.st_dev, size: st.st_size, modified: (st.st_mtime as _, st.st_mtime_nsec as _), changed: (st.st_ctime as _, st.st_ctime_nsec as _), links: st.st_nlink as _ }
+    }
+    fn still(&self, now: &Stamp) -> bool {
+        (self.dev, self.size, self.modified) == (now.dev, now.size, now.modified)
+            // Removing another name of the same file changes this time too.
+            && (self.changed == now.changed || self.links > 1)
+    }
+}
+
+/// The second half of a move to another drive: the copy is at `to`, now the original goes. Not files that
+/// were added or changed since they were copied: those stay, and are named.
+fn finish_move(from: &Path, to: &Path, copied: &Copied) -> Result<()> {
+    // The copy got its real name after the drive last confirmed it.
+    let landed = || -> std::io::Result<()> { Ok(rustix::fs::syncfs(std::fs::File::open(to.parent().unwrap_or(Path::new("/")))?)?) };
+    landed().map_err(|e| partial(format!("copied to {}, but the drive didn't confirm it ({e}), so the original is still there too", to.display())))?;
+    let mut rest = Rest::default();
+    let parent = open_dir(from.parent().unwrap_or(Path::new("/")))?;
+    remove_copied(parent.as_fd(), &name_of(from)?, copied, from, &mut rest);
+    if let Some((p, e)) = rest.error { return Err(partial(format!("copied to {}, but couldn't remove all of the original: {}: {e}", to.display(), p.display()))); }
+    if rest.changed.is_empty() { return Ok(()); }
+    let names: Vec<_> = rest.changed.iter().take(3).map(|p| p.display().to_string()).collect();
+    let more = match rest.changed.len() - names.len() { 0 => String::new(), n => format!(" and {n} more") };
+    Err(partial(format!("copied to {}, but these were added or changed meanwhile, so they're still where they were: {}{more}", to.display(), names.join(", "))))
+}
+
+#[derive(Default)]
+struct Rest { changed: Vec<PathBuf>, error: Option<(PathBuf, Error)> }
+
+/// Remove `name` in `dir` as far as it's what was copied, through open folder handles. `at`: its path, for messages.
+fn remove_copied(dir: BorrowedFd, name: &OsStr, copied: &Copied, at: &Path, rest: &mut Rest) {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, Mode, OFlags};
+    use rustix::io::Errno;
+    let check = |r: rustix::io::Result<()>, rest: &mut Rest| match r {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::LOOP | Errno::ISDIR) => rest.changed.push(at.into()), // it became something else
+        Err(e) => { rest.error.get_or_insert((at.into(), e.into())); }
+    };
+    match copied {
+        Copied::Item(was) => match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            // shortcut: a change in the instant between this look and the removal is missed; Linux has no "remove if unchanged".
+            Ok(st) if was.still(&Stamp::of(&st)) => check(unlinkat(dir, name, AtFlags::empty()), rest),
+            Ok(_) => rest.changed.push(at.into()),
+            Err(e) => check(Err(e), rest),
+        },
+        Copied::Folder(items) => {
+            let fd = match openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(e) => return check(Err(e), rest),
+            };
+            let before = rest.changed.len();
+            for (n, c) in items { remove_copied(fd.as_fd(), n, c, &at.join(n), rest); }
+            for e in Dir::read_from(&fd).into_iter().flatten().flatten() {
+                let n = OsStr::from_bytes(e.file_name().to_bytes());
+                if n != "." && n != ".." && !items.contains_key(n) { rest.changed.push(at.join(n)); }
+            }
+            // Plain rmdir: it only takes an empty folder.
+            if rest.changed.len() == before && rest.error.is_none() { check(unlinkat(dir, name, AtFlags::REMOVEDIR), rest); }
+        }
+    }
+}
+
+/// Remove a copy that didn't work out. Its folders may already be read-only, like the originals.
+fn discard(copy: &Path) -> std::io::Result<()> {
+    fn open_up(p: &Path) {
+        use rustix::fs::{open, Mode, OFlags};
+        let Ok(fd) = open(p, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) else { return };
+        let at = proc_path(&fd);
+        let _ = std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        for e in std::fs::read_dir(&at).into_iter().flatten().flatten() { if e.file_type().is_ok_and(|t| t.is_dir()) { open_up(&e.path()); } }
+    }
+    match remove(copy) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => { open_up(copy); remove(copy) }
+        r => r,
     }
 }
 
@@ -265,38 +502,33 @@ pub(crate) const PART: &str = ".bloatmap-part-";
 /// Copied under a hidden name and renamed once complete, so a crash or a kill never leaves a
 /// half-written file under the real name, where it would pass for the finished copy.
 /// `moving`: the original goes away after this, so keep its group too (a copy gets the group new files get there).
-fn copy_new(from: &Path, to: &Path, moving: bool) -> Result<()> {
+fn copy_new(from: &Path, to: &Path, moving: bool) -> Result<Copied> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    // Only "not found" means it isn't there: a share that has dropped answers every question with an error.
-    let exists = |p: &Path| std::fs::symlink_metadata(p).map_or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }, |_| Ok(true));
-    if exists(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
+    if is_there(to)? { return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display())).into()); }
     let tmp = to.with_file_name(format!("{PART}{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    if exists(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
-    if let Err(e) = copy_all(from, &tmp, moving).and_then(|()| rename_noreplace(&tmp, to)) {
-        return match remove(&tmp) {
-            Ok(()) => Err(e.into()),
-            Err(_) if exists(&tmp).is_ok_and(|x| !x) => Err(e.into()),
-            Err(r) => Err(partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", tmp.display()))),
-        };
-    }
-    Ok(())
+    if is_there(&tmp)? { return Err(fail(format!("{} is in the way", tmp.display()))); }
+    copy_all(from, &tmp, moving).and_then(|c| rename_noreplace(&tmp, to).map(|()| c)).map_err(|e| match discard(&tmp) {
+        Ok(()) => e.into(),
+        Err(_) if is_there(&tmp).is_ok_and(|x| !x) => e.into(),
+        Err(r) => partial(format!("{e}; and the partial copy at {} couldn't be removed: {r}", tmp.display())),
+    })
 }
 
 /// Copy `from` to `to`, which must not exist yet. After the two parent folders are opened, everything
 /// goes through open folder handles and never follows a symlink, so nobody can redirect the copy by
 /// swapping a folder for a symlink partway through, on either side.
-fn copy_all(from: &Path, to: &Path, moving: bool) -> std::io::Result<()> {
+fn copy_all(from: &Path, to: &Path, moving: bool) -> std::io::Result<Copied> {
     use rustix::fs::{open, Mode, OFlags};
     let parent = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     let name = |p: &Path| p.file_name().map(|n| n.to_os_string()).ok_or_else(|| Error::other("no file name"));
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let (src, dst) = (open(parent(from), flags, Mode::empty())?, open(parent(to), flags, Mode::empty())?);
-    copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?, moving)?;
+    let copied = copy_at(src.as_fd(), &name(from)?, dst.as_fd(), &name(to)?, moving, &mut None)?;
     // Written data can still fail to reach the drive after write() said yes (a share that stalls, a stick
     // pulled out), and closing a file doesn't report it. syncfs reports any such failure on this drive
     // since `dst` was opened, so a copy that didn't really land is never renamed into place as finished.
     rustix::fs::syncfs(&dst)?;
-    Ok(())
+    Ok(copied)
 }
 
 /// The original's times, for the copy. Setting them is best effort: FAT rounds to 2 s and some shares
@@ -324,8 +556,10 @@ fn copy_xattrs(from: BorrowedFd, to: BorrowedFd, owned: bool) {
     }
 }
 
+/// `top`: the copy's own top folder (drive and inode), once it's made. Coming across it in the original means
+/// the copy is being made inside what it copies, through a second mount, and would never end.
 // shortcut: hardlinks inside a copied folder become separate files (fits_on counts the space); keep them if people ask.
-fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, moving: bool) -> std::io::Result<()> {
+fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, moving: bool, top: &mut Option<(u64, u64)>) -> std::io::Result<Copied> {
     use rustix::fs::{fchmod, fchown, fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid};
     let root = rustix::process::geteuid().is_root();
     let st = statat(src, sname, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -345,7 +579,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
             }
         } else if moving { let _ = rustix::fs::chownat(dst, dname, None, owner.1, AtFlags::SYMLINK_NOFOLLOW); }
         let _ = rustix::fs::utimensat(dst, dname, &times(&st), AtFlags::SYMLINK_NOFOLLOW);
-        return Ok(());
+        return Ok(Copied::Item(Stamp::of(&st)));
     }
     if kind != FileType::Directory && kind != FileType::RegularFile {
         return Err(Error::other(format!("can't copy special file {}", sname.to_string_lossy()))); // never opened: devices can react to that
@@ -353,6 +587,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
     let fd = openat(src, sname, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| if e == rustix::io::Errno::LOOP { changed() } else { e.into() })?;
     let st = fstat(&fd)?;
     if FileType::from_raw_mode(st.st_mode) != kind { return Err(changed()); }
+    if *top == Some((st.st_dev, st.st_ino)) { return Err(Error::other("can't copy a folder into itself")); }
     // As root, copies keep their owner: otherwise a user's setuid program would become a root-owned
     // setuid copy, and a user's files moved across drives would end up belonging to root. Where the
     // owner can't be set (FAT, or root on NFS), the copy keeps the mode minus setuid/setgid.
@@ -365,8 +600,11 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
                 r => r.map(|()| true),
             };
         }
-        // You can give a file to any group you're in. If that fails, setgid would now mean the wrong group.
-        if moving && fchown(fd, None, owner.1).is_err() { drop(&mut mode, 0o2000); }
+        // The copy is yours, so someone else's setuid program would now run as you. You can give a file to
+        // any group you're in; with another group than the original's, setgid would mean the wrong one.
+        if moving { let _ = fchown(fd, None, owner.1); }
+        if st.st_uid != rustix::process::geteuid().as_raw() { drop(&mut mode, 0o4000); }
+        if fstat(fd)?.st_gid != st.st_gid { drop(&mut mode, 0o2000); }
         Ok(false)
     };
     // FAT and exFAT refuse setuid, setgid and sticky (a shared folder's mode) instead of ignoring them.
@@ -379,38 +617,42 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
         // NOFOLLOW: if someone swapped a symlink in, this fails. A real folder of theirs could still be
         // swapped in, but nothing is redirected: every name inside is created fresh (EXCL) or fails.
         let out = openat(dst, dname, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|_| changed())?;
+        if top.is_none() { let o = fstat(&out)?; *top = Some((o.st_dev, o.st_ino)); }
+        let mut items = HashMap::new();
         for e in Dir::read_from(&fd)? {
             let e = e?;
             let n = OsStr::from_bytes(e.file_name().to_bytes());
-            if n != "." && n != ".." { copy_at(fd.as_fd(), n, out.as_fd(), n, moving)?; }
+            if n == "." || n == ".." { continue; }
+            let c = copy_at(fd.as_fd(), n, out.as_fd(), n, moving, top)?;
+            if moving { items.insert(n.to_os_string(), c); }
         }
         let owned = own(out.as_fd())?; // before the mode: chown clears setuid/setgid
         copy_xattrs(fd.as_fd(), out.as_fd(), owned);
         chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st)); // last: filling the folder changed its time
+        Ok(Copied::Folder(items))
     } else {
         let out = openat(dst, dname, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?;
         let owned = own(out.as_fd())?;
         let (mut src, mut out) = (std::fs::File::from(fd), std::fs::File::from(out));
-        // Reflink when the filesystem can (btrfs, XFS, bcachefs on one drive): instant, no extra space.
-        use std::os::fd::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x40049409;
-        // SAFETY: both fds are open for the duration of the call.
-        if unsafe { libc::ioctl(out.as_raw_fd(), FICLONE, src.as_raw_fd()) } != 0 { std::io::copy(&mut src, &mut out)?; }
+        if !clone(&src, &out) { std::io::copy(&mut src, &mut out)?; }
         copy_xattrs(src.as_fd(), out.as_fd(), owned); // after the contents: writing clears capabilities
         chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st));
+        // As it was before the first byte was read: a change since then shows, also one while copying.
+        Ok(Copied::Item(Stamp::of(&st)))
     }
-    Ok(())
 }
 
 pub fn delete(path: &Path) -> Result<Change> {
     pinned([path], |[p]| {
         not_backup(p)?;
         guard(p)?;
-        no_mounts_inside(p)?;
+        nothing_protected_inside(p, true)?;
         // Stopped by permissions partway: finishing as root is still what was asked for.
-        remove(p).map_err(|e| Fail { denied: e.kind() == ErrorKind::PermissionDenied, ..partial(e.to_string()) })
+        // A single file is there or gone; of a folder, some may be gone already.
+        let is_dir = std::fs::symlink_metadata(p)?.is_dir();
+        remove(p).map_err(|e| Fail { partial: is_dir, ..e.into() })
     })?;
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
@@ -420,16 +662,16 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
         return Err(fail("names can't be empty or contain /"));
     }
     let to = path.with_file_name(new_name);
-    pinned([path], |[p]| { not_backup(p)?; move_path(p, &p.with_file_name(new_name)) })?;
+    pinned([path], |[p]| { unprotected(p)?; move_path(p, &p.with_file_name(new_name)) })?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
 }
 
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
     pinned([path, &to], |[p, to]| {
-        not_backup(p)?;
         not_backup(to)?;
-        fits_on(p, to.parent().unwrap())?;
+        unprotected(p)?;
+        fits_on(p, to.parent().unwrap(), true)?;
         move_path(p, to)
     })?;
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
@@ -440,8 +682,8 @@ pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
     pinned([path, &to], |[p, to]| {
         not_backup(to)?; // copying out of a backup is how people restore files: allowed
         if real(to).starts_with(real(p)) { return Err(fail("can't copy a folder into itself")); }
-        fits_on(p, to.parent().unwrap())?;
-        copy_new(p, to, false)
+        fits_on(p, to.parent().unwrap(), false)?;
+        copy_new(p, to, false).map(|_| ())
     })?;
     Ok(Change { removed: vec![], added: vec![to] })
 }
@@ -457,25 +699,44 @@ pub fn undo(u: Undo) -> Result<Change> {
 /// Undo newest first, stopping at the first failure. Returns what was undone, why it stopped, and what is
 /// still left to undo: the failed step too, unless it changed something itself (then it can't be retried).
 pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
+    // What was purged from the trash or removed since can't come back: that step is over, or it would block
+    // every undo before it for good.
+    let gone = |u: &Undo| match u {
+        Undo::Restore { item: p, .. } | Undo::MoveBack { now: p, .. } => is_there(p).is_ok_and(|x| !x).then(|| disp_name(p)),
+        Undo::Batch(_) => None,
+    };
+    let no_longer = |names: &[String]| {
+        let shown: Vec<_> = names.iter().take(3).map(|n| format!("“{n}”")).collect();
+        let more = match names.len() - shown.len() { 0 => String::new(), n => format!(" and {n} more") };
+        fail(format!("{}{more} {} there any more, so {} can't be brought back", shown.join(", "), if names.len() == 1 { "isn't" } else { "aren't" }, if names.len() == 1 { "it" } else { "they" }))
+    };
+    if let Some(n) = gone(&u) { return (Change::default(), Some(no_longer(&[n])), None); }
     let r: Result<Change> = match &u {
         Undo::Restore { item, info } => (|| {
             let dest = trash::restore(item, info)?;
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
         Undo::MoveBack { now, was } => (|| {
-            pinned([now, was], |[now, was]| { not_backup(now)?; not_backup(was)?; move_path(now, was) })?;
+            pinned([now, was], |[now, was]| {
+                unprotected(now)?;
+                // The same file in the same folder is already checked, and on SMB only asking about the old name
+                // makes it look taken.
+                if !only_case_differs(now, was) { not_backup(was)?; }
+                move_path(now, was)
+            })?;
             Ok(Change { removed: vec![now.clone()], added: vec![was.clone()] })
         })(),
         Undo::Batch(_) => {
             let Undo::Batch(mut us) = u else { unreachable!() };
-            let mut all = Change::default();
+            let (mut all, mut lost) = (Change::default(), vec![]);
             while let Some(u) = us.pop() {
+                if let Some(n) = gone(&u) { lost.push(n); continue; }
                 let (c, e, left) = undo_some(u);
                 all.removed.extend(c.removed);
                 all.added.extend(c.added);
                 if e.is_some() { us.extend(left); return (all, e, (!us.is_empty()).then_some(Undo::Batch(us))); }
             }
-            return (all, None, None);
+            return (all, (!lost.is_empty()).then(|| no_longer(&lost)), None);
         }
     };
     match r {
@@ -484,9 +745,35 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
     }
 }
 
+/// Open `files` and `info` of the trash `dir`, made if they aren't there. Someone else could have made it first
+/// on a shared drive, or put a link in its place: each folder is opened without following links and checked,
+/// and what's in it is only made and opened through that, so nothing is ever made where a link leads.
+fn open_trash(dir: &Path, uid: u32, home: bool) -> Result<(OwnedFd, OwnedFd)> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use rustix::io::Errno;
+    let unusable = |e: Error| if home { e.into() } else { fail(format!("this drive has no trash you can use ({e}); delete permanently instead")) };
+    let part = |at: &OwnedFd, name: &OsStr, shown: &Path| -> Result<OwnedFd> {
+        let not_ours = || fail(format!("{} isn't a trash folder that only you control; delete permanently instead", shown.display()));
+        match mkdirat(at, name, Mode::RWXU) { Ok(()) | Err(Errno::EXIST) => {} Err(e) => return Err(unusable(e.into())) }
+        let fd = openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| if matches!(e, Errno::NOTDIR | Errno::LOOP) { not_ours() } else { unusable(e.into()) })?;
+        let it = proc_path(&fd).join(".");
+        let open_to_others = || -> std::io::Result<bool> { Ok(std::fs::metadata(&it)?.mode() & 0o022 != 0) };
+        if std::fs::metadata(&it)?.uid() != uid && has_owners(&it) { return Err(not_ours()); }
+        // Yours, only made too open (a umask of 002, or an older version of bloatmap): that can be put right.
+        if open_to_others()? { let _ = std::fs::set_permissions(&it, std::os::unix::fs::PermissionsExt::from_mode(0o700)); }
+        if open_to_others()? { return Err(fail(format!("this drive lets everyone change everything, also a trash at {}; delete permanently instead", shown.display()))); }
+        Ok(fd)
+    };
+    let above = dir.parent().unwrap_or(Path::new("/"));
+    if home { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(above)?; }
+    let fd = part(&open_dir(above)?, &name_of(dir)?, dir)?;
+    Ok((part(&fd, "files".as_ref(), &dir.join("files"))?, part(&fd, "info".as_ref(), &dir.join("info"))?))
+}
+
 /// Move to the desktop trash (freedesktop.org spec), the same one file managers use.
 pub fn trash(path: &Path) -> Result<(Change, Undo)> {
-    trash_with(path, &trash::home())
+    trash_with(path, trash::home())
 }
 
 fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
@@ -496,42 +783,39 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
 
 /// `from` is `path`, pinned.
 fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
-    not_backup(from)?;
+    unprotected(from)?;
     guard(from)?;
-    let dev = std::fs::symlink_metadata(from)?.dev();
     let uid = rustix::process::geteuid().as_raw();
-    // Home trash if it's on the same drive; otherwise the drive's own trash, which stores paths relative to the drive.
-    let near = home_trash.ancestors().find_map(|a| std::fs::metadata(a).ok()).map(|m| m.dev());
-    let (dir, top) = if near == Some(dev) {
-        std::fs::create_dir_all(home_trash)?;
+    let path_real = real(from);
+    if trash::item_in(&path_real, home_trash).is_some() { return Err(fail("it's already in the trash")); }
+    // Home trash if it's on the same mount (a rename can't cross from one to another, even of the same drive);
+    // otherwise the drive's own trash, which stores paths relative to the drive.
+    let at = where_(from)?;
+    let same = |d: &Path| where_(&d.join(".")).is_ok_and(|w| w == at);
+    let near = home_trash.ancestors().find(|a| std::fs::metadata(a).is_ok());
+    let (dir, top) = if near.is_some_and(same) {
         (home_trash.to_path_buf(), None)
     } else {
-        let mut top = path.parent().unwrap_or(path);
-        while let Some(p) = top.parent() && std::fs::metadata(p).is_ok_and(|m| m.dev() == dev) { top = p; }
+        let mut top = path_real.parent().unwrap_or(&path_real);
+        while let Some(p) = top.parent() && same(p) { top = p; }
         let shared = top.join(".Trash");
         let ok_shared = std::fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0); // must be sticky
         let dir = if ok_shared { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
-            .map_err(|e| fail(format!("this drive has no trash you can use ({e}); delete permanently instead")))?;
         (dir, Some(top.to_path_buf()))
     };
-    for d in ["files", "info"] { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(d))?; }
-    // Someone else could have made the folder first (or a symlink in its place) on a shared drive.
-    let (files, infos) = (open_dir(&dir.join("files"))?, open_dir(&dir.join("info"))?);
-    for d in [dir.clone(), dir.join("files"), dir.join("info"), proc_path(&files).join("."), proc_path(&infos).join(".")] {
-        let m = std::fs::symlink_metadata(&d)?;
-        if !m.is_dir() || (m.uid() != uid && has_owners(&d)) || m.mode() & 0o022 != 0 {
-            return Err(fail(format!("{} isn't a trash folder that only you control; delete permanently instead", d.display())));
-        }
-    }
-    let rel = match &top { Some(t) => path.strip_prefix(t).unwrap_or(path), None => path };
+    if dir.starts_with(&path_real) { return Err(fail("the trash itself is in there, so it can't go into it")); }
+    if path_real.starts_with(&dir) { return Err(fail("it's already in the trash")); }
+    let (files, infos) = open_trash(&dir, uid, top.is_none())?;
+    let rel = match &top { Some(t) => path_real.strip_prefix(t).unwrap_or(&path_real), None => &path_real };
     let encoded = &crate::actions::file_uri(rel)["file://".len()..];
     let content = format!("[Trash Info]\nPath={encoded}\nDeletionDate={}\n", local_time());
     let name = name_of(path)?;
     // Reserve a name by creating its .trashinfo exclusively (as the spec says), then move the item in.
     for k in 1..10_000 {
-        let mut n = name.clone();
-        if k > 1 { n.push(format!(".{k}")); }
+        let more = if k > 1 { format!(".{k}") } else { String::new() };
+        // Room for ".trashinfo": names can be 255 bytes. Restoring uses the full name in there.
+        let mut n = shortened(&name, 255 - ".trashinfo".len() - more.len());
+        n.push(more);
         let mut info_name = n.clone();
         info_name.push(".trashinfo");
         let (info, info_at) = (dir.join("info").join(&info_name), proc_path(&infos).join(&info_name));
@@ -552,6 +836,14 @@ fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, 
         }
     }
     Err(fail("too many items with this name in the trash"))
+}
+
+/// The first `max` bytes of a name, not cutting a letter in half.
+fn shortened(name: &OsStr, max: usize) -> OsString {
+    let b = name.as_bytes();
+    let mut end = b.len().min(max);
+    while end < b.len() && end > 0 && b[end] & 0xC0 == 0x80 { end -= 1; }
+    OsStr::from_bytes(&b[..end]).to_os_string()
 }
 
 pub(crate) fn local_time() -> String { // 2026-12-21T16:05:09
@@ -629,9 +921,15 @@ fn trash_rename_move_copy_and_undo() {
         // Sparse, so no real space. NTFS doesn't make sparse files: there it would need the space, and fails.
         if std::fs::File::create(big.join("a")).unwrap().set_len(1 << 40).is_ok() {
             std::fs::hard_link(big.join("a"), big.join("b")).unwrap();
-            let e = copy_into(&big, &other).unwrap_err().msg;
-            assert!(e.contains("2199.0 GB") && e.contains("2 hardlinked files"), "{e}");
-            assert!(std::fs::read_dir(&other).unwrap().next().is_none(), "nothing written");
+            // Only the question: really copying it would fill the drive if the answer is ever wrong.
+            for moving in [false, true] {
+                let e = match fits_on(&big, &other, moving) { Err(e) => e.msg, Ok(()) => { assert!(can_clone(&big.join("a"), &other)); break; } };
+                assert!(e.contains("2199.0 GB") && e.contains("2 hardlinked files"), "{e}");
+            }
+            // On its own drive a move is a rename, but a copy needs the space too, where it can't be shared.
+            fits_on(&big, &work, true).unwrap();
+            assert_eq!(fits_on(&big, &work, false).is_ok(), can_clone(&big.join("a"), &work));
+            for d in [&other, &work] { assert!(std::fs::read_dir(d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(PART)), "a test file left behind"); }
         }
     }
     std::fs::remove_dir_all(&other).unwrap();
@@ -645,13 +943,14 @@ fn trash_rename_move_copy_and_undo() {
 /// An operation to run as root (`bloatmap --as-root …` under pkexec) when the user's own permissions aren't enough.
 /// Root runs the same checked functions, so mounts, backups and overwrites are refused the same way.
 #[derive(Clone, Debug)]
-pub enum AsRoot { /// Carry over "Unlock changes" on this backup; comes before the operations it's for.
-    Unlock(PathBuf), Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
+pub enum AsRoot { /// Carry over "Unlock changes" on this backup, until this Unix time; comes before the operations it's for.
+    Unlock(PathBuf, u64), Delete(PathBuf), Rename(PathBuf, String), Move(PathBuf, PathBuf), Copy(PathBuf, PathBuf) }
 
 impl AsRoot {
     pub fn args(&self) -> Vec<OsString> {
+        let until = if let AsRoot::Unlock(_, t) = self { t.to_string() } else { String::new() };
         let (verb, path, arg): (&str, &Path, Option<&OsStr>) = match self {
-            AsRoot::Unlock(p) => ("unlock", p, None),
+            AsRoot::Unlock(p, _) => ("unlock", p, Some(OsStr::new(&until))),
             AsRoot::Delete(p) => ("delete", p, None),
             AsRoot::Rename(p, n) => ("rename", p, Some(OsStr::new(n))),
             AsRoot::Move(p, d) => ("move", p, Some(d.as_os_str())),
@@ -664,13 +963,15 @@ impl AsRoot {
     pub fn parse(a: &[OsString]) -> Option<AsRoot> {
         let [flag, verb, path, rest @ ..] = a else { return None };
         if flag != "--as-root" { return None; }
-        let path = PathBuf::from(path);
+        // Root starts in another folder, where a relative path would mean something else.
+        let full = |p: &OsString| Some(PathBuf::from(p)).filter(|p| p.is_absolute());
+        let path = full(path)?;
         Some(match (verb.to_str()?, rest) {
-            ("unlock", []) => AsRoot::Unlock(path),
+            ("unlock", [t]) => AsRoot::Unlock(path, t.to_str()?.parse().ok()?),
             ("delete", []) => AsRoot::Delete(path),
             ("rename", [n]) => AsRoot::Rename(path, n.to_str()?.to_string()),
-            ("move", [d]) => AsRoot::Move(path, d.into()),
-            ("copy", [d]) => AsRoot::Copy(path, d.into()),
+            ("move", [d]) => AsRoot::Move(path, full(d)?),
+            ("copy", [d]) => AsRoot::Copy(path, full(d)?),
             _ => return None,
         })
     }
@@ -680,26 +981,39 @@ impl AsRoot {
         let mut out = vec![];
         let mut rest = a;
         while !rest.is_empty() {
-            let n = if rest.get(1)? == "delete" || rest.get(1)? == "unlock" { 3 } else { 4 };
+            let n = if rest.get(1)? == "delete" { 3 } else { 4 };
             out.push(AsRoot::parse(rest.get(..n)?)?);
             rest = &rest[n..];
         }
         (!out.is_empty()).then_some(out)
     }
 
-    /// In order, stopping at the first failure; any earlier success makes it partial.
-    pub fn run_all(list: &[AsRoot]) -> Result<()> {
+    /// In order, stopping at the first failure; any earlier success makes it partial. Several: all of them are
+    /// checked for backups before the first is changed. `done` is called after each one that worked.
+    pub fn run_all(list: &[AsRoot], mut done: impl FnMut()) -> Result<()> {
         let mut changed = false;
+        let (unlocks, list): (Vec<_>, Vec<_>) = list.iter().partition(|op| matches!(op, AsRoot::Unlock(..)));
+        for op in unlocks { op.run()?; }
+        if list.len() > 1 {
+            for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p).map_err(|e| op.named(e))?; } }
+        }
         list.iter().try_for_each(|op| {
-            op.run().map_err(|e| Fail { partial: e.partial || changed, ..e })?;
-            changed |= !matches!(op, AsRoot::Unlock(_));
+            op.run().map_err(|e| { let e = Fail { partial: e.partial || changed, ..e }; if list.len() > 1 { op.named(e) } else { e } })?;
+            changed = true;
+            done();
             Ok(())
         })
     }
 
+    /// `e`, saying which item it's about.
+    fn named(&self, e: Fail) -> Fail {
+        let (AsRoot::Unlock(p, _) | AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) | AsRoot::Copy(p, _)) = self;
+        Fail { msg: format!("“{}”: {}", disp_name(p), e.msg), ..e }
+    }
+
     pub fn run(&self) -> Result<Change> {
         match self {
-            AsRoot::Unlock(p) => { crate::backups::unlock(p); Ok(Change::default()) }
+            AsRoot::Unlock(p, until) => crate::backups::unlock_until(p, *until).map(|()| Change::default()).map_err(fail),
             AsRoot::Delete(p) => delete(p),
             AsRoot::Rename(p, n) => rename(p, n).map(|r| r.0),
             AsRoot::Move(p, d) => move_into(p, d).map(|r| r.0),
@@ -711,7 +1025,7 @@ impl AsRoot {
     pub fn change(&self) -> Change {
         let to = |p: &Path, d: &Path| d.join(p.file_name().unwrap_or_default());
         match self {
-            AsRoot::Unlock(_) => Change::default(),
+            AsRoot::Unlock(..) => Change::default(),
             AsRoot::Delete(p) => Change { removed: vec![p.clone()], added: vec![] },
             AsRoot::Rename(p, n) => Change { removed: vec![p.clone()], added: vec![p.with_file_name(n)] },
             AsRoot::Move(p, d) => Change { removed: vec![p.clone()], added: vec![to(p, d)] },
@@ -722,16 +1036,293 @@ impl AsRoot {
 
 #[test]
 fn as_root_args_round_trip() {
-    for op in [AsRoot::Unlock("/bk".into()), AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
+    for op in [AsRoot::Unlock("/bk".into(), 1_800_000_000), AsRoot::Delete("/a b/c".into()), AsRoot::Rename("/x/--y".into(), "-n".into()), AsRoot::Move("/p".into(), "/d".into()), AsRoot::Copy("/p".into(), "/d".into())] {
         assert_eq!(format!("{:?}", AsRoot::parse(&op.args())), format!("{:?}", Some(op)));
     }
     assert!(AsRoot::parse(&["--as-root".into(), "chmod".into(), "/etc".into()]).is_none());
+    for a in [["delete", "x"].as_slice(), &["copy", "/a", "backup"], &["move", "/a", "./b"], &["move", "a", "/b"]] {
+        let a: Vec<OsString> = std::iter::once("--as-root").chain(a.iter().copied()).map(Into::into).collect();
+        assert!(AsRoot::parse(&a).is_none(), "a relative path means another place as root: {a:?}");
+    }
     assert!(AsRoot::parse(&["--as-root".into(), "delete".into(), "/etc".into(), "extra".into()]).is_none());
-    let ops = [AsRoot::Delete("/a".into()), AsRoot::Move("/b".into(), "/d".into()), AsRoot::Delete("--as-root".into())];
+    let ops = [AsRoot::Delete("/a".into()), AsRoot::Move("/b".into(), "/d".into()), AsRoot::Rename("/c".into(), "--as-root".into())];
     let args: Vec<OsString> = ops.iter().flat_map(AsRoot::args).collect();
     assert_eq!(format!("{:?}", AsRoot::parse_all(&args)), format!("{:?}", Some(ops)));
     assert!(AsRoot::parse_all(&args[..args.len() - 1]).is_none(), "a cut-off list is refused whole");
     assert!(AsRoot::parse_all(&[]).is_none());
+    // An unlock is over when it's over, also if the password took that long; and never longer than the window gives.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for t in [now - 1, now + 700] { assert!(AsRoot::Unlock("/bk".into(), t).run().is_err(), "{t}"); }
+}
+
+#[test]
+fn a_folder_with_a_backup_in_it_stays() {
+    let t = crate::test_dir("holds-backup");
+    let _ = std::fs::remove_dir_all(&t);
+    let home_trash = t.join("Trash");
+    let mk = |p: &str, files: &[(&str, &str)]| {
+        std::fs::create_dir_all(t.join(p)).unwrap();
+        for (f, s) in files { std::fs::write(t.join(p).join(f), s).unwrap(); }
+    };
+    mk("borg/a/b/data", &[("0", "chunk")]); mk("borg/a/b", &[("README", "This is a Borg Backup repository.\n")]);
+    for d in ["keys", "snapshots", "data", "index"] { mk(&format!("restic/a/{d}"), &[]); }
+    mk("restic/a", &[("config", "x")]);
+    mk("kopia/a", &[("kopia.repository.f", "{}")]);
+    mk("snapper/.snapshots/7/snapshot", &[("f", "f")]);
+    mk("timeshift/snapshots/2026-12-12_10-00-01/localhost", &[("f", "f")]); mk("timeshift/snapshots/2026-12-12_10-00-01", &[("info.json", "{}")]);
+    mk("bit/a/20261212-100000-123/backup", &[("f", "f")]); mk("bit/a/20261212-100000-123", &[("fileinfo.bz2", "")]);
+    mk("rsnapshot/a/daily.0", &[("f", "f")]); mk("rsnapshot/a/daily.1", &[("f", "f")]);
+    std::fs::create_dir_all(t.join("to")).unwrap();
+    for d in ["borg", "restic", "kopia", "snapper", "timeshift", "bit", "rsnapshot"] {
+        let p = t.join(d);
+        for (how, r) in [("delete", delete(&p).map(|_| ())), ("rename", rename(&p, "x").map(|_| ())), ("move", move_into(&p, &t.join("to")).map(|_| ())),
+            ("trash", trash_with(&p, &home_trash).map(|_| ())), ("undo", undo(Undo::MoveBack { now: p.clone(), was: t.join("x") }).map(|_| ())),
+            ("delete as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())], || ())),
+            ("several as root", AsRoot::run_all(&[AsRoot::Delete(t.join("to")), AsRoot::Delete(p.clone())], || panic!("changed something first")))] {
+            let e = r.expect_err(&format!("{how} {d} went through"));
+            assert!(e.msg.contains(" in it is ") && !e.partial && !e.denied, "{how} {d}: {}", e.msg);
+        }
+        assert!(p.is_dir() && t.join("to").is_dir());
+    }
+    // Unlocked on purpose, a plain-folder backup goes along.
+    let ts = std::fs::canonicalize(t.join("timeshift/snapshots/2026-12-12_10-00-01")).unwrap();
+    crate::backups::unlock(&ts);
+    let (_, u) = rename(&t.join("timeshift"), "timeshift-x").map_err(|e| e.msg).unwrap();
+    crate::backups::unlock(&std::fs::canonicalize(t.join("timeshift-x/snapshots/2026-12-12_10-00-01")).unwrap());
+    undo(u).map_err(|e| e.msg).unwrap();
+    crate::backups::lock();
+    // A folder that can't be read might hold one: not "no".
+    if !rustix::process::geteuid().is_root() && has_owners(&t) {
+        use std::os::unix::fs::PermissionsExt;
+        mk("closed/in", &[]);
+        std::fs::set_permissions(t.join("closed/in"), std::fs::Permissions::from_mode(0o0)).unwrap();
+        let e = rename(&t.join("closed"), "x").unwrap_err();
+        assert!(e.denied && e.msg.contains("can't be read"), "{}", e.msg);
+        std::fs::set_permissions(t.join("closed/in"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn the_trash_takes_what_it_can_and_says_why_not() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let t = crate::test_dir("trash-odd");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("share")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    let bin = t.join("share/Trash");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+    let put = |n: &OsStr| { let p = t.join(n); std::fs::write(&p, "x").unwrap(); p };
+    // Made as open as a umask of 002 leaves it, by hand or by an older version: put right, not refused.
+    if has_owners(&t) {
+        for d in ["share/Trash", "share/Trash/files", "share/Trash/info"] {
+            std::fs::create_dir(t.join(d)).unwrap();
+            std::fs::set_permissions(t.join(d), std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let (_, u) = trash_with(&put("a".as_ref()), &bin).map_err(|e| e.msg).unwrap();
+        for d in [&bin, &bin.join("files"), &bin.join("info")] { assert_eq!(mode(d) & 0o022, 0, "{}", d.display()); }
+        undo(u).unwrap();
+        // New: private from the start.
+        std::fs::remove_dir_all(&bin).unwrap();
+        trash_with(&put("a".as_ref()), &bin).unwrap();
+        assert_eq!((mode(&bin), mode(&bin.join("info"))), (0o700, 0o700));
+    }
+    // Longer than ".trashinfo" leaves room for, twice, also with letters of several bytes.
+    for long in ["n".repeat(251), "ü".repeat(127)] {
+        let mut undos = vec![];
+        for _ in 0..2 { undos.push(trash_with(&put(long.as_ref()), &bin).map_err(|e| e.msg).unwrap().1); }
+        assert!(undo(undos.pop().unwrap()).unwrap().added[0].ends_with(&long), "back under its full name");
+    }
+    // A name that isn't UTF-8 is found again.
+    let odd = OsStr::from_bytes(b"caf\xe9");
+    if std::fs::write(t.join(odd), "x").is_ok() {
+        let (c, _) = trash_with(&t.join(odd), &bin).unwrap();
+        assert!(trash::item_in(&c.added[0], &bin).is_some());
+    }
+    // Already in there, or the trash is in it.
+    let (c, _) = trash_with(&put("b".as_ref()), &bin).unwrap();
+    for p in [c.added[0].clone(), bin.join("files"), bin.join("info")] {
+        let e = trash_with(&p, &bin).unwrap_err().msg;
+        assert!(e.contains("already in the trash"), "{}: {e}", p.display());
+    }
+    for p in [t.join("share"), bin.clone()] {
+        let e = trash_with(&p, &bin).unwrap_err().msg;
+        assert!(e.contains("the trash itself is in there"), "{}: {e}", p.display());
+    }
+    // A link where the trash or a part of it should be: nothing is made behind it.
+    std::fs::create_dir(t.join("elsewhere")).unwrap();
+    std::fs::create_dir(t.join("bin3")).unwrap();
+    if symlink("elsewhere", t.join("bin2")).is_ok() && symlink("../elsewhere", t.join("bin3/files")).is_ok() {
+        let f = put("c".as_ref());
+        for b in ["bin2", "bin3"] { assert!(trash_with(&f, &t.join(b)).unwrap_err().msg.contains("only you control"), "{b}"); }
+        assert!(f.is_file() && std::fs::read_dir(t.join("elsewhere")).unwrap().next().is_none(), "made something behind the link");
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn a_refused_delete_says_whether_something_may_be_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() { return; } // nothing is refused
+    let t = crate::test_dir("refused-delete");
+    std::fs::create_dir_all(t.join("closed/sub")).unwrap();
+    std::fs::write(t.join("closed/f"), "f").unwrap();
+    let mode = |m| std::fs::set_permissions(t.join("closed"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::write(t.join("closed/probe"), "").is_err() { // else a drive without permissions
+        let e = delete(&t.join("closed/f")).unwrap_err();
+        assert!(e.denied && !e.partial, "a file is still all there");
+        let e = delete(&t.join("closed")).unwrap_err();
+        assert!(e.denied && e.partial);
+    }
+    mode(0o755);
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn undo_goes_on_without_what_is_gone() {
+    let t = crate::test_dir("undo-gone");
+    let _ = std::fs::remove_dir_all(&t);
+    let (home_trash, work) = (t.join("Trash"), t.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let mut us = vec![];
+    for n in ["a", "b", "c", "d"] { std::fs::write(work.join(n), n).unwrap(); us.push(trash_with(&work.join(n), &home_trash).unwrap().1); }
+    // "b" and "d" were purged from the trash meanwhile.
+    for n in ["b", "d"] { std::fs::remove_file(home_trash.join("files").join(n)).unwrap(); }
+    let (c, e, left) = undo_some(Undo::Batch(us));
+    assert_eq!(c.added, [work.join("c"), work.join("a")]);
+    let e = e.unwrap();
+    assert!(e.msg.contains("“d”, “b” aren't there any more") && !e.denied, "{}", e.msg);
+    assert!(left.is_none(), "nothing to try again");
+    // A single one, and a rename whose file was removed.
+    let (_, u) = trash_with(&work.join("a"), &home_trash).unwrap();
+    std::fs::remove_file(home_trash.join("files/a")).unwrap();
+    assert!(matches!(undo_some(u), (_, Some(e), None) if e.msg.contains("isn't there any more")));
+    let (_, u) = rename(&work.join("c"), "c2").unwrap();
+    std::fs::remove_file(work.join("c2")).unwrap();
+    assert!(matches!(undo_some(u), (_, Some(_), None)));
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn mount_points_are_read_like_the_kernel_writes_them() {
+    assert_eq!(unescape_mount(br"/mnt/My\040Disk\134x\0a"), Path::new(r"/mnt/My Disk\x\0a"));
+    assert!(mount_points().iter().any(|m| m == Path::new("/proc")));
+}
+
+#[test]
+fn a_move_to_another_drive_only_removes_what_it_copied() {
+    use std::os::unix::fs::symlink;
+    let t = crate::test_dir("move-changed");
+    let _ = std::fs::remove_dir_all(&t);
+    let (from, to) = (t.join("from"), t.join("to"));
+    std::fs::create_dir_all(from.join("sub/deep")).unwrap();
+    std::fs::create_dir_all(from.join("done")).unwrap();
+    for f in ["same", "edited", "replaced", "gone", "sub/deep/f", "done/f"] { std::fs::write(from.join(f), "old").unwrap(); }
+    let links = symlink("same", from.join("link")).is_ok() && symlink("same", from.join("relinked")).is_ok();
+    std::fs::hard_link(from.join("done/f"), from.join("done/other-name")).unwrap();
+    let names = |d: &Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); v.sort(); v };
+    // Between the copy and the removal: what an editor, a download and a cleanup would do.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let copied = copy_new(&from, &to, true).map_err(|e| e.msg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(from.join("edited"), "new").unwrap(); // the same length
+    std::fs::write(from.join("tmp"), "new").unwrap();
+    std::fs::rename(from.join("tmp"), from.join("replaced")).unwrap();
+    std::fs::remove_file(from.join("gone")).unwrap();
+    std::fs::write(from.join("sub/deep/added"), "new").unwrap();
+    if links { std::fs::remove_file(from.join("relinked")).unwrap(); symlink("added", from.join("relinked")).unwrap(); }
+    let e = finish_move(&from, &to, &copied).unwrap_err();
+    assert!(e.partial && !e.denied && e.msg.contains("added or changed meanwhile"), "{}", e.msg);
+    for (f, s) in [("edited", "new"), ("replaced", "new"), ("sub/deep/added", "new")] { assert_eq!(std::fs::read_to_string(from.join(f)).unwrap(), s, "{f}"); }
+    assert_eq!(names(&from), if links { vec!["edited", "relinked", "replaced", "sub"] } else { vec!["edited", "replaced", "sub"] }, "the rest is gone");
+    assert_eq!(names(&from.join("sub/deep")), ["added"]);
+    for f in ["same", "edited", "replaced", "gone", "sub/deep/f", "done/f", "done/other-name"] { assert_eq!(std::fs::read_to_string(to.join(f)).unwrap(), "old", "{f}"); }
+    // Nothing changed: all of it goes. And a single file saved over meanwhile stays.
+    let copied = copy_new(&from, &t.join("to2"), true).map_err(|e| e.msg).unwrap();
+    finish_move(&from, &t.join("to2"), &copied).map_err(|e| e.msg).unwrap();
+    assert!(!from.exists());
+    std::fs::write(&from, "old").unwrap();
+    let copied = copy_new(&from, &t.join("to3"), true).map_err(|e| e.msg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&from, "new").unwrap();
+    assert!(finish_move(&from, &t.join("to3"), &copied).unwrap_err().partial);
+    assert_eq!(std::fs::read_to_string(&from).unwrap(), "new");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn what_cant_be_moved_or_copied_is_known_before_copying() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::test_dir("move-refused");
+    let _ = std::fs::remove_dir_all(&t);
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    std::fs::create_dir_all(t.join("tree/ro/in")).unwrap();
+    std::fs::create_dir_all(t.join("tree/empty")).unwrap();
+    for f in ["tree/f", "tree/ro/in/f"] { std::fs::write(t.join(f), "x").unwrap(); }
+    removable(&t.join("tree")).map_err(|e| e.msg).unwrap();
+    if !rustix::process::geteuid().is_root() && has_owners(&t) {
+        mode(&t.join("tree/empty"), 0o555);
+        removable(&t.join("tree")).map_err(|e| e.msg).expect("an empty folder needs no permission of its own");
+        mode(&t.join("tree/ro/in"), 0o555);
+        mode(&t.join("tree/ro"), 0o555);
+        // The folder it's in, a folder in it, and someone else's file in a sticky folder.
+        for p in ["tree/ro/in/f", "tree/ro/in", "tree"] {
+            let e = removable(&t.join(p)).unwrap_err();
+            assert!(e.denied && !e.partial && e.msg.contains("permission to remove"), "{p}: {}", e.msg);
+        }
+        let shared = std::fs::read_dir("/tmp").unwrap().flatten().find(|e| e.metadata().is_ok_and(|m| m.uid() == 0));
+        if let Some(e) = shared.filter(|_| std::fs::metadata("/tmp").is_ok_and(|m| m.mode() & 0o1000 != 0 && m.uid() == 0)) {
+            assert!(removable(&e.path()).unwrap_err().denied, "{} is root's, in a sticky folder", e.path().display());
+        }
+        // A move to another drive says so before copying, and can be retried as root.
+        let other = std::env::temp_dir().join(format!("bloatmap-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        if std::fs::metadata(&other).unwrap().dev() != std::fs::metadata(&t).unwrap().dev() {
+            let e = move_into(&t.join("tree"), &other).unwrap_err();
+            assert!(e.denied && !e.partial, "{}", e.msg);
+            assert!(std::fs::read_dir(&other).unwrap().next().is_none(), "copied it anyway");
+        }
+        std::fs::remove_dir_all(&other).unwrap();
+        // A copy of read-only folders that fails later on can still be cleaned up.
+        copy_new(&t.join("tree"), &t.join("copy"), false).map_err(|e| e.msg).unwrap();
+        assert!(remove(&t.join("copy")).is_err());
+        discard(&t.join("copy")).unwrap();
+        assert!(!t.join("copy").exists());
+        for p in ["tree/ro", "tree/ro/in"] { mode(&t.join(p), 0o755); }
+        // Someone else's setuid program must not become one that runs as you.
+        let tool = ["/usr/bin/su", "/bin/su", "/usr/bin/passwd"].iter().map(Path::new).find(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o4004 == 0o4004));
+        if let Some(p) = tool {
+            copy_into(p, &t).map_err(|e| e.msg).unwrap();
+            let m = std::fs::metadata(t.join(p.file_name().unwrap())).unwrap();
+            assert_eq!(m.mode() & 0o7000, 0, "{:o}", m.mode());
+            assert_ne!(m.mode() & 0o111, 0, "still a program");
+        }
+    }
+    // A pipe somewhere inside is found before anything is copied.
+    if rustix::fs::mkfifoat(rustix::fs::CWD, t.join("tree/ro/in/pipe"), rustix::fs::Mode::RWXU).is_ok() {
+        std::fs::create_dir(t.join("to")).unwrap();
+        let e = copy_into(&t.join("tree"), &t.join("to")).unwrap_err();
+        assert!(e.msg.contains("ro/in/pipe is a socket, pipe or device") && !e.denied, "{}", e.msg);
+        assert!(std::fs::read_dir(t.join("to")).unwrap().next().is_none());
+        move_into(&t.join("tree"), &t.join("to")).map_err(|e| e.msg).expect("on the same drive it's a rename");
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn very_deep_folders_are_copied() {
+    crate::raise_open_files();
+    let t = crate::test_dir("deep");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("to")).unwrap();
+    let deep: PathBuf = std::iter::repeat_n("d", 1200).collect();
+    std::fs::create_dir_all(t.join("a").join(&deep)).unwrap();
+    std::fs::write(t.join("a").join(&deep).join("f"), "x").unwrap();
+    let t2 = t.clone();
+    std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || copy_into(&t2.join("a"), &t2.join("to")).map_err(|e| e.msg).unwrap()).unwrap().join().unwrap();
+    assert_eq!(std::fs::read_to_string(t.join("to/a").join(&deep).join("f")).unwrap(), "x");
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[cfg(test)]

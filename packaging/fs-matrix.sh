@@ -97,11 +97,11 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         fi
         echo "== $fs ($(findmnt -no FSTYPE,OPTIONS $m | cut -c1-70))"
         for u in root alice; do # the whole normal test suite with its files on this filesystem (it needs hardlinks and symlinks)
-            case $fs in vfat|exfat|nfs|nfs3|smb) continue ;; esac
+            case $fs in vfat|exfat|nfs|nfs3|smb) echo "  SKIPPED test suite as $u: it needs links and a drive that belongs to you"; continue ;; esac
             d=$m/$u-suite-$fs; runuser -u $u -- mkdir -p $d # per filesystem: NFS v4.2 and v3 share one export
             if out=$(cd / && timeout 600 runuser -u $u -- env BM_TESTDIR=$d HOME=$(eval echo ~$u) /t --test-threads=1 2>&1); then
                 echo "  ok      test suite as $u: $(grep -o '[0-9]* passed' <<<"$out")"
-            else echo "  BROKEN  test suite as $u"; fails=$((fails+1)); grep -E 'panicked|^---- |assert' <<<"$out" | head -8 | sed 's/^ */            /'; fi
+            else echo "  BROKEN  test suite as $u"; fails=$((fails+1)); grep -E 'panicked|^---- |assert' <<<"$out" | head -8 | sed 's/^ */            /' || true; fi
         done
         if [ ${fs%-full} = btrfs ]; then
             if out=$(cd / && BM_TESTDIR=$m/snaps /t --ignored --exact ops::attack::btrfs_subvolumes_and_snapshots --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
@@ -184,7 +184,7 @@ if [ ! -f "$img" ]; then
     echo "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0  $img.part" | sha256sum -c --quiet
     mv "$img.part" "$img"
 fi
-bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
+bin=$(cargo test --release --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
 
 w=$(mktemp -d); qpid=
 trap '[ -n "$qpid" ] && kill $qpid 2>/dev/null; rm -rf "$w"' EXIT

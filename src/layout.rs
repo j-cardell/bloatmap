@@ -104,8 +104,33 @@ pub fn hit(tree: &Tree, rects: &[[f32; 4]], p: [f32; 2]) -> usize {
     }
 }
 
+/// Whether pointing at `i` on the map means the space between its drawn items: files too small to draw, not one block.
+pub fn behind(tree: &Tree, rects: &[[f32; 4]], i: usize) -> bool {
+    tree.nodes[i].flags & SKIPPED == 0 && tree.children(i).any(|c| rects[c][2] > 0.0)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiny_files_are_behind_the_drawn_ones() {
+        let t = crate::test_dir("behind");
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("d/full")).unwrap();
+        std::fs::write(t.join("d/full/f"), vec![0u8; 4 << 20]).unwrap();
+        std::fs::write(t.join("d/big"), vec![0u8; 4 << 20]).unwrap();
+        for k in 0..50 { std::fs::write(t.join(format!("d/{k}")), [b'x'; 4096]).unwrap(); }
+        let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+        // 50 x 50 pixels for 8 MB: a 4 KB file gets about one, too little to draw.
+        let l = super::compute(&tree, [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [0.05, 0.05], 0);
+        let id = |p: &str| tree.find(&t.join(p)).unwrap();
+        let r = l.rects[id("d")];
+        let corner = super::hit(&tree, &l.rects, [r[0] + r[2] - 0.5, r[1] + r[3] - 0.5]);
+        assert_eq!(corner, id("d"), "over the specks: the folder itself");
+        assert!(super::behind(&tree, &l.rects, corner));
+        assert!(!super::behind(&tree, &l.rects, id("d/big")), "a file is a file");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn areas_are_proportional_to_sizes() {
         let sizes: Vec<u64> = (0..5000u64).map(|i| (i * 7919 % 1000 + 1) * (i % 13 + 1)).collect();

@@ -10,6 +10,8 @@ pub const FOREIGN: u8 = 4; // this node, or something inside it, belongs to anot
 pub const SNAPSHOT: u8 = 8; // btrfs snapshot: never scanned, never touched
 pub const OTHER_FS: u8 = 16; // a different mount: not scanned
 pub const LINKED: u8 = 32; // a file with more than one name (hardlinks): see `Tree::links`
+pub const OWN_FOREIGN: u8 = 64; // a folder that itself belongs to another user, whatever is in it
+pub const INCOMPLETE: u8 = 128; // a folder where reading failed partway: there may be more in it
 pub const SKIPPED: u8 = UNREADABLE | SNAPSHOT | OTHER_FS;
 
 #[derive(Clone)]
@@ -59,6 +61,12 @@ pub const KIND_LOG: u8 = 10;
 pub const KIND_VM: u8 = 12;
 pub const KIND_CODE: u8 = 2;
 pub const KIND_DIR: u8 = 13;
+
+/// `kind_of`, for names that mean two things: a small `.ts` is TypeScript, a big one is video.
+pub fn kind_for(name: &[u8], size: u64) -> u8 {
+    let k = kind_of(name);
+    if k == 0 && size < 1 << 20 && name.to_ascii_lowercase().ends_with(b".ts") { KIND_CODE } else { k }
+}
 
 pub fn kind_of(name: &[u8]) -> u8 {
     let lower = name.to_ascii_lowercase();
@@ -111,14 +119,7 @@ impl Tree {
     /// A pruned copy holding only files that pass `keep`, with folder sizes recomputed and re-sorted.
     /// Paths are unchanged, so every action still points at the real file.
     pub fn filtered(&self, keep: impl Fn(&Node) -> bool) -> Tree {
-        // Reachable nodes in breadth-first order (a rescan can leave unreachable ones in the arena).
-        let mut order = vec![0u32];
-        let mut k = 0;
-        while k < order.len() {
-            let i = order[k] as usize;
-            if self.nodes[i].flags & SKIPPED == 0 { order.extend(self.children(i).map(|c| c as u32)); }
-            k += 1;
-        }
+        let order = self.top_down();
         let mut size = vec![0u64; self.nodes.len()];
         for &i in order.iter().rev() {
             let (i, n) = (i as usize, &self.nodes[i as usize]);
@@ -144,12 +145,25 @@ impl Tree {
         t
     }
 
-    /// A folder takes the color of its largest child (children are sorted largest first, and come after
-    /// their parents in the arena, so one backwards pass does it).
+    /// Everything that's still in the tree, parents before their children. (Changes leave unreachable nodes in
+    /// the arena, and children before their parents.)
+    fn top_down(&self) -> Vec<u32> {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        if !self.nodes.is_empty() { order.push(0u32); }
+        let mut k = 0;
+        while k < order.len() {
+            let i = order[k] as usize;
+            if self.nodes[i].flags & SKIPPED == 0 { order.extend(self.children(i).map(|c| c as u32)); }
+            k += 1;
+        }
+        order
+    }
+
+    /// A folder takes the color of its largest child (children are sorted largest first).
     pub fn color_folders(&mut self) {
-        for i in (0..self.nodes.len()).rev() {
-            let n = &self.nodes[i];
-            if n.count > 0 && n.flags & SKIPPED == 0 { self.nodes[i].kind = self.nodes[n.first as usize].kind; }
+        for i in self.top_down().into_iter().rev() {
+            let n = &self.nodes[i as usize];
+            if n.count > 0 && n.flags & SKIPPED == 0 { self.nodes[i as usize].kind = self.nodes[n.first as usize].kind; }
         }
     }
 
@@ -223,6 +237,7 @@ impl Tree {
     /// then fix sizes, flags and sort order up the parent chain. Returns the folder's new index.
     // shortcut: the old subtree's nodes stay in the arena unreachable; compact on full rescan if memory matters.
     pub fn splice(&mut self, i: usize, sub: Tree) -> usize {
+        const SCANNED: u8 = SKIPPED | FOREIGN | OWN_FOREIGN | INCOMPLETE; // what a scan finds out about a folder
         let base = self.nodes.len() as u32 - 1; // sub index k (k >= 1) lands at base + k
         let name_base = self.names.len() as u32;
         self.names.extend_from_slice(&sub.names);
@@ -238,7 +253,7 @@ impl Tree {
         node.size = size;
         node.first = first;
         node.count = count;
-        node.flags = (node.flags & !(SKIPPED | FOREIGN)) | (flags & (SKIPPED | FOREIGN)) | DIR;
+        node.flags = (node.flags & !SCANNED) | (flags & SCANNED) | DIR;
         self.bubble(i, delta)
     }
 
@@ -258,7 +273,7 @@ impl Tree {
     }
 
     fn fix_dir(&mut self, p: usize) {
-        let foreign = self.children(p).any(|k| self.nodes[k].flags & FOREIGN != 0);
+        let foreign = self.nodes[p].flags & OWN_FOREIGN != 0 || self.children(p).any(|k| self.nodes[k].flags & FOREIGN != 0);
         self.nodes[p].flags = (self.nodes[p].flags & !FOREIGN) | if foreign { FOREIGN } else { 0 };
         self.nodes[p].kind = if self.nodes[p].count > 0 { self.nodes[self.nodes[p].first as usize].kind } else { KIND_DIR };
     }
@@ -284,7 +299,7 @@ impl Tree {
         for k in self.children(p) {
             let n = self.nodes[k].clone();
             let at = self.nodes.len() as u32;
-            for g in n.first as usize..(n.first + n.count) as usize { self.nodes[g].parent = at; }
+            self.adopt(&n, at);
             self.nodes.push(n);
         }
         let child = self.nodes.len();
@@ -313,6 +328,8 @@ impl Tree {
     /// After patching: count each hardlinked file once again, at a name that's still here. The one that
     /// carried the size may be gone, and a new scan of part of the tree counted its links by itself.
     /// Leaves folder colors alone (`color_folders`).
+    // shortcut: a file that only got its second name after the full scan isn't in `links`: rescanning just the
+    // folder with the new name counts it twice, until everything is scanned again.
     pub fn settle_links(&mut self) {
         use std::collections::{HashMap, HashSet};
         if self.links.is_empty() { return; }
@@ -356,13 +373,18 @@ impl Tree {
         self.links.retain(|_| s.next().unwrap());
     }
 
+    /// `n` is at `at` now: tell its children.
+    fn adopt(&mut self, n: &Node, at: u32) {
+        for c in &mut self.nodes[n.first as usize..(n.first + n.count) as usize] { c.parent = at; }
+    }
+
     /// Swap two siblings, keeping their children's parent links right.
     fn swap(&mut self, a: usize, b: usize) {
         if a == b { return; }
         self.nodes.swap(a, b);
         for x in [a, b] {
-            let (f, c) = (self.nodes[x].first as usize, self.nodes[x].count as usize);
-            for g in f..f + c { self.nodes[g].parent = x as u32; }
+            let n = self.nodes[x].clone();
+            self.adopt(&n, x as u32);
         }
     }
 
@@ -376,9 +398,8 @@ impl Tree {
         for (k, (old, n)) in moved.into_iter().enumerate() {
             if old == track { out = r.start + k; }
             let at = r.start + k;
-            let (f, c) = (n.first as usize, n.count as usize);
+            self.adopt(&n, at as u32);
             self.nodes[at] = n;
-            for g in f..f + c { self.nodes[g].parent = at as u32; }
         }
         out
     }
@@ -392,6 +413,41 @@ fn kinds_from_names() {
     assert_eq!(kind_of(b"model.SafeTensors"), KIND_MODEL);
     assert_eq!(kind_of(b".zcompdump"), KIND_OTHER, "a leading dot is not an extension");
     assert_eq!(kind_of(b"9f86d081884c7d659a2feaa0c55ad015"), KIND_OTHER);
+}
+
+#[test]
+fn small_ts_files_are_code() {
+    assert_eq!((kind_for(b"index.d.ts", 5000), kind_for(b"A.TS", 5000), kind_for(b"tv.ts", 90 << 20)), (KIND_CODE, KIND_CODE, 0));
+    assert_eq!(kind_for(b"clip.mp4", 5000), 0);
+}
+
+#[test]
+fn folders_keep_their_color_and_owner_after_changes() {
+    let t = crate::test_dir("recolor");
+    let _ = std::fs::remove_dir_all(&t);
+    for (f, n) in [("p/c/g/a.bin", 90_000), ("p/c/g/deep/z.bin", 9_000), ("p/x.bin", 50_000)] {
+        std::fs::create_dir_all(t.join(f).parent().unwrap()).unwrap();
+        std::fs::write(t.join(f), vec![1u8; n]).unwrap();
+    }
+    let mut tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    let at = |tree: &Tree, p: &str| tree.find(&t.join(p)).unwrap();
+    let c = at(&tree, "p/c");
+    tree.nodes[c].flags |= FOREIGN | OWN_FOREIGN;
+    let mut put = |dir: &str, name: &str, n: usize| {
+        let p = t.join(dir).join(name);
+        std::fs::write(&p, vec![1u8; n]).unwrap();
+        let d = at(&tree, dir);
+        tree.add_child(d, name.as_bytes(), crate::scan::scan_item(&p).unwrap());
+    };
+    put("p", "y.bin", 10_000); // moves p's children behind their own children in the arena
+    put("p/c/g", "w.bin", 900_000);
+    let w = at(&tree, "p/c/g/w.bin");
+    tree.nodes[w].kind = KIND_MODEL; // like `collections::retype`
+    tree.color_folders();
+    for d in ["p/c/g", "p/c", "p"] { assert_eq!(tree.nodes[at(&tree, d)].kind, KIND_MODEL, "{d}"); }
+    assert!(tree.nodes[at(&tree, "p/c")].flags & FOREIGN != 0 && tree.nodes[at(&tree, "p")].flags & FOREIGN != 0, "still another user's");
+    assert!(tree.nodes[at(&tree, "p/c/g")].flags & FOREIGN == 0);
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[test]

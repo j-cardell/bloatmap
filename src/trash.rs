@@ -6,11 +6,17 @@ use std::io::{Error, ErrorKind, Result};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-/// The home trash: `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash`.
-pub fn home() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-        .join("Trash")
+/// The home trash: `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash`. Links are resolved, as in the scan's paths.
+/// Looked up once: menus ask for every item, every frame.
+pub fn home() -> &'static Path {
+    static TRASH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TRASH.get_or_init(|| home_in(std::env::var_os("XDG_DATA_HOME").map(PathBuf::from), crate::home().unwrap_or(Path::new("/"))))
+}
+
+fn home_in(data: Option<PathBuf>, home: &Path) -> PathBuf {
+    // Empty or relative counts as not set, says the spec.
+    let t = data.filter(|d| d.is_absolute()).unwrap_or_else(|| home.join(".local/share")).join("Trash");
+    std::fs::canonicalize(&t).unwrap_or_else(|_| crate::backups::real_path(&t))
 }
 
 /// A drive's trash: `<top>/.Trash-<uid>` or `<top>/.Trash/<uid>`.
@@ -21,14 +27,16 @@ fn is_drive_trash(t: &Path) -> bool {
 
 /// If `path` is in a trash, the trashed top-level item that contains it and that item's .trashinfo file.
 /// Only real trash locations count: a downloaded folder laid out like one must not offer "Restore".
-pub fn item(path: &Path) -> Option<(PathBuf, PathBuf)> { item_in(path, &home()) }
+pub fn item(path: &Path) -> Option<(PathBuf, PathBuf)> { item_in(path, home()) }
 
-fn item_in(path: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn item_in(path: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut a = path;
     while let Some(files) = a.parent() {
         let trash = files.parent()?;
         if files.file_name()? == "files" && (trash == home || is_drive_trash(trash)) {
-            let info = trash.join("info").join(format!("{}.trashinfo", a.file_name()?.to_string_lossy()));
+            let mut info = a.file_name()?.to_os_string(); // may not be UTF-8
+            info.push(".trashinfo");
+            let info = trash.join("info").join(info);
             if info.is_file() { return Some((a.to_path_buf(), info)); }
         }
         a = files;
@@ -56,7 +64,7 @@ pub fn original(info: &Path) -> Result<PathBuf> {
 /// Move a trashed item back to where it was deleted from. Never overwrites: if something is already
 /// there, nothing moves. Returns the restored path.
 pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
-    use crate::ops::{not_backup, open_dir, pinned, proc_path, rename_noreplace};
+    use crate::ops::{fits_on, move_path, not_backup, open_dir, pinned, proc_path};
     let dest = original(info)?;
     not_backup(&dest)?;
     // Its folder may be gone too: make what's missing, starting inside the nearest one that's there.
@@ -64,13 +72,14 @@ pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
         let fd = open_dir(near)?;
         std::fs::create_dir_all(proc_path(&fd).join(parent.strip_prefix(near).expect("an ancestor")))?;
     }
-    pinned([item, &dest], |[item, dest]| { not_backup(dest)?; Ok(rename_noreplace(item, dest)?) })?;
+    // Some file managers put things from other drives in the home trash: then it's a move to another drive.
+    pinned([item, &dest], |[item, dest]| { not_backup(dest)?; fits_on(item, dest.parent().unwrap(), true)?; move_path(item, dest) })?;
     // The item is back, so this worked even if its .trashinfo can't be removed: that only leaves a ghost entry.
     let _ = std::fs::remove_file(info);
     Ok(dest)
 }
 
-fn percent_decode(s: &[u8]) -> Vec<u8> {
+pub fn percent_decode(s: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
@@ -117,6 +126,36 @@ fn restores_home_and_drive_trash_without_overwriting() {
     assert_eq!(std::fs::read_to_string(t.join("docs/a.txt")).unwrap(), "keep me");
     assert!(it.exists() && info.exists());
 
+    // Deleted from a backup, folders and all: it stays in the trash, and nothing is made in the backup on the way.
+    std::fs::create_dir_all(t.join("borg/data")).unwrap();
+    std::os::unix::fs::symlink(t.join("borg/data"), t.join("link")).unwrap();
+    std::fs::write(t.join("borg/README"), "This is a Borg Backup repository.\n").unwrap();
+    std::fs::write(&info, "[Trash Info]\nPath=link/0/1/a.txt\n").unwrap();
+    assert!(restore(&it, &info).unwrap_err().msg.contains("Borg"));
+    assert!(it.exists() && info.exists() && !t.join("borg/data/0").exists());
+
     assert!(item(&t.join("docs/a.txt")).is_none());
+
+    // Something from another drive that a file manager put in this trash goes back there.
+    let other = PathBuf::from(format!("/dev/shm/bloatmap-restore-{}", std::process::id()));
+    std::fs::create_dir_all(&other).unwrap();
+    if std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&other).unwrap()) != std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(&t).unwrap()) {
+        let trash = t.join("Trash");
+        std::fs::write(trash.join("files/far"), "far").unwrap();
+        std::fs::write(trash.join("info/far.trashinfo"), format!("[Trash Info]\nPath={}/far\n", other.display())).unwrap();
+        let (it, info) = item_in(&trash.join("files/far"), &trash).unwrap();
+        assert_eq!(restore(&it, &info).map_err(|e| e.msg).unwrap(), other.join("far"));
+        assert_eq!(std::fs::read_to_string(other.join("far")).unwrap(), "far");
+        assert!(!it.exists() && !info.exists());
+    }
+    std::fs::remove_dir_all(&other).unwrap();
+
+    // Where the home trash is: links resolved, also when it isn't there yet; an empty or relative setting doesn't count.
+    let t = std::fs::canonicalize(&t).unwrap();
+    std::fs::create_dir_all(t.join("disk/share")).unwrap();
+    std::fs::create_dir_all(t.join("me/.local")).unwrap();
+    std::os::unix::fs::symlink(t.join("disk/share"), t.join("me/.local/share")).unwrap();
+    for data in [None, Some(""), Some("rel")] { assert_eq!(home_in(data.map(Into::into), &t.join("me")), t.join("disk/share/Trash"), "{data:?}"); }
+    assert_eq!(home_in(Some(t.join("disk")), &t.join("me")), t.join("disk/Trash"));
     std::fs::remove_dir_all(&t).unwrap();
 }

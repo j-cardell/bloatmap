@@ -32,6 +32,18 @@ fn delete_folder_with_a_drive_mounted_inside() {
     assert_eq!(read("/data/victim/mnt/precious"), "precious", "deleted files on the drive mounted inside");
 }
 
+/// The kernel allows renaming a folder with a drive mounted in it. In the trash, emptying it would empty the drive.
+#[test] #[ignore]
+fn a_folder_with_a_drive_mounted_inside_stays_put() {
+    throwaway_only();
+    let p = Path::new("/data/victim");
+    for (how, r) in [("trash", trash(p).map(|_| ())), ("rename", rename(p, "x").map(|_| ())), ("move", move_into(p, Path::new("/data/rootdest")).map(|_| ()))] {
+        show(&r);
+        assert!(r.is_err_and(|e| e.msg.contains("/data/victim/mnt") && !e.partial), "{how}");
+        assert_eq!(read("/data/victim/mnt/precious"), "precious", "{how}");
+    }
+}
+
 #[test] #[ignore]
 fn delete_bind_mount_on_the_same_drive() {
     throwaway_only();
@@ -51,7 +63,8 @@ fn trash_bind_mount_on_the_same_drive() {
 fn delete_a_mount_point_directly() {
     throwaway_only();
     let r = delete(Path::new("/mnt/small")); show(&r);
-    assert!(r.is_err());
+    assert!(r.is_err_and(|e| e.msg.contains("separate mount")));
+    assert_eq!(read("/mnt/small/ordinary"), "ordinary\n", "emptied the drive");
 }
 
 #[test] #[ignore]
@@ -68,6 +81,14 @@ fn move_to_a_drive_that_fills_up() {
     assert!(r.is_err());
     assert_eq!(std::fs::metadata("/data/big/blob").map(|m| m.len()).unwrap_or(0), 3 << 20, "original damaged");
     assert!(!exists("/mnt/small/big"), "partial copy left behind");
+    // Past the check that refused that (another program can fill the drive while we copy).
+    let e = copy_new(Path::new("/data/big"), Path::new("/mnt/small/big"), true).unwrap_err();
+    println!("    op result: {}", e.msg);
+    assert!(e.msg.contains("No space left") && !e.partial, "{}", e.msg);
+    let left: Vec<_> = std::fs::read_dir("/mnt/small").unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains("big") || n.to_string_lossy().contains("bloatmap")).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    assert!(copy_into(Path::new("/mnt/small/ordinary"), Path::new("/mnt/small/sub")).is_ok(), "the space is back");
+    std::fs::remove_file("/mnt/small/sub/ordinary").unwrap();
 }
 
 #[test] #[ignore]
@@ -102,6 +123,13 @@ fn root_trash_through_a_symlinked_trash_folder() {
     // run as root; mallory made /mnt/shared/.Trash-0 -> /etc
     let r = trash(Path::new("/mnt/shared/rootfile")); show(&r);
     assert!(!exists("/etc/files") && !exists("/etc/info"), "wrote into /etc through mallory's symlink");
+    // The same without the sticky bit, where the kernel doesn't stop anyone from following it.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions("/mnt/shared", std::fs::Permissions::from_mode(0o777)).unwrap();
+    let r = trash(Path::new("/mnt/shared/rootfile")); show(&r);
+    std::fs::set_permissions("/mnt/shared", std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(r.is_err() && exists("/mnt/shared/rootfile"));
+    assert!(!exists("/etc/files") && !exists("/etc/info"), "wrote into /etc through mallory's symlink");
 }
 
 #[test] #[ignore]
@@ -128,9 +156,16 @@ fn restore_from_a_drive_trash_with_dot_dot() {
 #[test] #[ignore]
 fn normal_trash_and_restore_still_work() {
     throwaway_only();
-    // Same drive as the home trash, and a drive with its own trash.
-    for p in ["/root/ordinary", "/mnt/small/ordinary"] {
-        let (_, u) = trash(Path::new(p)).map_err(|e| e.msg).unwrap();
+    // Same drive as the home trash, a drive with its own trash, and a second mount of a drive.
+    std::fs::write("/data/bindview/ordinary", "ordinary\n").unwrap();
+    for p in ["/root/ordinary", "/mnt/small/ordinary", "/data/bindview/ordinary"] {
+        let r = trash(Path::new(p)); show(&r);
+        if p.starts_with("/data/") && matches!(fs_type(Path::new("/data")), SMB2 | CIFS) {
+            // An SMB share shows every file as the user's it's mounted for: root has no trash there that only root controls.
+            assert!(r.is_err_and(|e| e.msg.contains("only you control")) && read(p) == "ordinary\n");
+            continue;
+        }
+        let (_, u) = r.map_err(|e| e.msg).unwrap();
         assert!(!exists(p));
         undo(u).map_err(|e| e.msg).unwrap();
         assert_eq!(read(p), "ordinary\n");
@@ -150,6 +185,18 @@ fn copy_a_folder_into_itself_through_a_symlink() {
     assert!(r.is_err() && !exists("/data/loop/a/sub/a"), "copied a folder into itself");
 }
 
+/// /data/bindview2 is /data/src2 again, mounted there: by their paths, one isn't inside the other.
+#[test] #[ignore]
+fn copy_a_folder_into_itself_through_a_second_mount() {
+    throwaway_only();
+    for (how, r) in [("copy", copy_into(Path::new("/data/src2"), Path::new("/data/bindview2")).map(|_| ())), ("move", move_into(Path::new("/data/src2"), Path::new("/data/bindview2")).map(|_| ()))] {
+        show(&r);
+        assert!(r.is_err_and(|e| e.msg.contains("into itself") && !e.partial), "{how}");
+        assert_eq!(std::fs::read_dir("/data/src2").unwrap().count(), 1, "{how} left something behind");
+        assert_eq!(read("/data/src2/precious"), "precious");
+    }
+}
+
 #[test] #[ignore]
 fn rename_with_sneaky_names() {
     throwaway_only();
@@ -159,19 +206,19 @@ fn rename_with_sneaky_names() {
     assert_eq!(read("/data/plain"), "plain\n");
 }
 
-/// Like another user racing us: atomically swap the names `a` and `b` (in the folder `dir()` returns)
-/// over and over until the returned guard is dropped.
-struct Swapper(std::sync::Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<u64>>);
-fn swap_forever(dir: impl Fn() -> PathBuf + Send + 'static, a: &'static str, b: &'static str) -> Swapper {
+/// Like another user racing us: atomically swap the two names `pair()` returns, over and over until `stop`,
+/// which says how often that worked.
+struct Swapper(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<u64>);
+fn swap_forever(pair: impl Fn() -> Option<(PathBuf, PathBuf)> + Send + 'static) -> Swapper {
     use std::sync::atomic::Ordering::Relaxed;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let s = stop.clone();
-    Swapper(stop, Some(std::thread::spawn(move || {
+    Swapper(stop, std::thread::spawn(move || {
         let mut n = 0;
         while !s.load(Relaxed) {
-            let d = dir();
             use rustix::fs::{renameat_with, RenameFlags, CWD};
-            let (pa, pb, spare) = (d.join(a), d.join(b), d.join(format!("{a}-spare")));
+            let Some((pa, pb)) = pair() else { continue };
+            let spare = pa.with_file_name(format!("spare-{}", pa.file_name().unwrap().display()));
             match renameat_with(CWD, &pa, CWD, &pb, RenameFlags::EXCHANGE) {
                 Ok(()) => n += 1,
                 // NFS can't swap in one step: put b in a's place for a moment, then undo it.
@@ -183,19 +230,23 @@ fn swap_forever(dir: impl Fn() -> PathBuf + Send + 'static, a: &'static str, b: 
             }
         }
         n
-    })))
+    }))
 }
-impl Drop for Swapper {
-    fn drop(&mut self) {
+impl Swapper {
+    fn stop(self) -> u64 {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-        println!("    swaps: {}", self.1.take().unwrap().join().unwrap());
+        let n = self.1.join().unwrap();
+        println!("    swaps: {n}");
+        n
     }
 }
+/// Fails if it can't look everywhere: "didn't find it" has to mean it isn't there.
 fn holds_secret(dir: &Path) -> Option<PathBuf> {
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let t = e.file_type().ok()?;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let t = e.file_type().unwrap();
         if t.is_dir() { if let Some(p) = holds_secret(&e.path()) { return Some(p); } }
-        else if t.is_file() && std::fs::read(e.path()).is_ok_and(|b| b.starts_with(b"SECRET")) { return Some(e.path()); }
+        else if t.is_file() && std::fs::read(e.path()).unwrap().starts_with(b"SECRET") { return Some(e.path()); }
     }
     None
 }
@@ -205,16 +256,16 @@ fn copy_while_the_source_is_swapped_for_symlinks() {
     throwaway_only();
     // /data/race/src/{sub,f} are real; {subbait,fbait} are symlinks into /data/secret.
     let (mut ok, mut refused) = (0, 0);
-    {
-        let _s1 = swap_forever(|| "/data/race/src".into(), "sub", "subbait");
-        let _s2 = swap_forever(|| "/data/race/src".into(), "f", "fbait");
-        for k in 0..400 {
-            let out = PathBuf::from(format!("/data/race/out{k}"));
-            std::fs::create_dir_all(&out).unwrap();
-            if copy_into(Path::new("/data/race/src"), &out).is_ok() { ok += 1 } else { refused += 1 }
-        }
+    let s1 = swap_forever(|| Some(("/data/race/src/sub".into(), "/data/race/src/subbait".into())));
+    let s2 = swap_forever(|| Some(("/data/race/src/f".into(), "/data/race/src/fbait".into())));
+    for k in 0..400 {
+        let out = PathBuf::from(format!("/data/race/out{k}"));
+        std::fs::create_dir_all(&out).unwrap();
+        if copy_into(Path::new("/data/race/src"), &out).is_ok() { ok += 1 } else { refused += 1 }
     }
+    let swaps = (s1.stop(), s2.stop());
     println!("    copies: {ok} done, {refused} refused");
+    assert!(ok > 0 && swaps.0 > 0 && swaps.1 > 0, "the race never happened");
     let leak = (0..400).find_map(|k| holds_secret(Path::new(&format!("/data/race/out{k}"))));
     assert!(leak.is_none(), "copied the secret through a swapped-in symlink: {leak:?}");
     for k in 0..400 { std::fs::remove_dir_all(format!("/data/race/out{k}")).unwrap(); } // the test drive is small
@@ -223,21 +274,28 @@ fn copy_while_the_source_is_swapped_for_symlinks() {
 #[test] #[ignore]
 fn copy_while_the_destination_is_swapped_for_a_symlink() {
     throwaway_only();
-    // While we copy into /data/drop<k>/, the new src/ folder gets swapped with evil -> /data/target.
+    // While we copy into /data/drop<k>/, the unfinished folder gets swapped with evil -> /data/target.
+    std::fs::write("/data/target/keep", "keep").unwrap(); // cleaning up a failed copy mustn't reach in there either
     let k = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let kk = k.clone();
-    {
-        let _s = swap_forever(move || format!("/data/drop{}", kk.load(std::sync::atomic::Ordering::Relaxed)).into(), "src", "evil");
-        for i in 0..400 {
-            let d = PathBuf::from(format!("/data/drop{i}"));
-            std::fs::create_dir_all(&d).unwrap();
-            std::os::unix::fs::symlink("/data/target", d.join("evil")).unwrap();
-            k.store(i, std::sync::atomic::Ordering::Relaxed);
-            let _ = copy_into(Path::new("/data/race/src"), &d);
-        }
+    let s = swap_forever(move || {
+        let d = PathBuf::from(format!("/data/drop{}", kk.load(std::sync::atomic::Ordering::Relaxed)));
+        let part = std::fs::read_dir(&d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().starts_with(".bloatmap-part-"))?.path();
+        Some((part, d.join("evil")))
+    });
+    let (mut ok, mut refused) = (0, 0);
+    for i in 0..400 {
+        let d = PathBuf::from(format!("/data/drop{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::os::unix::fs::symlink("/data/target", d.join("evil")).unwrap();
+        k.store(i, std::sync::atomic::Ordering::Relaxed);
+        if copy_into(Path::new("/data/race/src"), &d).is_ok() { ok += 1 } else { refused += 1 }
     }
-    let n = std::fs::read_dir("/data/target").unwrap().count();
-    assert_eq!(n, 0, "wrote {n} entries into /data/target through the swapped-in symlink");
+    let swaps = s.stop();
+    println!("    copies: {ok} done, {refused} refused");
+    assert!(ok > 0 && swaps > 0, "the race never happened");
+    let inside: Vec<_> = std::fs::read_dir("/data/target").unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(inside, ["keep"], "reached /data/target through the swapped-in symlink");
     for i in 0..400 { std::fs::remove_dir_all(format!("/data/drop{i}")).unwrap(); }
 }
 
@@ -253,16 +311,15 @@ fn with_a_swapped_parent(name: &str, other: &Path, op: impl Fn(&Path, &Path) -> 
     // Written through this handle, so refilling never lands in offlimits.
     let realp = open_dir(&base.join("realp")).unwrap();
     let (mut ok, mut refused) = (0, 0);
-    {
-        let b = base.clone();
-        let _s = swap_forever(move || b.clone(), "realp", "bait");
-        for i in 0..1000 {
-            std::fs::write(proc_path(&realp).join("target"), "mine").unwrap();
-            let out = base.join(format!("out/{i}"));
-            std::fs::create_dir_all(&out).unwrap();
-            match op(&base.join("realp/target"), &out) { Ok(()) => ok += 1, Err(_) => refused += 1 }
-        }
+    let b = base.clone();
+    let s = swap_forever(move || Some((b.join("realp"), b.join("bait"))));
+    for i in 0..1000 {
+        std::fs::write(proc_path(&realp).join("target"), "mine").unwrap();
+        let out = base.join(format!("out/{i}"));
+        std::fs::create_dir_all(&out).unwrap();
+        match op(&base.join("realp/target"), &out) { Ok(()) => ok += 1, Err(_) => refused += 1 }
     }
+    s.stop();
     println!("    copies: {ok} done, {refused} refused");
     assert!(ok > 0 && refused > 0, "the race never happened: {ok} done, {refused} refused");
     assert_eq!(std::fs::read_to_string(base.join("offlimits/target")).unwrap_or_default(), "SECRET", "root's file was changed");
@@ -323,6 +380,16 @@ fn everyday_operations_on_this_drive() {
     };
     let undo2 = |u| undo(u).map(|_| ());
     step("rename, then undo", rename(&a, "b ü.txt").and_then(|(_, u)| undo2(u)));
+    // Some drives take "Case" and "cASE" for one name: the new one must still show, for files and folders.
+    let shown = |n: &str| if std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name() == n) { Ok(()) } else { Err(fail(format!("it isn't called {n}"))) };
+    std::fs::write(dir.join("Case.txt"), "c").unwrap();
+    std::fs::create_dir(dir.join("Cases")).unwrap();
+    for (was, now) in [("Case.txt", "cASE.txt"), ("Cases", "cases")] {
+        step(&format!("change only the case of {was}, then undo"), rename(&dir.join(was), now).and_then(|(_, u)| { shown(now)?; undo2(u)?; shown(was) }));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("Case.txt")).unwrap(), "c");
+    std::fs::remove_file(dir.join("Case.txt")).unwrap();
+    std::fs::remove_dir(dir.join("Cases")).unwrap();
     step("move into a folder on the same drive, then undo", move_into(&a, &bx).and_then(|(_, u)| undo2(u)));
     step("copy a folder on the same drive", copy_into(&bx, &dir.join("copies")).map(|_| ()));
     step("copy a folder to another drive", copy_into(&bx, &other).map(|_| ()));
@@ -429,8 +496,11 @@ fn nearly_full_drive() {
     rename(&a, "a2").and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("rename and undo");
     trash(&a).and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("trash and restore");
     std::fs::copy(&a, &b).unwrap();
-    let g = crate::dupes::Group { size: 1 << 20, copies: vec![vec![a.clone()], vec![b.clone()]] };
-    println!("    merge: {}", match crate::dupes::merge(&g) { (n, None) => format!("merged, {n} bytes back"), (_, Some(e)) => format!("refused: {e}") });
+    let copy = |p: &Path| crate::dupes::Stored { paths: vec![p.into()], on_disk: 1 << 20, shared: 0 };
+    let mut g = crate::dupes::Group { size: 1 << 20, copies: vec![copy(&a), copy(&b)], freed: 0 };
+    let m = crate::dupes::merge(&mut g, &Default::default());
+    println!("    merge: {}", m.as_ref().map_or_else(|| format!("merged, {} bytes back", g.freed), |e| format!("refused: {e}")));
+    assert!(m.is_none(), "merging needs no space");
     for p in [&a, &b] { assert_eq!(std::fs::read(p).unwrap(), vec![5u8; 1 << 20], "{} changed", p.display()); }
     delete(&b).map_err(|e| e.msg).expect("delete");
     delete(&a).map_err(|e| e.msg).expect("delete");
@@ -477,10 +547,10 @@ fn features_degrade_honestly() {
     for n in ["one", "two"] { std::fs::write(t.join(n), &data).unwrap(); std::fs::File::open(t.join(n)).unwrap().sync_all().unwrap(); }
     let tree = crate::scan::scan(&t, &Default::default()).unwrap();
     println!("    scanned size: {} (files hold {})", tree.nodes[0].size, 2 * data.len());
-    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    let mut g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "two identical files are one group: {g:?}");
-    let m = crate::dupes::merge(&g[0]);
-    println!("    merge: {}", m.1.as_ref().map_or_else(|| format!("merged, {} bytes back", m.0), |e| format!("refused: {e}")));
+    let m = crate::dupes::merge(&mut g[0], &Default::default());
+    println!("    merge: {}", m.map_or_else(|| format!("merged, {} bytes back", g[0].freed), |e| format!("refused: {e}")));
     for n in ["one", "two"] { assert_eq!(std::fs::read(t.join(n)).unwrap(), data, "{n} changed"); }
     let f = crate::frees::compute(&tree, 0, &Default::default()).unwrap();
     println!("    frees: {f:?}");
@@ -525,12 +595,17 @@ fn features_degrade_honestly() {
     std::fs::remove_dir_all(&t).unwrap();
 }
 
+fn about_a_backup(msg: &str) -> bool { ["keeps read-only", "It's a backup", "never changes those"].iter().any(|s| msg.contains(s)) }
+
 /// Backup layouts made by attack.sh under /data/bk: nothing in them may change, whichever way it's asked.
 #[test] #[ignore]
 fn backups_are_never_changed() {
     throwaway_only();
     use crate::backups;
-    let refused = |what: &str, r: Result<()>| { show(&r); assert!(r.is_err(), "{what} went through"); };
+    let refused = |what: &str, r: Result<()>| {
+        show(&r);
+        assert!(r.is_err_and(|e| about_a_backup(&e.msg)), "{what} went through, or was refused for something else");
+    };
     let ts_root = Path::new("/data/bk/timeshift/snapshots/2026-12-12_10-00-01");
     let ts = ts_root.join("localhost");
     let p = Path::new;
@@ -540,16 +615,38 @@ fn backups_are_never_changed() {
     refused("move out of a Snapper snapshot", move_into(p("/data/bk/.snapshots/7/snapshot/f"), p("/data")).map(|_| ()));
     refused("move into a Borg repository", move_into(p("/data/plain"), p("/data/bk/borg/data")).map(|_| ()));
     refused("copy into a restic repository", copy_into(p("/data/plain"), p("/data/bk/restic/data")).map(|_| ()));
-    refused("copy into a repository through a symlink", copy_into(p("/data/plain"), p("/data/bk/sneaky")).map(|_| ()));
-    refused("delete through a symlinked folder", delete(p("/data/bk/sneaky/0")).map(|_| ()));
+    if exists("/data/bk/sneaky") {
+        refused("copy into a repository through a symlink", copy_into(p("/data/plain"), p("/data/bk/sneaky")).map(|_| ()));
+        refused("delete through a symlinked folder", delete(p("/data/bk/sneaky/0")).map(|_| ()));
+    } else { println!("    SKIPPED the symlink into a repository: this filesystem can't hold one"); }
     let tree = crate::scan::scan(p("/data/bk"), &Default::default()).unwrap();
-    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    let mut g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
-    let m = crate::dupes::merge(&g[0]); println!("    merge with a copy inside a backup: {m:?}");
-    assert!(m.0 == 0 && m.1.is_some(), "merged a file inside a backup");
+    let m = crate::dupes::merge(&mut g[0], &Default::default()); println!("    merge with a copy inside a backup: {m:?}");
+    assert!(g[0].freed == 0 && m.is_some_and(|m| about_a_backup(&m) || m.contains("can't merge files")), "merged a file inside a backup");
     // Copying out is how people restore: allowed.
     copy_into(&ts.join("etc"), p("/data/restored")).map_err(|e| e.msg).unwrap();
     assert_eq!(read("/data/restored/etc/passwd"), "root\n");
+    // The folders around them can't go either, alone or with others, as you or as root.
+    let count = || crate::scan::scan(p("/data/bk"), &Default::default()).unwrap().nodes.len();
+    let before = count();
+    for d in ["/data/bk", "/data/bk/timeshift", "/data/bk/timeshift/snapshots", "/data/bk/backintime", "/data/bk/backintime/h/u", "/data/bk/.snapshots", "/data/bk/.snapshots/7", "/data/bk/borg", "/data/bk/restic"] {
+        let d = p(d);
+        refused(&format!("delete {}", d.display()), delete(d).map(|_| ()));
+        refused(&format!("trash {}", d.display()), trash(d).map(|_| ()));
+        refused(&format!("rename {}", d.display()), rename(d, "x").map(|_| ()));
+        refused(&format!("move {} to another drive", d.display()), move_into(d, p("/mnt/small")).map(|_| ()));
+        refused(&format!("delete {} as root", d.display()), AsRoot::run_all(&[AsRoot::Delete(d.into())], || ()));
+        refused(&format!("delete {} and a file as root", d.display()), AsRoot::run_all(&[AsRoot::Delete("/data/restored".into()), AsRoot::Delete(d.into())], || ()));
+    }
+    // A link in a backup that leads out of it is part of the backup.
+    let link = ts.join("etc/alternatives");
+    if std::os::unix::fs::symlink("/data/restored", &link).is_ok() {
+        refused("delete a link in a Timeshift backup", delete(&link).map(|_| ()));
+        refused("rename a link in a Timeshift backup", rename(&link, "x").map(|_| ()));
+        std::fs::remove_file(&link).unwrap();
+    }
+    assert_eq!((count(), exists("/data/restored/etc/passwd")), (before, true), "something is gone");
     // A guarded backup can be unlocked on purpose, for a while; a locked one can't.
     backups::unlock(ts_root);
     let (_, u) = rename(&ts.join("etc/passwd"), "passwd.old").map_err(|e| e.msg).expect("unlocked Timeshift backup should allow changes");
@@ -602,19 +699,24 @@ fn password_operations_keep_every_check() {
         show(&r);
         r
     };
-    for (what, args) in [
-        ("delete a folder with a drive mounted inside", &["--as-root", "delete", "/data/victim"][..]),
-        ("delete a bind mount", &["--as-root", "delete", "/data/bindview"]),
-        ("move a mount point", &["--as-root", "move", "/mnt/small", "/data/rootdest"]),
-        ("delete inside a backup", &["--as-root", "delete", "/data/bk/borg/data/0"]),
-        ("copy into a backup", &["--as-root", "copy", "/data/plain", "/data/bk/restic/data"]),
-        ("rename with a slash", &["--as-root", "rename", "/data/plain", "../../etc/x"]),
-        ("move onto an existing file", &["--as-root", "move", "/data/plain", "/data/alice/docs/.."]),
-        ("an unknown operation", &["--as-root", "chmod", "/etc/shadow"]),
-        ("an extra argument", &["--as-root", "delete", "/data/plain", "/etc"]),
+    // Its own clash: what other tests leave in /data doesn't matter.
+    std::fs::create_dir_all("/data/clash").unwrap();
+    std::fs::write("/data/clash/plain", "another plain").unwrap();
+    for (what, args, why) in [
+        ("delete a folder with a drive mounted inside", &["--as-root", "delete", "/data/victim"][..], "mounted inside"),
+        ("delete a bind mount", &["--as-root", "delete", "/data/bindview"], "separate mount"),
+        ("move a mount point", &["--as-root", "move", "/mnt/small", "/data/rootdest"], "separate mount"),
+        ("delete inside a backup", &["--as-root", "delete", "/data/bk/borg/data/0"], "It's a backup"),
+        ("copy into a backup", &["--as-root", "copy", "/data/plain", "/data/bk/restic/data"], "It's a backup"),
+        ("rename with a slash", &["--as-root", "rename", "/data/plain", "../../etc/x"], "contain /"),
+        ("move onto an existing file", &["--as-root", "move", "/data/plain", "/data/clash"], "already exists"),
+        ("an unknown operation", &["--as-root", "chmod", "/etc/shadow"], "not an operation"),
+        ("an extra argument", &["--as-root", "delete", "/data/plain", "/etc"], "not an operation"),
     ] {
-        assert!(run(args).is_err(), "{what} went through");
+        assert!(run(args).is_err_and(|e| e.msg.contains(why)), "{what} went through, or was refused for something else");
     }
+    assert_eq!((read("/data/clash/plain"), read("/data/plain")), ("another plain".into(), "plain\n".into()));
+    std::fs::remove_dir_all("/data/clash").unwrap();
     assert!(exists("/data/victim/mnt/precious") && exists("/data/src/precious") && exists("/data/bk/borg/data/0") && exists("/data/plain"));
     // And it does do the job: a root-only file in a root-only folder.
     std::fs::create_dir_all("/data/rootonly").unwrap();
@@ -624,8 +726,8 @@ fn password_operations_keep_every_check() {
     assert!(!exists("/data/rootonly/f") && !exists("/data/rootonly/g"));
 }
 
-/// Several items at once (multi-select): a batch stops at the first item it may not change, so
-/// a backup in the middle of a selection stops everything after it, as you, as root, and in undo.
+/// Several items at once (multi-select): a backup in the middle of a selection stops all of it before
+/// anything is changed, as you and as root.
 #[test] #[ignore]
 fn batches_stop_at_a_backup() {
     throwaway_only();
@@ -636,21 +738,19 @@ fn batches_stop_at_a_backup() {
     let borg = PathBuf::from("/data/bk/borg/data/0");
 
     let list = [mk("a"), borg.clone(), mk("c")];
-    let (c, _, warn) = crate::app::batch(&list, false, |p| delete(p).map(|c| (c, None)), None, |_: &[AsRoot]| panic!("no password")).unwrap();
-    let warn = warn.expect("must stop at the backup");
-    println!("    delete a, a backup file, c: {}", warn.msg);
-    assert!(!exists("/data/batch/a") && exists("/data/batch/c") && exists("/data/bk/borg/data/0"), "went past the backup");
-    assert_eq!(c.removed, [d.join("a")]);
+    let e = crate::app::batch(&list, false, may_change, |p| delete(p).map(|c| (c, None)), None, |_: &[AsRoot]| panic!("no password")).map(|_| ()).expect_err("must stop at the backup");
+    println!("    delete a, a backup file, c: {}", e.msg);
+    assert!(list.iter().all(|p| p.exists()), "changed something first");
 
-    // The same list after a password: root stops at the backup too, and says it changed something.
+    // The same list after a password.
     let ops = [AsRoot::Delete(mk("p1")), AsRoot::Delete(borg.clone()), AsRoot::Delete(mk("p2"))];
-    let r = AsRoot::run_all(&ops); show(&r);
-    assert!(r.as_ref().is_err_and(|e| e.partial), "root batch must fail as partial");
-    assert!(!exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
+    let r = AsRoot::run_all(&ops, || ()); show(&r);
+    assert!(r.as_ref().is_err_and(|e| !e.partial), "nothing was changed yet");
+    assert!(exists("/data/batch/p1") && exists("/data/batch/p2") && exists("/data/bk/borg/data/0"));
 
     // Trash several, then one Ctrl+Z puts them all back.
     let list = [mk("t1"), mk("t2"), mk("t3")];
-    match crate::app::batch(&list, false, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")) {
+    match crate::app::batch(&list, false, may_change, |p| trash(p).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password")) {
         // An SMB share mounted for a user shows every file as theirs, so root has no trash it controls there.
         Err(e) if e.msg.contains("only you control") => {
             assert!(list.iter().all(|p| p.exists()), "trash was refused but something moved");
@@ -667,7 +767,7 @@ fn batches_stop_at_a_backup() {
 
     // Moving several into a backup is refused on the first one; nothing moves.
     let list = [mk("m1"), mk("m2")];
-    let r = crate::app::batch(&list, false, |p| move_into(p, Path::new("/data/bk/borg/data")).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password"));
+    let r = crate::app::batch(&list, false, may_change, |p| move_into(p, Path::new("/data/bk/borg/data")).map(|(c, u)| (c, Some(u))), None, |_: &[AsRoot]| panic!("no password"));
     assert!(r.is_err() && list.iter().all(|p| p.exists()), "moved into a backup");
     std::fs::remove_dir_all(d).unwrap();
 }

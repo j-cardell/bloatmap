@@ -18,9 +18,14 @@ pub struct Theme {
     pub source: &'static str,    // where the colors came from, for the side panel
 }
 
-pub fn detect() -> Theme { detect_in(&config_dir(), std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase().contains("kde")) }
+pub fn detect() -> Theme { detect_in(&config_dir(), on_kde(), true) }
 
-fn detect_in(conf: &Path, kde: bool) -> Theme {
+/// Without asking the desktop, which may not answer for a long time.
+pub fn from_files() -> Theme { detect_in(&config_dir(), on_kde(), false) }
+
+fn on_kde() -> bool { std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase().contains("kde") }
+
+fn detect_in(conf: &Path, kde: bool, ask: bool) -> Theme {
     let mut t = Theme::default();
     type Reader = fn(&Path) -> Option<Theme>;
     let sources: [(&str, Reader); 3] = [("KDE colors", kde_colors), ("GTK colors", gtk_colors), ("Kvantum", kvantum_colors)];
@@ -28,11 +33,11 @@ fn detect_in(conf: &Path, kde: bool) -> Theme {
     for &k in order {
         if let Some(found) = (sources[k].1)(conf) { t = Theme { source: sources[k].0, ..found }; break; }
     }
-    t.accent = portal_accent().or(t.accent).or_else(gnome_accent);
+    if ask { t.accent = portal_accent().or(t.accent).or_else(gnome_accent); }
     // Painted colors decide dark vs light when we have them; otherwise ask the desktop.
     t.dark = match t.bg {
         Some(bg) => luminance(bg) < 0.5,
-        None => portal_scheme().or_else(gnome_scheme).or_else(|| gtk_prefers_dark(conf)).unwrap_or(true),
+        None => ask.then(|| portal_scheme().or_else(gnome_scheme)).flatten().or_else(|| gtk_prefers_dark(conf)).unwrap_or(true),
     };
     t
 }
@@ -43,6 +48,7 @@ fn detect_in(conf: &Path, kde: bool) -> Theme {
 pub fn watch(ctx: egui::Context, mut last: Theme) -> Receiver<Theme> {
     let (out, rx) = channel();
     let (poke, pokes) = channel::<()>();
+    let _ = poke.send(()); // look once now: at startup the desktop may not have answered in time
     let p = poke.clone();
     std::thread::spawn(move || watch_files(&config_dir(), p));
     std::thread::spawn(move || watch_portal(poke));
@@ -124,7 +130,7 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     if t.fg.is_some() { v.override_text_color = Some(fg); }
     if let Some(a) = t.accent {
         v.selection.bg_fill = mix(bg, a, 0.45);
-        v.selection.stroke.color = a;
+        v.selection.stroke.color = v.strong_text_color(); // text on it: the accent itself is hard to read there
         v.hyperlink_color = a;
         v.widgets.hovered.bg_stroke.color = mix(bg, a, 0.6);
     }
@@ -299,12 +305,12 @@ fn reads_gtk_kde_and_kvantum_colors() {
     let kv = kvantum_colors(&c).unwrap();
     assert_eq!((kv.bg, kv.fg, kv.accent), (parse_color("#eff0f1"), parse_color("#232627"), parse_color("#3daee9")));
 
-    let off_kde = detect_in(&c, false);
+    let off_kde = detect_in(&c, false, false);
     assert_eq!((off_kde.source, off_kde.dark), ("GTK colors", true));
-    let on_kde = detect_in(&c, true);
+    let on_kde = detect_in(&c, true, false);
     assert_eq!((on_kde.source, on_kde.dark), ("KDE colors", false), "light colors make a light theme");
     std::fs::remove_file(c.join("gtk-4.0/dank-colors.css")).unwrap();
-    assert_eq!(detect_in(&c, false).source, "Kvantum");
+    assert_eq!(detect_in(&c, false, false).source, "Kvantum");
     std::fs::remove_dir_all(&c).unwrap();
 }
 

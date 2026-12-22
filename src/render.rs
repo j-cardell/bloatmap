@@ -49,7 +49,7 @@ fn edge_px(p: vec2<f32>, r: vec4<f32>, upp: vec2<f32>) -> f32 {
 }
 "#;
 
-pub struct Gpu { pipeline: wgpu::RenderPipeline, instances: wgpu::Buffer, n: u32, uniform: wgpu::Buffer, bind: wgpu::BindGroup }
+pub struct Gpu { pipeline: wgpu::RenderPipeline, instances: wgpu::Buffer, n: u32, seq: u64, uniform: wgpu::Buffer, bind: wgpu::BindGroup }
 
 pub fn init(rs: &egui_wgpu::RenderState) {
     let d = &rs.device;
@@ -74,18 +74,20 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         cache: None,
     });
     let instances = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    rs.renderer.write().callback_resources.insert(Gpu { pipeline, instances, n: 0, uniform, bind });
+    rs.renderer.write().callback_resources.insert(Gpu { pipeline, instances, n: 0, seq: 0, uniform, bind });
 }
 
-/// One frame's treemap draw. `upload` carries a new layout's instances (only on the frame it changes).
-pub struct Draw { pub view: [f32; 4], pub hover: [f32; 4], pub upload: Option<Arc<Vec<Instance>>> }
+/// One frame's treemap draw. `layout`: the newest layout's number and blocks. With every frame, because a frame
+/// may be dropped before it's drawn; the GPU gets them once.
+pub struct Draw { pub view: [f32; 4], pub hover: [f32; 4], pub layout: Option<(u64, Arc<Vec<Instance>>)> }
 
 impl egui_wgpu::CallbackTrait for Draw {
     fn prepare(&self, d: &wgpu::Device, q: &wgpu::Queue, _: &egui_wgpu::ScreenDescriptor, _: &mut wgpu::CommandEncoder, res: &mut egui_wgpu::CallbackResources) -> Vec<wgpu::CommandBuffer> {
         let g: &mut Gpu = res.get_mut().unwrap();
         let (v, h) = (self.view, self.hover);
         q.write_buffer(&g.uniform, 0, bytemuck::cast_slice(&[v[0], v[1], 1.0 / v[2], 1.0 / v[3], h[0], h[1], h[2], h[3]]));
-        if let Some(inst) = &self.upload {
+        if let Some((seq, inst)) = self.layout.as_ref().filter(|l| l.0 != g.seq) {
+            g.seq = *seq;
             // Never ask the GPU for more than it allows (that panics); level-of-detail keeps us far below it.
             let max = d.limits().max_buffer_size as usize / std::mem::size_of::<Instance>();
             let inst = &inst[..inst.len().min(max)];
