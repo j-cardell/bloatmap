@@ -1401,7 +1401,10 @@ impl App {
 
     /// Left panel: the current view as a folder tree, biggest first. Click to zoom; follows the map's focus.
     fn folders_panel(&mut self, ui: &mut egui::Ui) {
-        if self.tree.nodes.is_empty() || self.layout_version != self.tree_version { return; }
+        if self.tree.nodes.is_empty() || self.layout_version != self.tree_version {
+            ui.take_available_space(); // an empty panel would shrink to its smallest, and stay that way
+            return;
+        }
         let t = self.tree.clone();
         let follow = self.panel_focus != self.focus;
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
@@ -2010,7 +2013,9 @@ impl eframe::App for App {
             self.folders_panel(ui);
         }); }
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
+        // The margin leaves the panels' edges to the panels: right up against them, the map would take the drags that resize them.
+        let frame = egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).inner_margin(egui::Margin::symmetric(4, 0));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             // Re-check: a click in the side or top panel this frame may have swapped the tree under the layout.
             let ready = ready && self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len();
             let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
