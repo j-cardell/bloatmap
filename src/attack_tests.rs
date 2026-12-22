@@ -139,7 +139,7 @@ fn restore_from_a_folder_laid_out_like_a_trash() {
     for f in ["innocent.txt", "notes.txt"] {
         let found = crate::trash::item(&Path::new("/data/download/files").join(f));
         println!("    {f}: offered Restore: {}", found.is_some());
-        if let Some((item, info)) = found { let r = undo(Undo::Restore { item, info }); show(&r); }
+        if let Some((item, info)) = found { let r = undo(Undo::restore(item, info)); show(&r); }
     }
     assert!(!exists("/data/rootdest/cron-evil") && !exists("/data/rootdest/notes-evil"), "restored a planted file");
 }
@@ -149,7 +149,7 @@ fn restore_from_a_drive_trash_with_dot_dot() {
     throwaway_only();
     // A real-looking drive trash whose .trashinfo climbs out with ../
     let (item, info) = crate::trash::item(Path::new("/data/.Trash-0/files/y")).expect("a drive trash");
-    let r = undo(Undo::Restore { item, info }); show(&r);
+    let r = undo(Undo::restore(item, info)); show(&r);
     assert!(r.is_err() && !exists("/data/rootdest/y-evil"), "restored through ..");
 }
 

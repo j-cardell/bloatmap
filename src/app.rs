@@ -312,7 +312,7 @@ fn name_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
 
 /// To the console, for when bloatmap was started from a terminal or the desktop keeps a log (journalctl --user).
 /// Not eprintln: that would crash the app if nothing is listening.
-fn log(msg: &str) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{} bloatmap: {msg}", ops::local_time()); }
+pub fn log(msg: &str) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{} bloatmap: {msg}", ops::local_time()); }
 
 /// Whether `p` is, or is inside, a copy that never got its real name: the share dropped, or the app was killed.
 fn unfinished(p: &Path) -> bool { p.iter().any(|c| c.as_encoded_bytes().starts_with(ops::PART.as_bytes())) }
@@ -2026,7 +2026,7 @@ impl App {
                 ui.close();
                 let n = disp(&item);
                 self.run_op(format!("Restored “{n}” to {to}"), format!("Couldn't restore “{n}”"), vec![item.clone()],
-                    move || ops::undo(ops::Undo::Restore { item, info }).map(|c| (c, None)));
+                    move || ops::undo(ops::Undo::restore(item, info)).map(|c| (c, None)));
             }
         }
         if is_dir {
@@ -2619,7 +2619,7 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
         let n = disp(p);
         if n.starts_with('x') { return Err(ops::Fail { msg: "refused".into(), partial: false, denied: false }); }
         if n.starts_with('r') { return Err(ops::Fail { msg: "permission".into(), partial: false, denied: true }); }
-        Ok((ops::Change { removed: vec![p.to_path_buf()], added: vec![] }, Some(ops::Undo::MoveBack { now: p.into(), was: p.into() })))
+        Ok((ops::Change { removed: vec![p.to_path_buf()], added: vec![] }, Some(ops::Undo::back(p.into(), p.into()))))
     };
     let fine = |_: &Path| Ok(());
     let p = |v: &[&str]| v.iter().map(|s| PathBuf::from(format!("/t/{s}"))).collect::<Vec<_>>();

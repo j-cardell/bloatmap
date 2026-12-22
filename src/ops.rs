@@ -14,13 +14,29 @@ use std::path::{Path, PathBuf};
 pub struct Change { pub removed: Vec<PathBuf>, pub added: Vec<PathBuf> }
 
 #[derive(Debug)]
-pub enum Undo { Restore { item: PathBuf, info: PathBuf }, MoveBack { now: PathBuf, was: PathBuf }, Batch(Vec<Undo>) }
+pub enum Undo { Restore { item: PathBuf, info: PathBuf, seen: Option<Seen> }, MoveBack { now: PathBuf, was: PathBuf, seen: Option<Seen> }, Batch(Vec<Undo>) }
+
+/// How an item looked right after the operation: undo is about that one, not about whatever has its name by then.
+/// For a folder that's whether something was added to or taken from its top level. No inode or device number
+/// (some shares make those up, mounting again changes them), and times are what the drive makes of them.
+#[derive(Debug)]
+pub struct Seen { kind: std::fs::FileType, size: u64, modified: i64 }
+
+impl Seen {
+    fn of(p: &Path) -> std::io::Result<Seen> {
+        let m = std::fs::symlink_metadata(p)?;
+        Ok(Seen { kind: m.file_type(), size: if m.is_dir() { 0 } else { m.len() }, modified: m.mtime() })
+    }
+    fn still(&self, now: &Seen) -> bool { (self.kind, self.size) == (now.kind, now.size) && self.modified.abs_diff(now.modified) <= 2 } // FAT counts in twos
+}
 
 impl Undo {
+    pub fn restore(item: PathBuf, info: PathBuf) -> Undo { Undo::Restore { seen: Seen::of(&item).ok(), item, info } }
+    pub fn back(now: PathBuf, was: PathBuf) -> Undo { Undo::MoveBack { seen: Seen::of(&now).ok(), now, was } }
     pub fn paths(&self) -> Vec<PathBuf> {
         match self {
             Undo::Restore { item, .. } => vec![item.clone()],
-            Undo::MoveBack { now, was } => vec![now.clone(), was.clone()],
+            Undo::MoveBack { now, was, .. } => vec![now.clone(), was.clone()],
             Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
         }
     }
@@ -48,7 +64,7 @@ fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
 }
 
 /// Snapshots and backups are never changed (see backups.rs); copying out of them is fine.
-pub(crate) fn not_backup(p: &Path) -> Result<()> { crate::backups::check(p).map_err(fail) }
+pub(crate) fn not_backup(p: &Path) -> Result<()> { Ok(crate::backups::check(p)?) }
 
 /// Run `f` on `paths` with each one's parent folder opened first: `f` gets `/proc/self/fd/N/name`, which
 /// always leads into that open folder. So the checks and the change are certain to be about the same
@@ -150,7 +166,7 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
             if emptying && w != at { return Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()))); }
             if w.2 == at.2 { stack.push((p, w, w != at)); } // another drive mounted there stays where it is
         }
-        if let Some(e) = rules.refusal_below(&shown, &names, subvol) { return Err(fail(e)); }
+        rules.refusal_below(&shown, &names, subvol)?;
     }
     Ok(())
 }
@@ -656,7 +672,9 @@ pub fn delete(path: &Path) -> Result<Change> {
         remove(p).map_err(|e| Fail { partial: is_dir, ..e.into() })
     })?;
     // Deleted from the trash: without its note, file managers would list an item that isn't there.
-    if let Some((_, info)) = in_trash { let _ = pinned([&info], |[i]| Ok(std::fs::remove_file(i)?)); }
+    if let Some((_, info)) = in_trash && let Err(e) = pinned([&info], |[i]| Ok(std::fs::remove_file(i)?)) {
+        crate::app::log(&format!("deleted {}, but not its note in the trash, {}: {}", path.display(), info.display(), e.msg));
+    }
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
 
@@ -666,7 +684,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
     }
     let to = path.with_file_name(new_name);
     pinned([path], |[p]| { unprotected(p)?; move_path(p, &p.with_file_name(new_name)) })?;
-    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
+    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::back(to, path.into())))
 }
 
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
@@ -677,7 +695,7 @@ pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
         fits_on(p, to.parent().unwrap(), true)?;
         move_path(p, to)
     })?;
-    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::MoveBack { now: to, was: path.into() }))
+    Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::back(to, path.into())))
 }
 
 pub fn copy_into(path: &Path, dir: &Path) -> Result<Change> {
@@ -702,7 +720,7 @@ pub fn undo(u: Undo) -> Result<Change> {
 /// Undo newest first, stopping at the first failure. Returns what was undone, why it stopped, and what is
 /// still left to undo: the failed step too, unless it changed something itself (then it can't be retried).
 pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
-    // What was purged from the trash or removed since can't come back: that step is over, or it would block
+    // What was purged from the trash, removed or changed since doesn't come back: that step is over, or it would block
     // every undo before it for good.
     let gone = |u: &Undo| match u {
         Undo::Restore { item: p, .. } | Undo::MoveBack { now: p, .. } => is_there(p).is_ok_and(|x| !x).then(|| disp_name(p)),
@@ -713,13 +731,22 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
         let more = match names.len() - shown.len() { 0 => String::new(), n => format!(" and {n} more") };
         fail(format!("{}{more} {} there any more, so {} can't be brought back", shown.join(", "), if names.len() == 1 { "isn't" } else { "aren't" }, if names.len() == 1 { "it" } else { "they" }))
     };
+    // Another file has the name now, or this one was changed: whoever did that may count on it being there.
+    let changed = |u: &Undo| match u {
+        Undo::Restore { item: p, seen, .. } | Undo::MoveBack { now: p, seen, .. } =>
+            Seen::of(p).is_ok_and(|now| seen.as_ref().is_none_or(|s| !s.still(&now))).then(|| p.display().to_string()),
+        Undo::Batch(_) => None,
+    };
+    let stays = |p: &[String]| fail(format!("changed since, so left where {}: {}{}", if p.len() == 1 { "it is" } else { "they are" },
+        p[..p.len().min(3)].join(", "), if p.len() > 3 { format!(" and {} more", p.len() - 3) } else { String::new() }));
     if let Some(n) = gone(&u) { return (Change::default(), Some(no_longer(&[n])), None); }
+    if let Some(p) = changed(&u) { return (Change::default(), Some(stays(&[p])), None); }
     let r: Result<Change> = match &u {
-        Undo::Restore { item, info } => (|| {
+        Undo::Restore { item, info, .. } => (|| {
             let dest = trash::restore(item, info)?;
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
-        Undo::MoveBack { now, was } => (|| {
+        Undo::MoveBack { now, was, .. } => (|| {
             pinned([now, was], |[now, was]| {
                 unprotected(now)?;
                 // The same file in the same folder is already checked, and on SMB only asking about the old name
@@ -731,15 +758,19 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
         })(),
         Undo::Batch(_) => {
             let Undo::Batch(mut us) = u else { unreachable!() };
-            let (mut all, mut lost) = (Change::default(), vec![]);
+            let (mut all, mut lost, mut kept) = (Change::default(), vec![], vec![]);
             while let Some(u) = us.pop() {
                 if let Some(n) = gone(&u) { lost.push(n); continue; }
+                if let Some(p) = changed(&u) { kept.push(p); continue; }
                 let (c, e, left) = undo_some(u);
                 all.removed.extend(c.removed);
                 all.added.extend(c.added);
                 if e.is_some() { us.extend(left); return (all, e, (!us.is_empty()).then_some(Undo::Batch(us))); }
             }
-            return (all, (!lost.is_empty()).then(|| no_longer(&lost)), None);
+            let mut why = vec![];
+            if !lost.is_empty() { why.push(no_longer(&lost).msg); }
+            if !kept.is_empty() { why.push(stays(&kept).msg); }
+            return (all, (!why.is_empty()).then(|| fail(why.join(". Also "))), None);
         }
     };
     match r {
@@ -830,7 +861,7 @@ fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, 
         let (item, item_at) = (dir.join("files").join(&n), proc_path(&files).join(&n));
         let moved = f.write_all(content.as_bytes()).map_err(Fail::from).and_then(|_| rename_noreplace(from, &item_at).map_err(Fail::from));
         match moved {
-            Ok(()) => return Ok((Change { removed: vec![path.into()], added: vec![item.clone()] }, Undo::Restore { item, info })),
+            Ok(()) => return Ok((Change { removed: vec![path.into()], added: vec![item.clone()] }, Undo::restore(item, info))),
             Err(e) => {
                 let _ = std::fs::remove_file(&info_at);
                 if std::fs::symlink_metadata(&item_at).is_ok() { continue; } // a leftover without an info file: next name
@@ -1079,7 +1110,7 @@ fn a_folder_with_a_backup_in_it_stays() {
     for d in ["borg", "restic", "kopia", "snapper", "timeshift", "bit", "rsnapshot"] {
         let p = t.join(d);
         for (how, r) in [("delete", delete(&p).map(|_| ())), ("rename", rename(&p, "x").map(|_| ())), ("move", move_into(&p, &t.join("to")).map(|_| ())),
-            ("trash", trash_with(&p, &home_trash).map(|_| ())), ("undo", undo(Undo::MoveBack { now: p.clone(), was: t.join("x") }).map(|_| ())),
+            ("trash", trash_with(&p, &home_trash).map(|_| ())), ("undo", undo(Undo::back(p.clone(), t.join("x"))).map(|_| ())),
             ("delete as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())], || ())),
             ("several as root", AsRoot::run_all(&[AsRoot::Delete(t.join("to")), AsRoot::Delete(p.clone())], || panic!("changed something first")))] {
             let e = r.expect_err(&format!("{how} {d} went through"));
@@ -1441,5 +1472,39 @@ fn deleting_from_the_trash_takes_its_note_too() {
     assert!(note.exists(), "the folder it was in is still there to restore");
     delete(&trash.join("files/d")).map_err(|e| e.msg).unwrap();
     assert!(!note.exists());
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn undo_leaves_what_changed_since() {
+    let t = crate::test_dir("undo-changed");
+    let _ = std::fs::remove_dir_all(&t);
+    let (from, to) = (t.join("from"), t.join("to"));
+    for d in [&from, &to] { std::fs::create_dir_all(d).unwrap(); }
+    std::fs::create_dir(from.join("dir")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    for n in ["edited", "replaced", "same"] { std::fs::write(from.join(n), "first").unwrap(); }
+    for n in ["edited", "replaced", "same", "dir"] { std::fs::File::open(from.join(n)).unwrap().set_modified(old).unwrap(); }
+    let us: Vec<_> = ["edited", "replaced", "same", "dir"].iter().map(|n| move_into(&from.join(n), &to).unwrap().1).collect();
+    std::thread::sleep(std::time::Duration::from_secs(3)); // f2fs dates a moved folder now, and changes within 2 s of that don't show
+    std::fs::write(to.join("edited"), "other").unwrap(); // as long as it was
+    std::fs::remove_file(to.join("replaced")).unwrap();
+    std::fs::write(to.join("replaced"), "a new one").unwrap();
+    std::fs::write(to.join("dir/new"), "x").unwrap();
+    let (c, e, left) = undo_some(Undo::Batch(us));
+    assert_eq!(c.added, [from.join("same")], "what's untouched still comes back");
+    let e = e.unwrap();
+    assert!(e.msg.contains("changed since, so left where they are") && ["edited", "replaced", "dir"].iter().all(|n| e.msg.contains(n)), "{}", e.msg);
+    assert!(left.is_none(), "it would stand in the way of every undo before it");
+    assert_eq!(std::fs::read_to_string(to.join("replaced")).unwrap(), "a new one");
+    assert!(to.join("edited").exists() && to.join("dir/new").exists());
+    // One by itself; and one that only got a new name in between, by an undo of ours.
+    let (_, a) = rename(&from.join("same"), "b").unwrap();
+    let (_, b) = rename(&from.join("b"), "c").unwrap();
+    undo(b).map_err(|e| e.msg).unwrap();
+    undo(a).map_err(|e| e.msg).unwrap();
+    let (_, u) = rename(&from.join("same"), "b").unwrap();
+    std::fs::write(from.join("b"), "longer than before").unwrap();
+    assert!(matches!(undo_some(u), (_, Some(e), None) if e.msg.contains("left where it is")));
     std::fs::remove_dir_all(&t).unwrap();
 }

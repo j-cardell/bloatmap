@@ -162,7 +162,7 @@ const CHUNK: u64 = 16 << 20; // btrfs dedupes at most 16 MiB per request
 /// problem; what is merged moves to the copy that's kept, so doing it again only does the rest.
 pub fn merge(g: &mut Group, cancel: &AtomicBool) -> Option<String> {
     // Merging changes no bytes, but it ties a backup's storage to files outside it: leave groups with a backup alone.
-    for p in g.copies.iter().flat_map(|c| &c.paths) { if let Err(e) = crate::backups::check(p) { return Some(e); } }
+    for p in g.copies.iter().flat_map(|c| &c.paths) { if let Err(e) = crate::backups::check(p) { return Some(e.to_string()); } }
     let size = g.size;
     let open = |p: &PathBuf| {
         let f = open_file(p).map_err(|e| e.to_string())?;
