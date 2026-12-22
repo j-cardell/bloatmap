@@ -78,7 +78,7 @@ If you keep your AppImages in [Gear Lever](https://github.com/mijorus/gearlever)
 
 ## Building
 
-You need a recent stable Rust (1.88 or newer) and a GPU that supports Vulkan or OpenGL.
+You need a recent stable Rust (1.95 or newer) and a GPU that supports Vulkan or OpenGL.
 
 ```sh
 git clone https://github.com/j-cardell/bloatmap
@@ -126,7 +126,7 @@ Backups get extra care, since they're what you reach for on your worst day. bloa
 - Timeshift (rsync mode), Back In Time and rsnapshot backups are plain folders, so they're read-only by default. If you really need to change one, you can unlock it after a few warnings, for 10 minutes. That goes for a folder that has one in it, too. The top bar stays red while it's unlocked.
 - A folder that only has a backup-sounding name gets a note, and nothing else.
 
-A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.
+A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging leaves a set of copies alone if any of them is inside a backup.
 
 The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs everyday file actions, as root and as a normal user, and the attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, plus the normal tests on the ones that are drives of their own and hold links (not FAT, exFAT or the network shares). It also fills a btrfs drive past 95% and runs everything again, and can make the network shares slow and lossy, drop out mid-copy, or stop answering for 45 seconds the way a busy NAS does. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 

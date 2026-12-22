@@ -135,7 +135,7 @@ const EXTENT_LAST: u32 = 0x1;
 const EXTENT_INLINE: u32 = 0x200;
 pub const EXTENT_SHARED: u32 = 0x2000;
 /// Compressed. (Encrypted files on ext4 are ENCODED too, 0x8, but say so with 0x80 and are stored full size.)
-fn is_compressed(flags: u32) -> bool { flags & (0x8 | 0x80) == 0x8 }
+pub fn is_compressed(flags: u32) -> bool { flags & (0x8 | 0x80) == 0x8 }
 
 /// Every extent of an open file.
 pub fn extent_map(fd: i32) -> std::io::Result<Vec<Extent>> {

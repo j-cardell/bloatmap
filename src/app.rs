@@ -161,6 +161,7 @@ pub struct App {
     relaunch: Option<Receiver<std::io::Result<bool>>>,
     op: Option<Op>,
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
+    undo_new: bool, // whether the last operation put something on it (what root did isn't there)
     ask: Option<Ask>,
     settings: Settings,
     saved: Settings, // what's on disk; saved again when `settings` differs
@@ -576,6 +577,14 @@ fn matching_dirs(typed: &str) -> Vec<String> {
 
 const MERGE_HELP: &str = "Makes the copies share one set of disk blocks. Every file stays where it is with the same contents; nothing is deleted. Needs btrfs, XFS or bcachefs.";
 
+/// After changing the text of a text box from outside: go on typing at its end.
+fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if let Some(mut st) = egui::TextEdit::load_state(ctx, id) {
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+        st.store(ctx, id);
+    }
+}
+
 /// Selected rows in the side panel get a tinted, outlined background in their own color.
 fn row_frame(selected: bool, col: u32) -> egui::Frame {
     let f = egui::Frame::NONE.corner_radius(5).inner_margin(egui::Margin::symmetric(4, 1));
@@ -628,7 +637,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             drawn: None, part: WHOLE, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
-            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -696,7 +705,9 @@ impl App {
         });
     }
 
-    fn start_scan(&mut self, path: PathBuf, target: Option<usize>) {
+    fn start_scan(&mut self, mut path: PathBuf, mut target: Option<usize>) {
+        // Every rescan of a part adds its names, and names past 4 GB would come out as other ones: start over in time.
+        if self.full.names.len() > u32::MAX as usize / 2 && target.is_some() { (path, target) = (self.root.clone(), None); }
         self.backups.clear();
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
@@ -756,6 +767,7 @@ impl App {
 
     /// The part of the current folder that's on screen (or soon: it may be on its way there).
     fn part_on_screen(&self) -> [f32; 4] {
+        if self.pending_zoom.is_some() { return WHOLE; } // on its way there, and a rescan can finish first
         match self.rects.get(self.focus) {
             Some(&r) if self.layout_version == self.tree_version && area(r) > 0.0 => part_of(self.anim.map_or(self.view, |a| a.1), r),
             _ => self.part,
@@ -1065,6 +1077,7 @@ impl App {
         match r {
             Ok((removed, added, undo, warn)) => {
                 let missed = if removed.is_empty() && added.is_empty() { vec![] } else { self.apply(&removed, added) };
+                self.undo_new = undo.is_some();
                 if let Some(u) = undo {
                     // What root did, or what never happened, isn't in it.
                     let label = if u.count() < op.n { format!("{} (only {} of {})", op.label, u.count(), op.n) } else { op.label.clone() };
@@ -1346,19 +1359,22 @@ impl App {
                         self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest), Some(Instant::now()));
                     }
                     if !self.dest_check.1 { ui.ctx().request_repaint_after(Duration::from_secs(2)); }
-                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; enter = false; } } // Enter picked it: not "go" yet
+                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { caret_to_end(ui.ctx(), r.id, &s); *dest = s; enter = false; } } // Enter picked it: not "go" yet
                     let ok = self.dest_check.1;
                     let to = untilde(dest.trim());
                     let blocked = paths.iter().find_map(|p| self.backup(&to.join(p.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f)));
                     if let Some(e) = &blocked { ui.colored_label(red, format!("Can't {} there: {e}.", if *copy { "copy" } else { "move" })); }
-                    let ok = ok && blocked.is_none();
+                    let there = paths.iter().all(|p| p.parent() == Some(&*to));
+                    let ok = ok && blocked.is_none() && !there;
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(if *copy { "On btrfs or XFS, a copy on the same drive is instant and takes no space until one side changes." }
                         else { "Same drive: instant. Another drive: copies everything, then removes the original." }).weak().size(12.0));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.add_enabled(ok, egui::Button::new(if *copy { "Copy here" } else { "Move here" })).clicked() || (enter && ok) { go = true; }
+                        let mut b = ui.add_enabled(ok, egui::Button::new(if *copy { "Copy here" } else { "Move here" }));
+                        if there { b = b.on_disabled_hover_text("Already in this folder. Type or pick another one"); }
+                        if b.clicked() || (enter && ok) { go = true; }
                     });
                 }
                 Ask::Delete { paths, size } => {
@@ -1375,10 +1391,11 @@ impl App {
                 }
             }
         });
-        if !keep { return; } // Cancel wins: Enter on a focused Cancel button is a click on it, and also "Enter"
+        if !keep { self.del_lock = None; return; } // Cancel wins: Enter on a focused Cancel button is a click on it, and also "Enter"
         if go { self.confirm(ask); }
         else if to_trash { if let Ask::Delete { paths, .. } = ask { self.trash_paths(paths); } }
         else if !resp.should_close() { self.ask = Some(ask); }
+        else { self.del_lock = None; }
     }
 
     /// Side panel note while looking inside a backup or snapshot.
@@ -1605,10 +1622,7 @@ impl App {
         if typed && resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
             && let Some(c) = complete(&self.goto) {
             self.goto = c;
-            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(self.goto.chars().count()))));
-                st.store(ui.ctx(), resp.id);
-            }
+            caret_to_end(ui.ctx(), resp.id, &self.goto);
         }
         if (!self.asking() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
@@ -1622,17 +1636,16 @@ impl App {
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.goto.trim().is_empty() {
             open = Some(untilde(self.goto.trim()));
         }
-        if resp.has_focus() && !self.goto.is_empty() {
+        // A press on the list takes the focus from the box: stay for that frame, or there's nothing left to click.
+        if (resp.has_focus() || resp.lost_focus()) && !self.goto.is_empty() {
             if self.goto_list.0 != self.goto { self.goto_list = (self.goto.clone(), suggest(&self.goto)); }
             if !self.goto_list.1.is_empty() {
-                let mut pick = None;
                 egui::Area::new(resp.id.with("suggest")).order(egui::Order::Foreground).fixed_pos(resp.rect.left_bottom() + egui::vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(resp.rect.width());
-                        for s in &self.goto_list.1 { if ui.add(egui::Button::new(s).frame(false)).clicked() { pick = Some(s.clone()); } }
+                        for s in &self.goto_list.1 { if ui.add(egui::Button::new(s).frame(false)).is_pointer_button_down_on() { open = Some(untilde(s)); } }
                     });
                 });
-                if let Some(s) = pick { self.goto = s; resp.request_focus(); }
             }
         }
         if let Some(p) = open { self.goto.clear(); self.open_path(&p); }
@@ -1716,7 +1729,10 @@ impl App {
         if self.del_lock.is_some_and(|l| l.distance(pos) > 4.0) { self.del_lock = None; }
         if del && shift { self.ask_delete(&items); }
         else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
-        else if del { self.trash_items(&items, ask); self.del_lock = Some(pos); }
+        else if del {
+            self.trash_items(&items, ask);
+            if self.op.is_some() || self.ask.is_some() { self.del_lock = Some(pos); } // nothing slides if it was refused
+        }
         if f2 { self.ask_rename(h); }
         true
     }
@@ -1810,7 +1826,7 @@ impl App {
                     if openable && (on_arrow || i == self.focus) { toggle = Some(i); }
                     if !on_arrow { go = Some(if t.is_dir(i) { i } else { parent }); }
                 }
-                if resp.double_clicked() && !on_box && !t.is_dir(i) { actions::open(&t.path(i), self.note(ui.ctx())); }
+                if resp.double_clicked() && !on_box && !m.command && !m.shift && !t.is_dir(i) { actions::open(&t.path(i), self.note(ui.ctx())); }
             }
         });
         if let Some(i) = toggle && !self.expanded.remove(&i) { self.expanded.insert(i); }
@@ -2050,7 +2066,7 @@ impl App {
     }
 
     /// Whether the message on screen is about the last thing Ctrl+Z would undo.
-    fn undoable(&self, msg: &str, good: bool) -> bool { good && self.undo.last().is_some_and(|(l, _)| l.starts_with(msg)) }
+    fn undoable(&self, msg: &str, good: bool) -> bool { good && self.undo_new && self.undo.last().is_some_and(|(l, _)| l.starts_with(msg)) }
 
     fn scanning_screen(&mut self, ui: &mut egui::Ui) {
         let mut cancel = false;
@@ -2252,18 +2268,25 @@ impl eframe::App for App {
                         }));
                     ui.separator();
                 }
-                if ready { // breadcrumbs: click any folder on the way back up
-                    let chain = self.tree.chain(self.focus);
-                    for (k, &i) in chain.iter().enumerate() {
-                        if k > 0 { ui.label(egui::RichText::new("›").weak()); }
-                        let label = if i == 0 { self.rel_path(0) } else { self.tree.name(i) };
-                        if ui.add(egui::Button::new(label).frame(false)).clicked() { self.zoom_to(i); }
-                    }
-                    let size = egui::RichText::new(human(self.tree.nodes[self.focus].size));
-                    ui.label(size.weak());
-                }
-                if self.scan.is_some() { ui.add(egui::Spinner::new()); ui.label(egui::RichText::new("rescanning…").weak()); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.goto_bar(ui));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.goto_bar(ui); // first, so that a long path can't push it out of a narrow window
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // Too long: its end shows, which is where you are.
+                        egui::ScrollArea::horizontal().stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                            if ready { // breadcrumbs: click any folder on the way back up
+                                let chain = self.tree.chain(self.focus);
+                                for (k, &i) in chain.iter().enumerate() {
+                                    if k > 0 { ui.label(egui::RichText::new("›").weak()); }
+                                    let label = if i == 0 { self.rel_path(0) } else { self.tree.name(i) };
+                                    if ui.add(egui::Button::new(label).frame(false)).clicked() { self.zoom_to(i); }
+                                }
+                                let size = egui::RichText::new(human(self.tree.nodes[self.focus].size));
+                                ui.label(size.weak());
+                            }
+                            if self.scan.is_some() { ui.add(egui::Spinner::new()); ui.label(egui::RichText::new("rescanning…").weak()); }
+                        });
+                    });
+                });
             });
             ui.add_space(2.0);
         });
@@ -2512,7 +2535,8 @@ impl eframe::App for App {
                         }
                     }
                 }
-                queue.extend(t.children(i));
+                // Biggest first: after the first one too small for a label, all are. A folder can hold a million.
+                queue.extend(t.children(i).take_while(|&c| to_screen(self.rects[c]).area() >= 70.0 * 30.0));
             }
 
             for i in self.selection() {
@@ -2530,7 +2554,7 @@ impl eframe::App for App {
             }
             if let (Some(leaf), Some(dir), Some(p), false) = (hovered, hover_dir, resp.hover_pos(), menu_open) {
                 self.hover_card(ui.ctx(), leaf, dir, p + egui::vec2(16.0, 16.0));
-                if resp.double_clicked() {
+                if resp.double_clicked() && !ui.input(|i| i.modifiers.command) { // that's picking two, fast
                     // Zoom one level below the current focus, toward the pointer.
                     let chain = t.chain(leaf);
                     if let Some(&c) = chain.iter().skip_while(|&&c| c != self.focus).nth(1)

@@ -645,6 +645,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
 }
 
 pub fn delete(path: &Path) -> Result<Change> {
+    let in_trash = trash::item(path).filter(|(item, _)| item == path);
     pinned([path], |[p]| {
         not_backup(p)?;
         guard(p)?;
@@ -654,6 +655,8 @@ pub fn delete(path: &Path) -> Result<Change> {
         let is_dir = std::fs::symlink_metadata(p)?.is_dir();
         remove(p).map_err(|e| Fail { partial: is_dir, ..e.into() })
     })?;
+    // Deleted from the trash: without its note, file managers would list an item that isn't there.
+    if let Some((_, info)) = in_trash { let _ = pinned([&info], |[i]| Ok(std::fs::remove_file(i)?)); }
     Ok(Change { removed: vec![path.into()], added: vec![] })
 }
 
@@ -905,7 +908,7 @@ fn trash_rename_move_copy_and_undo() {
     assert!(work.join("dir/sub/f").is_file(), "failed ops leave the original alone");
 
     // Move to another drive and back: copy + remove, both ways.
-    let other = std::env::temp_dir().join(format!("bloatmap-ops-{}", std::process::id()));
+    let other = Path::new("/dev/shm").join(format!("bloatmap-ops-{}", std::process::id()));
     std::fs::create_dir_all(&other).unwrap();
     if std::fs::metadata(&other).unwrap().dev() != std::fs::metadata(&work).unwrap().dev() {
         let (c, u) = move_into(&work.join("dir"), &other).unwrap();
@@ -1276,7 +1279,7 @@ fn what_cant_be_moved_or_copied_is_known_before_copying() {
             assert!(removable(&e.path()).unwrap_err().denied, "{} is root's, in a sticky folder", e.path().display());
         }
         // A move to another drive says so before copying, and can be retried as root.
-        let other = std::env::temp_dir().join(format!("bloatmap-refused-{}", std::process::id()));
+        let other = Path::new("/dev/shm").join(format!("bloatmap-refused-{}", std::process::id()));
         std::fs::create_dir_all(&other).unwrap();
         if std::fs::metadata(&other).unwrap().dev() != std::fs::metadata(&t).unwrap().dev() {
             let e = move_into(&t.join("tree"), &other).unwrap_err();
@@ -1422,4 +1425,21 @@ fn copies_and_moves_keep_tags_and_access_lists() {
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o3775)); // FAT refuses: nothing to test from there
     copy_into(&dir, &other).unwrap();
     for d in [&t, &other] { std::fs::remove_dir_all(d).unwrap(); }
+}
+
+#[test]
+fn deleting_from_the_trash_takes_its_note_too() {
+    let t = crate::test_dir("trash-note");
+    let _ = std::fs::remove_dir_all(&t);
+    let trash = t.join(".Trash-1000");
+    std::fs::create_dir_all(trash.join("files/d")).unwrap();
+    std::fs::create_dir_all(trash.join("info")).unwrap();
+    std::fs::write(trash.join("files/d/f"), "x").unwrap();
+    let note = trash.join("info/d.trashinfo");
+    std::fs::write(&note, "[Trash Info]\nPath=d\n").unwrap();
+    delete(&trash.join("files/d/f")).map_err(|e| e.msg).unwrap();
+    assert!(note.exists(), "the folder it was in is still there to restore");
+    delete(&trash.join("files/d")).map_err(|e| e.msg).unwrap();
+    assert!(!note.exists());
+    std::fs::remove_dir_all(&t).unwrap();
 }

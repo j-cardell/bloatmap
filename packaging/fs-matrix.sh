@@ -60,12 +60,14 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
         runuser -u alice -- rm -rf $out; runuser -u alice -- mkdir -p $out; rm -f /tmp/failed /tmp/back # alice's: root is squashed on NFS
         (cd / && runuser -u alice -- env BM_SRC=/var/tmp/src.bin BM_DEST=$out BM_FAILED=/tmp/failed BM_BACK=/tmp/back BM_EXPECT=$([ $2 = hard ] && echo ok) \
             timeout 900 /t --ignored --exact ops::attack::copy_through_a_share_outage --nocapture --test-threads=1 > $log 2>&1 && echo 0 > $log.rc || echo 1 > $log.rc) &
-        for _ in $(seq 200); do [ -n "$(find $out -name '.bloatmap-part-*' -size +1M 2>/dev/null)" ] && break; sleep 0.1; done # cut off mid-copy, not before or after
+        local copying=
+        for _ in $(seq 200); do [ -n "$(find $out -name '.bloatmap-part-*' -size +1M 2>/dev/null)" ] && copying=1 && break; sleep 0.1; done # cut off mid-copy, not before or after
         nft add rule inet flaky in iif lo tcp dport $port drop; nft add rule inet flaky in iif lo tcp sport $port drop
         if [ -n "${3:-}" ]; then sleep $3; elif [ $2 = hard ]; then sleep 20; else for _ in $(seq 300); do [ -e /tmp/failed ] && break; sleep 1; done; fi
         nft flush chain inet flaky in; touch /tmp/back; wait
         local what="$2 mount, share cut off mid-copy${3:+ for $3 s}"
-        if [ "$(cat $log.rc)" = 0 ] && grep -q '1 passed' $log; then echo "  ok      $what"
+        if [ -z "$copying" ]; then echo "  BROKEN  $what: never saw the copy running (test setup problem)"; fails=$((fails+1))
+        elif [ "$(cat $log.rc)" = 0 ] && grep -q '1 passed' $log; then echo "  ok      $what"
         else echo "  BROKEN  $what"; fails=$((fails+1)); fi
         grep -A1 -E 'copy ended|assert|panicked' $log | grep -v '^--$' | sed 's/^ */            /' || true
     }

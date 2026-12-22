@@ -2,7 +2,7 @@
 //! that already share their disk blocks (FIEMAP), then the first and last 64 KB, then the full contents.
 //! Merging asks the kernel (FIDEDUPERANGE) to point copies at the same blocks; the kernel compares the
 //! bytes itself and refuses if they differ, so file contents never change.
-use crate::frees::{extent_map, open_file, EXTENT_SHARED};
+use crate::frees::{extent_map, is_compressed, open_file, EXTENT_SHARED};
 use crate::tree::{FileId, Tree, DIR, LINKED, SKIPPED};
 use rayon::prelude::*;
 use rustix::fs::{AtFlags, FileType, StatxFlags, CWD};
@@ -115,7 +115,15 @@ fn layout(fd: &std::fs::File) -> Option<(Blocks, u64)> {
     let m = extent_map(fd.as_raw_fd()).ok()?;
     const UNCOMPARABLE: u32 = 0x2 | 0x4 | 0x200; // UNKNOWN, DELALLOC, DATA_INLINE
     (!m.is_empty() && m.iter().all(|e| e.flags & UNCOMPARABLE == 0)).then(|| {
-        (m.iter().map(|e| (e.logical, e.physical, e.length)).collect(), m.iter().filter(|e| e.flags & EXTENT_SHARED != 0).map(|e| e.length).sum())
+        let mut blocks = Blocks::new();
+        for e in &m {
+            match blocks.last_mut() {
+                // Merging cuts a piece in two where one request ends. Both parts of a compressed one have the address of the whole.
+                Some(l) if e.logical == l.0 + l.2 && e.physical == if is_compressed(e.flags) { l.1 } else { l.1 + l.2 } => l.2 += e.length,
+                _ => blocks.push((e.logical, e.physical, e.length)),
+            }
+        }
+        (blocks, m.iter().filter(|e| e.flags & EXTENT_SHARED != 0).map(|e| e.length).sum())
     })
 }
 
@@ -298,6 +306,22 @@ fn keeps_the_copy_a_snapshot_holds() {
         assert_eq!(g[0].copies[0].paths[0], t.join(snapped), "the other one's blocks are the ones to let go of");
         for d in [&t, &snap] { std::fs::remove_dir_all(d).unwrap(); }
     }
+}
+
+#[test]
+fn merged_compressed_files_are_one_copy() {
+    let Some(t) = cow_dir("dupes-zstd", false) else { return };
+    let _ = std::process::Command::new("btrfs").args(["property", "set"]).arg(&t).args(["compression", "zstd"]).stderr(std::process::Stdio::null()).status();
+    // Written a little at a time, so that a compressed piece lies across the end of a merge request.
+    for n in ["a", "b"] {
+        let mut f = std::fs::File::create(t.join(n)).unwrap();
+        for i in 0..200 { std::io::Write::write_all(&mut f, format!("{i:03} text that compresses. ").repeat(4000).as_bytes()).unwrap(); f.sync_all().unwrap(); }
+    }
+    let mut g = found(&t);
+    assert!(g[0].size > CHUNK);
+    assert_eq!(merge(&mut g[0], &AtomicBool::new(false)), None);
+    assert!(found(&t).is_empty(), "already merged");
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[test]
