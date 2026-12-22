@@ -19,7 +19,7 @@ pub struct Progress {
 }
 
 struct Ctx<'a> {
-    mnt: u64,
+    mnt: Option<u64>, // kernels before 5.8 don't say
     euid: u32,
     autofs: bool, // an automounter's own folder: opening anything in it mounts a share
     progress: &'a Progress,
@@ -43,6 +43,7 @@ struct DirOut {
     entries: Vec<Entry>,
     links: Vec<(usize, FileId, u64)>, // hardlinked entries, and their real size
     denied: bool, // names could be listed, but not looked at (read permission without execute)
+    failed: Option<rustix::io::Errno>, // the list of names ended with this error
     size: u64,
     flags: u8, // FOREIGN if anything inside is foreign
     nodes: usize, // entries in this whole subtree
@@ -78,29 +79,59 @@ fn subvol_info(fd: &OwnedFd) -> Option<[u64; 63]> {
     (r == 0).then_some(args)
 }
 
+/// Whether a folder on `dev`, in one on `parent`, is on another mount than the scan's.
+/// shortcut: without mount ids (before Linux 5.8), a bind mount and another btrfs drive (inode 256, like a
+/// subvolume) aren't told apart.
+fn other_mount(mnt: Option<u64>, scan: Option<u64>, ino: u64, dev: (u32, u32), parent: (u32, u32)) -> bool {
+    match (mnt, scan) { (Some(a), Some(b)) => a != b, _ => dev != parent && ino != 256 }
+}
+
+fn mount_id(st: &rustix::fs::Statx) -> Option<u64> { (st.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(st.stx_mnt_id) }
+
+/// Whether both are on the same mount. If that can't be told, yes.
+pub fn same_mount(a: &Path, b: &Path) -> bool {
+    let at = |p: &Path| rustix::fs::statx(rustix::fs::CWD, p, AtFlags::NO_AUTOMOUNT, MASK).ok().map(|st| (mount_id(&st), st.stx_ino, (st.stx_dev_major, st.stx_dev_minor)));
+    match (at(a), at(b)) { (Some((ma, _, da)), Some((mb, ino, db))) => !other_mount(mb, ma, ino, db, da), _ => true }
+}
+
 fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
     let mut out = DirOut::default();
     let mut pending = vec![];
     let (mut files, mut bytes) = (0u64, 0u64);
+    let mut refused = false;
     BUF.with_borrow_mut(|buf| {
         let mut dir = RawDir::new(fd, buf);
-        while let Some(Ok(e)) = dir.next() {
+        while let Some(e) = dir.next() {
+            let e = match e {
+                Ok(e) => e,
+                Err(rustix::io::Errno::NOENT) => break, // removed meanwhile
+                Err(e) => { out.failed = Some(e); break }
+            };
             let name = e.file_name().to_bytes();
             if name == b"." || name == b".." { continue; }
             // NO_AUTOMOUNT: looking at a folder must not mount the share behind it, which may be down.
             let st = match rustix::fs::statx(fd, e.file_name(), AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, MASK) {
                 Ok(st) => st,
-                Err(rustix::io::Errno::ACCESS) => { out.denied = true; continue }
-                Err(_) => continue, // vanished mid-scan
+                Err(rustix::io::Errno::NOENT) => continue, // vanished mid-scan
+                Err(err) => {
+                    // Someone else's FUSE mount refuses everyone, root too: then it's only this entry we know nothing about.
+                    if err == rustix::io::Errno::ACCESS { refused = true; } else { out.flags |= INCOMPLETE; }
+                    let flags = if e.file_type() == FileType::Directory { DIR | UNREADABLE } else { 0 };
+                    out.entries.push(Entry { name: out.names.len() as u32, name_len: name.len() as u32, size: 0, kind: if flags != 0 { KIND_DIR } else { kind_of(name) }, flags, days: 0, dev, sub: None });
+                    out.names.extend_from_slice(name);
+                    continue
+                }
             };
             let is_dir = FileType::from_raw_mode(st.stx_mode as _) == FileType::Directory;
             let mut flags = if st.stx_uid != ctx.euid { FOREIGN } else { 0 };
             let edev = (st.stx_dev_major, st.stx_dev_minor);
             let mut size = st.stx_blocks * 512;
+            let kind = if is_dir { KIND_DIR } else { kind_for(name, size) };
             if is_dir {
                 flags |= DIR;
                 size = 0; // shortcut: a folder's own metadata blocks aren't counted (tiny; 0 on btrfs)
-                if st.stx_mnt_id != ctx.mnt || ctx.autofs || st.stx_attributes.contains(StatxAttributes::AUTOMOUNT) { flags |= OTHER_FS }
+                if flags & FOREIGN != 0 { flags |= OWN_FOREIGN }
+                if other_mount(mount_id(&st), ctx.mnt, st.stx_ino, edev, dev) || ctx.autofs || st.stx_attributes.contains(StatxAttributes::AUTOMOUNT) { flags |= OTHER_FS }
                 // btrfs subvolume roots have inode 256 and their own st_dev (same mount, though).
                 else if st.stx_ino == 256 && edev != dev { pending.push((out.entries.len(), true)); }
                 else { pending.push((out.entries.len(), false)); }
@@ -116,11 +147,14 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
             }
             out.entries.push(Entry {
                 name: out.names.len() as u32, name_len: name.len() as u32, size,
-                kind: if is_dir { KIND_DIR } else { kind_of(name) }, flags, days: if is_dir { 0 } else { crate::tree::days(st.stx_mtime.tv_sec) }, dev: edev, sub: None,
+                kind, flags, days: if is_dir { 0 } else { crate::tree::days(st.stx_mtime.tv_sec) }, dev: edev, sub: None,
             });
             out.names.extend_from_slice(name);
         }
     });
+    // Reading a folder's names takes one permission, looking at what's in it another. "." is in it too.
+    out.denied = refused && matches!(rustix::fs::statx(fd, ".", AtFlags::empty(), MASK), Err(rustix::io::Errno::ACCESS));
+    if out.failed.is_some() { out.flags |= INCOMPLETE; }
     ctx.progress.files.fetch_add(files, Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Relaxed);
 
@@ -129,7 +163,9 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
         let e = &out.entries[k];
         let name = &out.names[e.name as usize..(e.name + e.name_len) as usize];
         match open_dir(fd, name) {
-            Err(_) => (k, Err(UNREADABLE)),
+            Err(rustix::io::Errno::NOENT) => (k, Err(0)), // removed meanwhile
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => (k, Err(UNREADABLE)),
+            Err(_) => (k, Err(UNREADABLE | INCOMPLETE)),
             Ok(sub) if subvol && is_snapshot(&sub) => (k, Err(SNAPSHOT)),
             Ok(sub) => { let d = scan_dir(&sub, e.dev, ctx); (k, if d.denied { Err(UNREADABLE) } else { Ok(d) }) }
         }
@@ -145,19 +181,26 @@ fn scan_dir(fd: &OwnedFd, dev: (u32, u32), ctx: &Ctx) -> DirOut {
     out.entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.size)); // sort here, in parallel, not in flatten
     out.size = out.entries.iter().map(|e| e.size).sum();
     out.nodes = out.entries.len() + out.entries.iter().filter_map(|e| e.sub.as_ref()).map(|d| d.nodes).sum::<usize>();
-    out.flags = if out.entries.iter().any(|e| e.flags & FOREIGN != 0) { FOREIGN } else { 0 };
+    out.flags |= if out.entries.iter().any(|e| e.flags & FOREIGN != 0) { FOREIGN } else { 0 };
     out
 }
 
+/// On threads of its own: those of a scan that's stuck on a dead share don't come back, and must not take the
+/// next one's with them.
 pub fn scan(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
+    rayon::ThreadPoolBuilder::new().stack_size(crate::DEEP_STACK).build().map_err(std::io::Error::other)?.install(|| scan_here(root, progress))
+}
+
+fn scan_here(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
     let fd = rustix::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
     let st = rustix::fs::statx(&fd, "", AtFlags::EMPTY_PATH, MASK)?;
     let euid = rustix::process::geteuid().as_raw();
     let autofs = rustix::fs::fstatfs(&fd).is_ok_and(|s| s.f_type == 0x0187);
-    let ctx = Ctx { mnt: st.stx_mnt_id, euid, autofs, progress, hardlinks: Mutex::default() };
+    let ctx = Ctx { mnt: mount_id(&st), euid, autofs, progress, hardlinks: Mutex::default() };
     let out = scan_dir(&fd, (st.stx_dev_major, st.stx_dev_minor), &ctx);
     if out.denied { return Err(std::io::ErrorKind::PermissionDenied.into()); }
-    let root_flags = DIR | out.flags | if st.stx_uid != euid { FOREIGN } else { 0 };
+    if let Some(e) = out.failed { return Err(e.into()); } // half of it, shown as if it were all, would be worse
+    let root_flags = DIR | out.flags | if st.stx_uid != euid { FOREIGN | OWN_FOREIGN } else { 0 };
     Ok(flatten(root, out, root_flags))
 }
 
@@ -170,7 +213,7 @@ pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
     let linked = md.nlink() > 1;
     let flags = if md.uid() != rustix::process::geteuid().as_raw() { FOREIGN } else { 0 } | if linked { LINKED } else { 0 };
     let id = (rustix::fs::major(md.dev()), rustix::fs::minor(md.dev()), md.ino());
-    let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: crate::tree::kind_of(name), flags, days: crate::tree::days(md.mtime()) };
+    let node = Node { parent: 0, first: 0, count: 0, size: md.blocks() * 512, name: 0, name_len: 0, kind: kind_for(name, md.blocks() * 512), flags, days: crate::tree::days(md.mtime()) };
     Ok(Tree { root_path: path.to_path_buf(), nodes: vec![node], names: vec![], links: if linked { vec![Link { name: 0, id, size: md.blocks() * 512 }] } else { vec![] } })
 }
 
@@ -301,6 +344,14 @@ mod tests {
         }
         assert!(t.links.is_empty() && t.nodes[0].size == 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn other_drives_are_recognized() {
+        let (a, b) = ((8, 1), (8, 2));
+        assert!(other_mount(Some(2), Some(1), 256, a, a) && !other_mount(Some(1), Some(1), 256, b, a), "a bind mount, a subvolume");
+        assert!(other_mount(None, None, 1, b, a) && !other_mount(None, None, 9, a, a) && !other_mount(None, None, 256, b, a), "old kernels: by drive");
+        assert!(same_mount(Path::new("/proc"), Path::new("/proc/self")) && !same_mount(Path::new("/"), Path::new("/proc")));
     }
 
     #[test]

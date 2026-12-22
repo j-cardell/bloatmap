@@ -142,7 +142,8 @@ pub struct App {
     goto: String,                         // the Go to folder box
     goto_list: (String, Vec<String>),     // suggestions for the text they were computed from
     kind_totals: [u64; KINDS.len()],
-    skipped: [usize; 3],
+    skipped: [usize; 4], // snapshots, other drives, no access, read only in part
+    hidden: usize, // folders without access in the whole scan, whatever is on screen
     file_count: usize,
     fs_line: String,
     fs_network: bool, // the scanned folder is on a network drive
@@ -516,7 +517,7 @@ impl App {
             layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
-            menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
+            menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
             fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
@@ -619,7 +620,13 @@ impl App {
             // `i` indexes `full` (callers map view indices to `full` first). It still does: operations, which
             // move nodes around, and scans never run at the same time (`busy`).
             Some(i) => { let full = Arc::make_mut(&mut self.full); full.splice(i, t); full.settle_links(); }
-            None => { self.full = Arc::new(t); self.scan_secs = started.elapsed().as_secs_f32(); self.scanned_root(); }
+            None => {
+                // Another folder than before: start at its top, not zoomed into the one you came from.
+                if self.full.root_path != t.root_path { self.tree = Arc::default(); }
+                self.full = Arc::new(t);
+                self.scan_secs = started.elapsed().as_secs_f32();
+                self.scanned_root();
+            }
         }
         self.reclassify();
         self.show(self.filter);
@@ -629,6 +636,7 @@ impl App {
         self.collections = collections::classify(&self.full, &collections::Places::new(&self.full, &collections::homes())); // ~40 ms on 6.5M entries
         collections::retype(Arc::make_mut(&mut self.full), &self.collections);
         self.full_kinds = kind_totals(&self.full);
+        self.hidden = self.full.nodes.iter().filter(|n| n.flags & UNREADABLE != 0).count(); // may count some from before a change: it's a hint
     }
 
     /// Put the whole tree, or one collection of it, on screen.
@@ -681,7 +689,7 @@ impl App {
         self.anim = None;
         // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
         self.kind_totals = [0; KINDS.len()];
-        self.skipped = [0; 3];
+        self.skipped = [0; 4];
         self.file_count = 0;
         let t = &self.tree;
         let mut stack = vec![0usize];
@@ -693,6 +701,7 @@ impl App {
                 self.kind_totals[n.kind as usize] += n.size;
                 self.file_count += 1;
             }
+            if n.flags & INCOMPLETE != 0 { self.skipped[3] += 1; }
             stack.extend(t.children(i));
         }
         let world = [1000.0 * self.screen[0] / self.screen[1], 1000.0];
@@ -1485,6 +1494,7 @@ impl App {
             100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
         if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
         if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
+        if n.flags & INCOMPLETE != 0 { card += "\nCouldn't be read completely: more may be in there"; }
         let path = t.path(leaf);
         if unfinished(&path) { card += "\nUnfinished copy left by bloatmap: safe to delete if no copy is running"; }
         match self.backup(&path) {
@@ -1702,14 +1712,15 @@ impl App {
 
     /// Show `path`: zoom to it if it's in the scan, otherwise scan it.
     fn open_path(&mut self, path: &Path) {
-        let p = path.to_path_buf();
-        let path = match within(move || std::fs::canonicalize(&p).map(|p| { let dir = p.is_dir(); (p, dir) })) {
-            Some(Ok((p, true))) => p,
-            Some(Ok((p, false))) => { self.toast(format!("{} isn't a folder", p.display())); return; }
+        let (p, root) = (path.to_path_buf(), self.full.root_path.clone());
+        let (path, same_drive) = match within(move || std::fs::canonicalize(&p).map(|p| { let (dir, same) = (p.is_dir(), scan::same_mount(&root, &p)); (p, dir, same) })) {
+            Some(Ok((p, true, same))) => (p, same),
+            Some(Ok((p, false, _))) => { self.toast(format!("{} isn't a folder", p.display())); return; }
             Some(Err(e)) => { self.toast(format!("Can't open {}: {e}", path.display())); return; }
             None => { self.toast(format!("{} isn't answering. If it's a network share, it may be down or unreachable.", path.display())); return; }
         };
-        if self.scan.is_none() && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
+        // Something may have been mounted there since the scan: that gets a map of its own.
+        if self.scan.is_none() && same_drive && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
             if !self.filter.is_all() { self.show(Filter::default()); } // the folder may be outside the filter
             self.focus = i;
             self.pending_zoom = Some(i);
@@ -1833,9 +1844,12 @@ impl App {
         }
         if is_dir {
             ui.separator();
+            // Not of a snapshot or another drive: that would add it to this one's total. "Go to folder" opens it by itself.
+            if self.tree.nodes[i].flags & (SNAPSHOT | OTHER_FS) == 0
             // shortcut: rescan only from the full view; in a collection view indices don't map to `full`.
-            if ui.add_enabled(!self.busy() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
-                self.start_scan(path.clone(), Some(i)); ui.close();
+                && ui.add_enabled(!self.busy() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
+                if i == 0 { self.start_scan(self.root.clone(), None); } else { self.start_scan(path.clone(), Some(i)); }
+                ui.close();
             }
             if ui.button("Zoom into folder").clicked() { self.go_to(i); ui.close(); }
         }
@@ -2007,7 +2021,7 @@ impl eframe::App for App {
                 ui.set_max_width(440.0);
                 ui.heading("Rescan as root?");
                 ui.add_space(6.0);
-                let hidden = match self.skipped[2] { 0 => String::new(), 1 => "1 folder is hidden from you now. ".into(), n => format!("{n} folders are hidden from you now. ") };
+                let hidden = match self.hidden { 0 => String::new(), 1 => "1 folder is hidden from you now. ".into(), n => format!("{n} folders are hidden from you now. ") };
                 ui.label(format!("{hidden}A root copy of bloatmap sees everything."));
                 ui.add_space(6.0);
                 ui.colored_label(Color32::from_rgb(242, 120, 92), "As root, every action works on every file with no password asked, including system files. One wrong click can break your system.");
@@ -2098,7 +2112,8 @@ impl eframe::App for App {
             }
             let files = self.file_count; // counted once per view change, never per frame
             ui.label(egui::RichText::new(format!("{} · {files} file{} · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), if files == 1 { "" } else { "s" }, self.scan_secs)).weak());
-            let [snap, other, unread] = self.skipped;
+            let [snap, other, unread, part] = self.skipped;
+            if part > 0 { ui.colored_label(Color32::from_rgb(242, 193, 78), egui::RichText::new(format!("{part} folder{} couldn't be read completely: more may be in there", if part == 1 { "" } else { "s" })).size(11.5)); }
             if snap + other + unread > 0 {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
             }

@@ -45,15 +45,16 @@ const HOME_LIBRARIES: [(usize, &str); 6] = [
     (GAMES, ".config/itch/apps"),    // itch.io app
 ];
 /// System-wide locations, for scans of /.
-const SYSTEM_ITEMS: [(usize, &str); 5] = [
+const SYSTEM_ITEMS: [(usize, &str); 4] = [
     (VMS, "/var/lib/docker"), (VMS, "/var/lib/containers"), (VMS, "/var/lib/libvirt/images"),
-    (CACHES, "/var/cache"), (CACHES, "/var/tmp"),
+    (CACHES, "/var/cache"), // not /var/tmp: what's in there is meant to survive a reboot
 ];
 /// Launcher folders that sit inside a games library but aren't games themselves.
 const NOT_GAMES: [&str; 3] = ["Heroic", "Prefixes", "tools"];
 
 /// Location rules resolved to node indices for one tree.
-pub struct Places { items: std::collections::HashMap<usize, usize>, libraries: std::collections::HashMap<usize, usize> }
+/// `inside`: the collections the scanned folder itself is in, or is, as bits.
+pub struct Places { items: std::collections::HashMap<usize, usize>, libraries: std::collections::HashMap<usize, usize>, inside: u32 }
 
 impl Places {
     /// `homes`: every user's home folder (see `homes()`); only ones inside the scan matter.
@@ -64,7 +65,22 @@ impl Places {
             for (k, rel) in HOME_LIBRARIES { if let Some(i) = t.find(&h.join(rel)) { libraries.insert(i, k); } }
         }
         for (k, p) in SYSTEM_ITEMS { if let Some(i) = t.find(std::path::Path::new(p)) { items.insert(i, k); } }
-        Places { items, libraries }
+        let root = &t.root_path;
+        let mut inside = 0;
+        for h in homes {
+            for (k, rel) in HOME_ITEMS { if root.starts_with(h.join(rel)) { inside |= 1 << k; } }
+            for (k, rel) in HOME_LIBRARIES {
+                let first = root.strip_prefix(h.join(rel)).ok().and_then(|r| r.iter().next());
+                if first.is_some_and(|n| !NOT_GAMES.iter().any(|x| n == *x)) { inside |= 1 << k; }
+            }
+        }
+        for (k, p) in SYSTEM_ITEMS { if root.starts_with(p) { inside |= 1 << k; } }
+        for a in root.ancestors() {
+            let name = |n: usize| a.ancestors().nth(n).and_then(|a| a.file_name()).unwrap_or_default().as_encoded_bytes();
+            if name(0).starts_with(b".Trash-") { inside |= 1 << TRASH; }
+            if eq(name(1), "common") && eq(name(2), "steamapps") { inside |= 1 << GAMES; }
+        }
+        Places { items, libraries, inside }
     }
 }
 
@@ -85,6 +101,30 @@ pub fn homes() -> Vec<std::path::PathBuf> {
 }
 
 fn eq(a: &[u8], b: &str) -> bool { a.eq_ignore_ascii_case(b.as_bytes()) }
+/// Name of the folder `n` levels above `i`, also above the scanned folder.
+fn above(t: &Tree, mut i: usize, n: usize) -> &[u8] {
+    for k in 0..n {
+        if i == 0 { return t.root_path.ancestors().nth(n - k).and_then(|a| a.file_name()).unwrap_or_default().as_encoded_bytes(); }
+        i = t.nodes[i].parent as usize;
+    }
+    if i == 0 { t.root_path.file_name().unwrap_or_default().as_encoded_bytes() } else { t.name_bytes(i) }
+}
+
+/// Weights in it, or Ollama's store: other things are called "models" too (3D prints, a program's data types).
+fn holds_models(t: &Tree, i: usize) -> bool {
+    if has_child(t, i, "blobs") && has_child(t, i, "manifests") { return true; }
+    let mut queue = std::collections::VecDeque::from([i]);
+    let mut left = 20_000; // shortcut: enough for any real model folder; a huge tree without one near the top isn't searched to the end
+    while let Some(d) = queue.pop_front() {
+        for c in t.children(d) {
+            if t.is_dir(c) { queue.push_back(c); } else if ext_in(t.name_bytes(c), &MODEL_EXTS) { return true; }
+            left -= 1;
+            if left == 0 { return false; }
+        }
+    }
+    false
+}
+
 fn has_child(t: &Tree, i: usize, name: &str) -> bool { t.children(i).any(|c| t.name_bytes(c) == name.as_bytes()) }
 fn ext_in(name: &[u8], exts: &[&str]) -> bool {
     name.iter().rposition(|&b| b == b'.').is_some_and(|d| exts.iter().any(|e| eq(&name[d + 1..], e)))
@@ -103,20 +143,20 @@ fn dir_matches(t: &Tree, places: &Places, i: usize, k: usize) -> bool {
     let name = t.name_bytes(i);
     let p = t.nodes[i].parent as usize;
     if places.libraries.get(&p) == Some(&k) && !NOT_GAMES.iter().any(|n| name == n.as_bytes()) { return true; }
-    let pn = t.name_bytes(p);
-    let gpn = if p == 0 { &[][..] } else { t.name_bytes(t.nodes[p].parent as usize) };
+    let (pn, gpn) = (above(t, i, 1), above(t, i, 2));
     match k {
         GAMES => (eq(pn, "common") && eq(gpn, "steamapps"))                                    // Steam library, any drive, Flatpak too
             || (eq(pn, "steamapps") && ["compatdata", "shadercache", "workshop"].iter().any(|s| eq(name, s)))
             || GAME_MARKERS.iter().any(|m| has_child(t, i, m)),
         MODELS => ((name.starts_with(b"models--") || name.starts_with(b"datasets--")) && eq(pn, "hub")) // Hugging Face cache
-            || (MODEL_DIRS.iter().any(|d| eq(name, d)) && t.nodes[i].size >= MIN_BIG),     // Ollama, LM Studio, ComfyUI…
-        BUILD => name == b"node_modules"
+            || (MODEL_DIRS.iter().any(|d| eq(name, d)) && t.nodes[i].size >= MIN_BIG && holds_models(t, i)), // Ollama, LM Studio, ComfyUI…
+        BUILD => (name == b"node_modules" && !eq(pn, "lib") && has_child(t, p, "package.json"))   // a project's; lib/node_modules is installed programs
             || (name == b"target" && has_child(t, i, "CACHEDIR.TAG"))                          // Rust
             || is_venv(t, i)
             || name == b"__pycache__" || name == b".next"
             || (name == b".gradle" && GRADLE.iter().any(|f| has_child(t, p, f)))               // a project's; ~/.gradle also holds settings and passwords
-            || (has_child(t, i, "CMakeCache.txt") && !has_child(t, i, "CMakeLists.txt")),      // not "cmake ." in the source folder
+            || (has_child(t, i, "CMakeCache.txt") && !has_child(t, i, "CMakeLists.txt") && !has_child(t, i, ".git") // not "cmake ." or "cmake src"
+                && !t.children(i).any(|c| t.name_bytes(c) != b"_deps" && has_child(t, c, "CMakeLists.txt"))), // in the source folder
         CACHES => has_child(t, i, "CACHEDIR.TAG") && !has_child(t, i, "pyvenv.cfg"),           // the standard cache marker
         TRASH => name.starts_with(b".Trash-"),                                                 // per-drive trash
         _ => false,
@@ -148,7 +188,7 @@ pub fn classify(t: &Tree, places: &Places) -> Vec<Collection> {
             _ => false,
         }
     };
-    let mut stack = vec![(0usize, 0u32)];
+    let mut stack = vec![(0usize, places.inside)];
     while let Some((i, mut mask)) = stack.pop() {
         if i != 0 {
             for (k, r) in roots.iter_mut().enumerate() {
@@ -171,6 +211,10 @@ pub fn classify(t: &Tree, places: &Places) -> Vec<Collection> {
 /// Files whose extension says nothing ("Other", or a bare ".bin") get their type from where they live:
 /// inside a game they're game data, inside a model folder they're model weights (e.g. Hugging Face blobs).
 pub fn retype(t: &mut Tree, cols: &[Collection]) {
+    // What an earlier call decided may no longer hold: the game's marker or the model beside it may be gone.
+    for i in 0..t.nodes.len() {
+        if !t.is_dir(i) && [KIND_GAME, KIND_MODEL, KIND_VM, KIND_CODE].contains(&t.nodes[i].kind) { t.nodes[i].kind = kind_for(t.name_bytes(i), t.nodes[i].size); }
+    }
     // Container layers and disk images are whole OS trees: everything in them is container/VM data.
     let rules = [(GAMES, KIND_GAME, Some(&[KIND_OTHER][..])), (MODELS, KIND_MODEL, Some(&[KIND_OTHER, KIND_BINARY][..])), (VMS, KIND_VM, None)];
     for (k, to, from) in rules {
@@ -212,6 +256,7 @@ mod tests {
         }
         fs::write(d.join("lib/steamapps/common/Crimson Desert/models/hero.bin"), &big).unwrap(); // 3D models, not AI
         fs::write(d.join("dev/mygame/UnityPlayer.so"), b"x").unwrap();
+        fs::write(d.join("dev/web/package.json"), b"{}").unwrap();
         fs::write(d.join(".cache/huggingface/hub/models--org--llm/w.bin"), &big).unwrap();
         fs::write(d.join("dev/app/models/user.py"), b"class User: pass").unwrap(); // code, not weights
         fs::write(d.join("dl/sdxl.safetensors"), &big).unwrap();
@@ -235,7 +280,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bloatmap-build-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         for f in [".gradle/gradle.properties", ".gradle/caches/CACHEDIR.TAG", "app/build.gradle.kts", "app/.gradle/8.5/x", // settings vs a project's
-                  "c-in/CMakeCache.txt", "c-in/CMakeLists.txt", "c-out/build/CMakeCache.txt", // built in the source folder, and beside it
+                  "c-in/CMakeCache.txt", "c-in/CMakeLists.txt", "c-out/build/CMakeCache.txt", "c-out/build/_deps/CMakeLists.txt", // built in the source folder, and beside it
+                  "c-src/CMakeCache.txt", "c-src/src/CMakeLists.txt", "c-git/CMakeCache.txt", "c-git/.git/HEAD",
+                  "nvm/lib/node_modules/npm/x", "nvm/lib/package.json", "loose/node_modules/x", "web/node_modules/x", "web/package.json", // installed, and a project's
                   "py-in/pyvenv.cfg", "py-in/bin/python", "py-in/CACHEDIR.TAG", "py-in/main.py", "py-out/.venv/pyvenv.cfg", "py-out/.venv/bin/python"] {
             fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
             fs::write(d.join(f), "x").unwrap();
@@ -243,8 +290,49 @@ mod tests {
         let t = crate::scan::scan(&d, &crate::scan::Progress::default()).unwrap();
         let c = classify(&t, &Places::new(&t, &[]));
         let paths = |k: usize| { let mut v: Vec<_> = c[k].roots.iter().map(|&r| t.path(r)).collect(); v.sort(); v };
-        assert_eq!(paths(BUILD), [d.join("app/.gradle"), d.join("c-out/build"), d.join("py-out/.venv")]);
+        assert_eq!(paths(BUILD), [d.join("app/.gradle"), d.join("c-out/build"), d.join("py-out/.venv"), d.join("web/node_modules")]);
         assert_eq!(paths(CACHES), [d.join(".gradle/caches")]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn models_need_a_model_and_types_are_taken_back() {
+        let d = std::env::temp_dir().join(format!("bloatmap-models-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let big = vec![1u8; (MIN_BIG + 1) as usize];
+        for (f, b) in [("print/models/boat.stl", &big[..]), ("print/models/part.bin", b"x"), ("ai/models/a/w.bin", &big), ("ai/models/a/small.onnx", b"x"),
+                       ("ollama/models/blobs/sha256-1", &big), ("ollama/models/manifests/m", b"x")] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), b).unwrap();
+        }
+        let mut t = crate::scan::scan(&d, &crate::scan::Progress::default()).unwrap();
+        let run = |t: &mut Tree| { let c = classify(t, &Places::new(t, &[])); retype(t, &c); let mut v: Vec<_> = c[MODELS].roots.iter().map(|&r| t.path(r)).collect(); v.sort(); v };
+        assert_eq!(run(&mut t), [d.join("ai/models"), d.join("ollama/models")]);
+        let kind = |t: &Tree, f: &str| t.nodes[t.find(&d.join(f)).unwrap()].kind;
+        assert_eq!((kind(&t, "ai/models/a/w.bin"), kind(&t, "print/models/part.bin")), (KIND_MODEL, KIND_BINARY));
+        t.remove(t.find(&d.join("ai/models/a/small.onnx")).unwrap());
+        assert_eq!(run(&mut t), [d.join("ollama/models")]);
+        assert_eq!(kind(&t, "ai/models/a/w.bin"), KIND_BINARY, "no longer in a model folder");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn rules_hold_when_the_scan_starts_inside_a_known_folder() {
+        let d = std::env::temp_dir().join(format!("bloatmap-inside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let big = vec![1u8; (MIN_BIG + 1) as usize];
+        for (f, b) in [("steamapps/common/Game/models/a.onnx", &big[..]), (".local/share/Trash/files/web/node_modules/x", b"x"), (".local/share/Trash/files/web/package.json", b"x"),
+                       (".Trash-1000/files/v.qcow2", &big), ("Games/Heroic/Hades/models/a.onnx", &big)] {
+            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            fs::write(d.join(f), b).unwrap();
+        }
+        let found = |at: &str| {
+            let t = crate::scan::scan(&d.join(at), &crate::scan::Progress::default()).unwrap();
+            classify(&t, &Places::new(&t, std::slice::from_ref(&d))).iter().flat_map(|c| c.roots.iter().map(|&r| (c.name, t.name(r)))).collect::<Vec<_>>()
+        };
+        for at in ["steamapps", "steamapps/common"] { assert_eq!(found(at), [("Games", "Game".to_string())], "{at}"); }
+        assert_eq!(found("Games/Heroic"), [("Games", "Hades".to_string())]);
+        for at in ["steamapps/common/Game", "Games/Heroic/Hades", ".local/share/Trash", ".local/share/Trash/files/web", ".Trash-1000"] { assert_eq!(found(at), [], "{at}"); }
         fs::remove_dir_all(&d).unwrap();
     }
 
