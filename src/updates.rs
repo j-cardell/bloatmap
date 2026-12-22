@@ -17,8 +17,13 @@ pub struct Update {
     pub security: bool, // it, or a version in between, fixes a security problem
 }
 
-/// Where to get it: every version with its notes and files, newest first.
-pub const PAGE: &str = "https://github.com/j-cardell/bloatmap/releases";
+impl Update {
+    /// Its own page, not the list of releases: GitHub sorts the ones from the same day by name, beta.9 above
+    /// beta.11. Built from the parsed version, so whatever the answer held, it can only be one of our pages.
+    pub fn page(&self) -> String { format!("https://github.com/j-cardell/bloatmap/releases/tag/v{}", self.version) }
+}
+
+pub const LATEST: &str = "https://github.com/j-cardell/bloatmap/releases/latest";
 
 fn version(s: &str) -> Option<Version> {
     let (base, beta) = match s.split_once("-beta.") { Some((b, n)) => (b, n.parse().ok()?), None => (s, u32::MAX) };
@@ -84,6 +89,7 @@ fn finds_updates_and_security_fixes_in_between() {
     ];
     let u = ask(&rels, "0.1.0-beta.9").unwrap();
     assert_eq!((u.version.as_str(), u.security), ("0.1.0-beta.11", true), "the hole was closed in the version between");
+    assert_eq!(u.page(), "https://github.com/j-cardell/bloatmap/releases/tag/v0.1.0-beta.11");
     let later = ask(&rels, "0.1.0-beta.10").unwrap();
     assert!(!later.security, "already past the fix");
     assert_eq!((ask(&rels, "0.1.0-beta.11"), ask(&rels, "0.1.0"), ask(&[], "0.1.0")), (None, None, None));

@@ -473,7 +473,7 @@ impl App {
             Ok(None) if asked => self.done(format!("bloatmap {} is the newest version", env!("CARGO_PKG_VERSION"))),
             Err(e) => { // being offline at startup is nothing to bother you with
                 log(&format!("Couldn't check for updates: {e}"));
-                if asked { self.failures.push(format!("{}  Couldn't check for updates: {e}. You can look at {}", &ops::local_time()[11..16], updates::PAGE)); }
+                if asked { self.failures.push(format!("{}  Couldn't check for updates: {e}. You can look at {}", &ops::local_time()[11..16], updates::LATEST)); }
             }
             Ok(_) => {}
         }
@@ -490,11 +490,11 @@ impl App {
                 let (text, col) = if u.security { (format!("bloatmap {} is out, with a security fix", u.version), Color32::from_rgb(242, 193, 78)) }
                     else { (format!("bloatmap {} is out", u.version), ui.visuals().strong_text_color()) };
                 ui.colored_label(col, text);
-                let open = ui.button("See what's new").on_hover_text("Opens the download page on GitHub").clicked();
+                let open = ui.button("See what's new").on_hover_text("Opens its download page on GitHub").clicked().then(|| u.page());
                 let skip = ui.button("Skip this version").on_hover_text("Don't mention it again. You'll still hear about the next one.").clicked();
                 if skip { self.settings.skipped = u.version.clone(); }
                 if skip || ui.button("Later").clicked() { self.update = None; }
-                if open && let Err(e) = actions::open(Path::new(updates::PAGE)) { self.toast(format!("Couldn't open the browser: {e}")); }
+                if let Some(page) = open && let Err(e) = actions::open(Path::new(&page)) { self.toast(format!("Couldn't open the browser: {e}")); }
             } else if !self.asked_all {
                 ui.strong("Check for new versions when bloatmap starts?");
                 ui.label("It asks GitHub for the list of releases, and sends nothing about you or your files.");
@@ -1401,7 +1401,10 @@ impl App {
 
     /// Left panel: the current view as a folder tree, biggest first. Click to zoom; follows the map's focus.
     fn folders_panel(&mut self, ui: &mut egui::Ui) {
-        if self.tree.nodes.is_empty() || self.layout_version != self.tree_version { return; }
+        if self.tree.nodes.is_empty() || self.layout_version != self.tree_version {
+            ui.take_available_space(); // an empty panel would shrink to its smallest, and stay that way
+            return;
+        }
         let t = self.tree.clone();
         let follow = self.panel_focus != self.focus;
         if follow { self.expanded.extend(t.chain(self.focus)); self.panel_focus = self.focus; }
@@ -2010,7 +2013,9 @@ impl eframe::App for App {
             self.folders_panel(ui);
         }); }
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
+        // The margin leaves the panels' edges to the panels: right up against them, the map would take the drags that resize them.
+        let frame = egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).inner_margin(egui::Margin::symmetric(4, 0));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             // Re-check: a click in the side or top panel this frame may have swapped the tree under the layout.
             let ready = ready && self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len();
             let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
