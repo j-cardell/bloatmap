@@ -77,7 +77,9 @@ pub(crate) fn proc_path(fd: &OwnedFd) -> PathBuf {
 /// only root can change.
 pub(crate) fn open_dir(dir: &Path) -> Result<OwnedFd> {
     let id = |k| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
-    if !rustix::process::geteuid().is_root() {
+    // One of our own handles (`pinned`) is taken as it is: looking its path up again could lead elsewhere,
+    // and in a rootless container `/proc/self` itself is a link that belongs to nobody we trust.
+    if !rustix::process::geteuid().is_root() || dir.parent() == Some(Path::new("/proc/self/fd")) {
         use rustix::fs::{open, Mode, OFlags};
         return Ok(open(dir, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(Error::from)?);
     }
