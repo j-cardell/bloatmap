@@ -135,7 +135,7 @@ fn system_and_home_folders_stay_put() {
     throwaway_only();
     std::fs::create_dir_all("/srv").unwrap();
     // Ones nothing here needs, in case it does go through.
-    for p in ["/srv", "/home/mallory", "/home", "/var/spool"] {
+    for p in ["/srv", "/home/mallory", "/home/corp", "/home", "/var/spool", "/usr/lib/x86_64-linux-gnu"] {
         let q = Path::new(p);
         for (how, r) in [("trash", trash(q).map(|_| ())), ("rename", rename(q, "x").map(|_| ())), ("move", move_into(q, Path::new("/data")).map(|_| ())), ("delete", delete(q).map(|_| ())),
             ("delete by hand", AsRoot::run_all(&[AsRoot::Delete(q.into())], || ())), ("move by hand", AsRoot::run_all(&[AsRoot::Move(q.into(), "/data".into())], || ()))] {
@@ -241,6 +241,66 @@ fn edits_by_another_computer_are_noticed() {
     std::fs::write(server.join("undone"), "a newer version").unwrap();
     assert!(undo(u).is_err_and(|e| e.msg.contains("changed since")), "undo didn't notice");
     assert_eq!(std::fs::read_to_string(server.join("undone")).unwrap(), "a newer version");
+}
+
+/// Ctrl+Z after the drive something came from was unmounted: not into the empty folder it was mounted on.
+#[test] #[ignore]
+fn undo_after_the_drive_is_gone() {
+    throwaway_only();
+    let sh = |c: &str| assert!(std::process::Command::new("sh").args(["-c", c]).status().unwrap().success(), "{c}");
+    sh("mkdir -p /mnt/pulled /data/kept && mount -t tmpfs tmpfs /mnt/pulled && mkdir /mnt/pulled/docs && echo a > /mnt/pulled/top && echo b > /mnt/pulled/docs/f");
+    for (f, was) in [("top", "/mnt/pulled/top"), ("f", "/mnt/pulled/docs/f")] {
+        let (_, u) = move_into(Path::new(was), Path::new("/data/kept")).map_err(|e| e.msg).unwrap();
+        sh("mkdir -p /mnt/aside && mount --move /mnt/pulled /mnt/aside");
+        let (_, e, left) = undo_some(u);
+        let e = e.expect("put it in the empty mount folder"); println!("    refused: {}", e.msg);
+        assert!(e.msg.contains("isn't mounted at /mnt/pulled") && !e.partial);
+        assert_eq!(std::fs::read_dir("/mnt/pulled").unwrap().count(), 0, "something was put in the empty folder");
+        assert!(Path::new("/data/kept").join(f).exists());
+        sh("mount --move /mnt/aside /mnt/pulled"); // back again: then it works
+        undo(left.expect("can be tried again")).map_err(|e| e.msg).unwrap();
+        assert!(exists(was));
+    }
+    sh("umount /mnt/pulled");
+}
+
+/// `chattr +i` somewhere in a folder: nothing in it goes, and root isn't asked for help that it can't give.
+#[test] #[ignore]
+fn locked_files_stop_a_delete_before_it_starts() {
+    throwaway_only();
+    let (d, other) = (PathBuf::from(std::env::var("BM_DIR").unwrap()), PathBuf::from(std::env::var("BM_OTHER").unwrap()));
+    std::fs::create_dir_all(d.join("dir/sub")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    for i in 0..50 { std::fs::write(d.join(format!("dir/sub/f{i}")), "x").unwrap(); }
+    let chattr = |how: &str, p: &str| assert!(std::process::Command::new("chattr").arg(how).arg(d.join(p)).status().unwrap().success());
+    let count = || std::fs::read_dir(d.join("dir/sub")).unwrap().count();
+    let no = |what: &str, r: Result<()>| { let e = r.expect_err(what); println!("    {what}: {}", e.msg); assert!(e.msg.contains("is locked") && !e.msg.contains("/proc/") && !e.denied && !e.partial && count() == 50, "{what}: {}", e.msg); };
+    for (on, off, p) in [("+i", "-i", "dir/sub/f30"), ("+a", "-a", "dir/sub/f7"), ("+i", "-i", "dir/sub"), ("+i", "-i", "dir")] {
+        chattr(on, p);
+        no("delete", delete(&d.join("dir")).map(|_| ()));
+        no("move to another drive", move_into(&d.join("dir"), &other).map(|_| ()));
+        no("rename it", rename(&d.join(p), "x").map(|_| ()));
+        assert!(!other.join("dir").exists());
+        chattr(off, p);
+    }
+    chattr("+i", "dir/sub");
+    no("trash something in a locked folder", trash(&d.join("dir/sub/f1")).map(|_| ()));
+    chattr("-i", "dir/sub");
+    delete(&d.join("dir")).map_err(|e| e.msg).unwrap();
+}
+
+/// The first backup `btrfs send` makes isn't a snapshot of anything on that drive.
+#[test] #[ignore]
+fn btrfs_received_backups_are_locked() {
+    throwaway_only();
+    let b = PathBuf::from(std::env::var("BM_DIR").unwrap());
+    let got = b.join("got/first");
+    for r in [delete(&got.join("data")).map(|_| ()), rename(&b.join("got"), "x").map(|_| ()), rename(&got.join("data"), "x").map(|_| ())] {
+        let e = r.expect_err("changed a received backup"); println!("    refused: {}", e.msg);
+        assert!(e.msg.contains("btrfs backup"), "{}", e.msg);
+    }
+    let (_, u) = rename(&b.join("sent/data"), "x").map_err(|e| e.msg).expect("an ordinary subvolume stays editable");
+    undo(u).map_err(|e| e.msg).unwrap();
 }
 
 /// Without "Allow deleting and moving on network drives", things are only added to a network drive.

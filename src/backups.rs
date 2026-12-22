@@ -135,7 +135,9 @@ fn check_one(a: &Path, rsnapshot: &[PathBuf]) -> Result<Option<Found>> {
     if name == "System Volume Information" && let Some(top) = a.parent() && is_ntfs_top(top)? { return found(Tier::Locked, "Windows restore points"); }
 
     // Backup tools that keep plain folders.
-    if above(1) == "snapshots" && above(2).starts_with("timeshift") && is_file(&a.join("info.json"))? { return found(Tier::Guarded, "a Timeshift backup"); }
+    // By what's in it too: the drive or folder it's on can be mounted anywhere.
+    // shortcut: with only its `localhost` folder mounted somewhere, nothing there tells.
+    if is_file(&a.join("info.json"))? && ((above(1) == "snapshots" && above(2).starts_with("timeshift")) || is_dir(&a.join("localhost"))?) { return found(Tier::Guarded, "a Timeshift backup"); }
     if is_file(&a.join("fileinfo.bz2"))? && is_dir(&a.join("backup"))? { return found(Tier::Guarded, "a Back In Time snapshot"); }
     if rsnapshot.iter().any(|r| r == a) || rotates(a)? { return found(Tier::Guarded, "rsnapshot backups"); }
 
@@ -212,9 +214,11 @@ fn btrfs_snapshot(path: &Path, fstab: &[PathBuf]) -> Result<Option<Found>> {
     let Some(fd) = chain.iter().find_map(|p| open(p).map_err(|e| if !absent(&e) { why = Some(e); }).ok()) else {
         return why.map_or(Ok(None), Err); // no error: a single file mounted by itself
     };
-    if !crate::scan::is_snapshot(&fd) { return Ok(None); }
+    let kind = if crate::scan::is_snapshot(&fd) { "snapshot" }
+        else if crate::scan::was_received(&fd) && read_only(&fd) { "backup" } // writable: it was restored, and is in use
+        else { return Ok(None) };
     let made = crate::scan::subvol_made(&fd).map_or_else(|| date_of(chain[0]), day);
-    Ok(Some(Found { tier: Tier::Locked, root: chain[0].to_path_buf(), what: format!("a btrfs snapshot from {made}") }))
+    Ok(Some(Found { tier: Tier::Locked, root: chain[0].to_path_buf(), what: format!("a btrfs {kind} from {made}") }))
 }
 
 fn read_only(fd: &rustix::fd::OwnedFd) -> bool {
@@ -444,6 +448,11 @@ fn recognizes_backup_layouts() {
     for d in ["other/daily.0/localhost", "other/daily.1", "one/daily.0"] { mk(d); }
     assert_eq!(tier("other/daily.1/etc"), Some((Guarded, "rsnapshot backups".into())));
     assert_eq!(tier("one/daily.0/etc"), None);
+    // Timeshift's folder mounted somewhere else, or just one of its snapshots.
+    mk("mounted/2026-12-12_10-00-01/localhost/etc"); touch("mounted/2026-12-12_10-00-01/info.json", "{}");
+    assert_eq!(tier("mounted/2026-12-12_10-00-01/localhost/etc"), Some((Guarded, "a Timeshift backup".into())));
+    mk("project/src"); touch("project/info.json", "{}");
+    assert_eq!(tier("project/src"), None);
     // Windows leaves this on USB sticks; only a Windows drive has restore points in it.
     mk("stick/System Volume Information");
     assert_eq!(tier("stick/System Volume Information/x"), None);

@@ -7,6 +7,7 @@ if [ "${1:-}" = inside ]; then
     [ -d /bloatmap-throwaway ] || { echo "\"inside\" is only for the throwaway container that this script starts: run it without arguments" >&2; exit 1; }
     command -v runuser >/dev/null || dnf -y -q install util-linux >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice; id mallory >/dev/null 2>&1 || useradd -u 1001 mallory
+    id corp >/dev/null 2>&1 || useradd -m -u 70000 corp; mkdir -p /usr/lib/x86_64-linux-gnu
     mkdir -p /data /mnt/small /mnt/shared
     # fs-matrix.sh sets NO_SYMLINKS on FAT, exFAT and SMB: they can't hold symlinks or a setuid bit,
     # so those traps aren't laid there and the attacks built only on them are skipped.
@@ -67,7 +68,7 @@ if [ "${1:-}" = inside ]; then
              copy_a_folder_into_itself_through_a_symlink copy_a_folder_into_itself_through_a_second_mount rename_with_sneaky_names normal_trash_and_restore_still_work \
              copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink \
              {delete,rename,move,copy,move_to_another_drive,trash}_while_a_parent_is_swapped \
-             backups_are_never_changed password_operations_keep_every_check batches_stop_at_a_backup; do run root $t; done
+             backups_are_never_changed password_operations_keep_every_check batches_stop_at_a_backup undo_after_the_drive_is_gone; do run root $t; done
     run alice trash_into_a_trash_folder_another_user_made
     echo "$fails broken"
     exit $((fails > 0))

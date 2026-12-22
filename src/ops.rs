@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 pub struct Change { pub removed: Vec<PathBuf>, pub added: Vec<PathBuf> }
 
 #[derive(Debug)]
-pub enum Undo { Restore { item: PathBuf, info: PathBuf, seen: Option<Seen> }, MoveBack { now: PathBuf, was: PathBuf, seen: Option<Seen> }, Batch(Vec<Undo>) }
+pub enum Undo { Restore { item: PathBuf, info: PathBuf, seen: Option<Seen> }, /// `on`: where the drive that `was` is on was mounted.
+    MoveBack { now: PathBuf, was: PathBuf, on: Option<PathBuf>, seen: Option<Seen> }, Batch(Vec<Undo>) }
 
 /// How an item looked right after the operation: undo is about that one, not about whatever has its name by then.
 /// For a folder that's whether something was added to or taken from its top level. No inode or device number
@@ -33,7 +34,7 @@ impl Seen {
 
 impl Undo {
     pub fn restore(item: PathBuf, info: PathBuf) -> Undo { Undo::Restore { seen: Seen::of(&item).ok(), item, info } }
-    pub fn back(now: PathBuf, was: PathBuf) -> Undo { Undo::MoveBack { seen: Seen::of(&now).ok(), now, was } }
+    pub fn back(now: PathBuf, was: PathBuf) -> Undo { Undo::MoveBack { seen: Seen::of(&now).ok(), on: mount_of(&crate::backups::real_path(&was)), now, was } }
     pub fn paths(&self) -> Vec<PathBuf> {
         match self {
             Undo::Restore { item, info, .. } => std::iter::once(item.clone()).chain(trash::original(info).ok()).collect(),
@@ -196,7 +197,9 @@ const SYSTEM: [&str; 41] = ["/bin", "/boot", "/dev", "/efi", "/etc", "/home", "/
 
 /// Why `p` (its real path) stays where it is, whoever asks: it's one of those, a home folder, or it holds one.
 fn vital(p: &Path, homes: &[PathBuf]) -> Option<&'static str> {
-    if SYSTEM.iter().any(|s| Path::new(s).starts_with(p)) { return Some("is part of the system"); }
+    // Debian and Ubuntu keep nearly every library in /usr/lib/x86_64-linux-gnu, or the like.
+    let libraries = matches!(p.parent().and_then(Path::to_str), Some("/lib" | "/usr/lib")) && p.file_name().is_some_and(|n| n.to_string_lossy().contains("-linux-gnu"));
+    if libraries || SYSTEM.iter().any(|s| Path::new(s).starts_with(p)) { return Some("is part of the system"); }
     homes.iter().any(|h| h.starts_with(p)).then_some("is someone's home folder, or has one in it")
 }
 
@@ -204,19 +207,45 @@ fn vital(p: &Path, homes: &[PathBuf]) -> Option<&'static str> {
 fn not_vital(p: &Path) -> Result<()> {
     static HOMES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     let p = real(p);
-    match vital(&p, HOMES.get_or_init(crate::collections::homes)) {
+    match vital(&p, HOMES.get_or_init(crate::collections::homes)).or_else(|| account_home(&p).then_some("is someone's home folder, or has one in it")) {
         Some(why) => Err(fail(format!("{} {why}. bloatmap never moves, renames or deletes it, not even as root. You can still change what's inside", p.display()))),
         None => Ok(()),
     }
 }
 
+/// Whether `p` or a folder right in it (/home/COMPANY/ann) is the home folder of the account that owns it. Company
+/// logins aren't in /etc/passwd, so the system is asked.
+fn account_home(p: &Path) -> bool {
+    let is = |d: &Path| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && m.uid() >= 1000 && home_of(m.uid()).is_some_and(|h| h == d));
+    is(p) || std::fs::read_dir(p).is_ok_and(|l| l.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && is(&e.path())))
+}
+
+/// The home folder of account `uid`, with links resolved. Asked once: it can be a question to a server.
+fn home_of(uid: u32) -> Option<PathBuf> {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeMap<u32, Option<PathBuf>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    KNOWN.lock().unwrap().entry(uid).or_insert_with(|| {
+        let mut buf = vec![0; 1 << 16];
+        let mut found = std::ptr::null_mut();
+        // SAFETY: getpwuid_r only writes to these, and the text `found` points to is in `buf`, copied before that goes.
+        let home = unsafe {
+            let mut pw: libc::passwd = std::mem::zeroed();
+            libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found);
+            if found.is_null() || pw.pw_dir.is_null() { return None; }
+            std::ffi::CStr::from_ptr(pw.pw_dir).to_bytes().to_vec()
+        };
+        let home = PathBuf::from(OsString::from_vec(home));
+        Some(std::fs::canonicalize(&home).unwrap_or(home))
+    }).clone()
+}
+
 #[test]
 fn system_and_home_folders_stay() {
+    assert_eq!(home_of(0).as_deref(), std::fs::canonicalize("/root").ok().as_deref());
     let homes = ["/root", "/home/ann", "/var/home/bob", "/data/people/cy"].map(PathBuf::from);
-    for p in ["/usr", "/usr/bin", "/etc", "/etc/passwd", "/lib64", "/home", "/home/ann", "/var", "/var/home", "/var/home/bob", "/data", "/data/people", "/nix", "/boot", "/root"] {
+    for p in ["/usr", "/usr/bin", "/etc", "/etc/passwd", "/lib64", "/home", "/home/ann", "/var", "/var/home", "/var/home/bob", "/data", "/data/people", "/nix", "/boot", "/root", "/usr/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu"] {
         assert!(vital(Path::new(p), &homes).is_some(), "{p}");
     }
-    for p in ["/usr/share/doc", "/usr/bin/vim", "/opt/game", "/home/ann/x", "/home/old", "/var/cache/pacman", "/etc/passwd-", "/data/x", "/usrlocal", "/swapfile", "/root/x"] {
+    for p in ["/usr/share/doc", "/usr/bin/vim", "/opt/game", "/home/ann/x", "/home/old", "/var/cache/pacman", "/etc/passwd-", "/data/x", "/usrlocal", "/swapfile", "/root/x", "/usr/lib/x86_64-linux-gnu/x", "/data/x86_64-linux-gnu"] {
         assert!(vital(Path::new(p), &homes).is_none(), "{p}");
     }
     // The same for every way to do it. Only asked, not tried.
@@ -280,10 +309,26 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether `p` is locked with `chattr +i` or `+a`: then neither it nor what's right in it can be removed, not even by
+/// root. None if its drive doesn't have that.
+fn locked(p: &Path) -> std::io::Result<Option<bool>> {
+    use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags, CWD};
+    let s = statx(CWD, p, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT | AtFlags::STATX_DONT_SYNC, StatxFlags::TYPE)?;
+    let lock = StatxAttributes::IMMUTABLE | StatxAttributes::APPEND;
+    Ok(s.stx_attributes_mask.intersects(lock).then(|| s.stx_attributes.intersects(lock)))
+}
+
+fn not_locked(p: &Path) -> Result<()> {
+    if locked(&p.parent().unwrap_or(p).join("."))? == Some(true) { return Err(is_locked(real(p).parent().unwrap_or(p))); }
+    if locked(p)? == Some(true) { Err(is_locked(&real(p))) } else { Ok(()) }
+}
+fn is_locked(p: &Path) -> Fail { fail(format!("{} is locked (chattr +i or +a), so nothing was changed. “sudo chattr -i -a” on it unlocks it", p.display())) }
+
 /// `p`, and everything in it, may be moved or renamed.
 fn unprotected(p: &Path) -> Result<()> {
     not_vital(p)?;
     may_leave(p)?;
+    not_locked(p)?;
     not_backup(p)?;
     // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
     if let Some(m) = mounted_in(&real(p))? {
@@ -296,6 +341,11 @@ fn unprotected(p: &Path) -> Result<()> {
 fn mount_points() -> Result<Vec<PathBuf>> {
     let text = std::fs::read("/proc/self/mountinfo").map_err(|e| fail(format!("can't tell what's mounted where, so nothing is changed ({e})")))?;
     Ok(text.split(|&b| b == b'\n').filter_map(|l| l.split(|&b| b == b' ').nth(4)).map(unescape_mount).collect())
+}
+
+/// Where the drive that `real` (a real path) is on is mounted.
+fn mount_of(real: &Path) -> Option<PathBuf> {
+    mount_points().ok()?.into_iter().filter(|m| real.starts_with(m)).max_by_key(|m| m.components().count())
 }
 
 /// Something mounted below `real` (a real path), if there is.
@@ -525,7 +575,7 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// Whether your permissions let you remove `top` and everything in it, asked before the first of it goes.
+/// Whether you can remove `top` and everything in it, asked before the first of it goes.
 fn removable(top: &Path) -> Result<()> {
     use rustix::fs::{accessat, Access, AtFlags, CWD};
     use rustix::io::Errno;
@@ -540,14 +590,19 @@ fn removable(top: &Path) -> Result<()> {
     // In a sticky folder like /tmp, only the owner of a file (or of the folder) may remove it.
     let sticky = |d: &Path| -> std::io::Result<bool> { let m = std::fs::metadata(d)?; Ok(m.mode() & 0o1000 != 0 && m.uid() != me.as_raw()) };
     let parent = top.parent().unwrap_or(Path::new("/"));
+    not_locked(top)?; // first: root can't do it either
     may_empty(parent)?;
-    if me.is_root() { return Ok(()); }
-    if sticky(parent)? && std::fs::symlink_metadata(top)?.uid() != me.as_raw() { return Err(no(top)); }
+    let lockable = locked(top)?.is_some();
+    if me.is_root() && !lockable { return Ok(()); }
+    if !me.is_root() && sticky(parent)? && std::fs::symlink_metadata(top)?.uid() != me.as_raw() { return Err(no(top)); }
     let mut stack = if std::fs::symlink_metadata(top)?.is_dir() { vec![top.to_path_buf()] } else { vec![] };
     while let Some(d) = stack.pop() {
-        let sticky = sticky(&d)?;
-        for (i, e) in std::fs::read_dir(&d)?.enumerate() {
+        let gone = |e: &Error| e.kind() == ErrorKind::NotFound; // since we listed it: fine
+        let entries = match std::fs::read_dir(&d) { Err(e) if gone(&e) => continue, r => r? };
+        let sticky = !me.is_root() && sticky(&d)?;
+        for (i, e) in entries.enumerate() {
             let e = e?;
+            if lockable { match locked(&e.path()) { Ok(Some(true)) => return Err(is_locked(&real(&e.path()))), Err(e) if gone(&e) => continue, r => { r?; } } }
             if i == 0 { may_empty(&d)?; } // an empty folder needs no permission of its own
             if sticky && e.metadata()?.uid() != me.as_raw() { return Err(no(&e.path())); }
             if e.file_type()?.is_dir() { stack.push(e.path()); }
@@ -933,8 +988,11 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
             let dest = trash::restore(item, info)?;
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
-        Undo::MoveBack { now, was, .. } => (|| {
+        Undo::MoveBack { now, was, on, .. } => (|| {
             may_leave(now)?; // before making folders
+            if let Some(m) = on && !mount_points()?.contains(m) {
+                return Err(fail(format!("the drive it was on isn't mounted at {} any more, so it stays where it is", m.display())));
+            }
             if was.parent().is_some_and(|d| is_there(d).is_ok_and(|x| !x)) { not_backup(was)?; make_parents(was)?; }
             pinned([now, was], |[now, was]| {
                 unprotected(now)?;
