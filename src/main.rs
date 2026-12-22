@@ -38,6 +38,17 @@ pub fn raise_open_files() -> rustix::process::Rlimit {
     was
 }
 
+/// Your home folder with links on the way resolved (`/home` -> `/var/home`), so that paths in it are the ones a
+/// scan finds. None without a usable $HOME.
+pub fn home() -> Option<&'static std::path::Path> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let h = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())?;
+        let p = h.clone();
+        Some(app::within(move || std::fs::canonicalize(p)).and_then(Result::ok).unwrap_or(h))
+    }).as_deref()
+}
+
 fn main() -> eframe::Result {
     let _ = actions::OPEN_FILES.set(raise_open_files());
     let _ = rayon::ThreadPoolBuilder::new().stack_size(DEEP_STACK).build_global(); // they scan sibling folders in parallel
@@ -63,7 +74,7 @@ fn main() -> eframe::Result {
         let p = p.clone();
         last.reopen_last && app::within(move || p.is_dir()) != Some(false) // not answering: open the window, where the scan can be cancelled
     });
-    let root = arg.or(last).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
+    let root = arg.or(last).or_else(|| home().map(PathBuf::from)).unwrap_or_else(|| "/".into());
     // Headless timing: `bloatmap --bench PATH` scans and prints, no window.
     if root.as_os_str() == "--bench" {
         let path = std::env::args_os().nth(2).map(PathBuf::from).expect("--bench PATH");

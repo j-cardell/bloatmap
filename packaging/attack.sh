@@ -57,7 +57,7 @@ if [ "${1:-}" = inside ]; then
             echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
         { echo "$out" | grep -E "panicked|assertion|left:|right:"; echo "$out" | grep -E "op result|copy:|owners|offered|moved to|swaps:|copies:|merge with" | head -4; } | sed "s/^ */        /" | grep -v "^$" || true
     }
-    for t in delete_folder_with_a_drive_mounted_inside delete_bind_mount_on_the_same_drive trash_bind_mount_on_the_same_drive \
+    for t in delete_folder_with_a_drive_mounted_inside a_folder_with_a_drive_mounted_inside_stays_put delete_bind_mount_on_the_same_drive trash_bind_mount_on_the_same_drive \
              delete_a_mount_point_directly move_folder_with_a_drive_mounted_inside_to_another_drive move_to_a_drive_that_fills_up \
              root_copy_of_a_users_setuid_program root_move_to_another_drive_keeps_the_owner root_trash_through_a_symlinked_trash_folder \
              restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \

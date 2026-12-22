@@ -269,7 +269,7 @@ fn color(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8,
 /// Home, the desktop's standard folders (from user-dirs.dirs, so any language), the whole system,
 /// and mounted drives.
 fn places() -> Vec<(String, PathBuf)> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let home = crate::home().unwrap_or(Path::new("/")).to_path_buf();
     let mut out = vec![("Home".to_string(), home.clone())];
     let conf = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
     for line in std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default().lines() {
@@ -400,15 +400,15 @@ fn folder_rows_with_more_than_200_items() {
 
 /// `p` with the home folder shown as "~".
 fn tilde(p: &Path) -> String {
-    match std::env::var_os("HOME").map(PathBuf::from) {
-        Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap().display()).trim_end_matches('/').to_string(),
+    match crate::home() {
+        Some(h) if p.starts_with(h) => format!("~/{}", p.strip_prefix(h).unwrap().display()).trim_end_matches('/').to_string(),
         _ => p.display().to_string(),
     }
 }
 
 fn untilde(s: &str) -> PathBuf {
-    let p = match (s.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(h)) => PathBuf::from(h).join(rest.trim_start_matches('/')),
+    let p = match (s.strip_prefix('~'), crate::home()) {
+        (Some(rest), Some(h)) => h.join(rest.trim_start_matches('/')),
         _ => PathBuf::from(s),
     };
     std::path::absolute(&p).unwrap_or(p) // as root, a relative path would start from another folder
@@ -849,7 +849,7 @@ impl App {
         let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || {
             let r = f().map(|(c, u, warn)| {
                 // Scan what appeared inside the scanned folder now, off the UI thread.
-                let added = c.added.into_iter().filter(|p| p.starts_with(&root) && *p != root)
+                let added = c.added.into_iter().map(|p| backups::real_path(&p)).filter(|p| p.starts_with(&root) && *p != root)
                     .filter_map(|p| scan::scan_item(&p).ok().map(|t| (p, t))).collect();
                 (c.removed, added, u, warn)
             });
@@ -919,10 +919,15 @@ impl App {
         else if e.partial { let to = op.involved.last().unwrap().clone(); self.refresh_after_move(&op.involved[0], &to); }
     }
 
-    fn trash_paths(&mut self, paths: Vec<PathBuf>) {
+    /// Which trash "the trash" is: a root window has root's, not yours.
+    fn the_trash(&self) -> &'static str { if self.is_root { "root's trash" } else { "the trash" } }
+    fn to_trash(&self) -> &'static str { if self.is_root { "Move to root's trash" } else { "Move to trash" } }
+
+    fn trash_paths(&mut self, mut paths: Vec<PathBuf>) {
+        paths.retain(|p| crate::trash::item(p).is_none()); // already there: again would lose where it came from
         if self.busy() || paths.is_empty() { return; }
         // Not retried as root: root's trash is no use to you, and yours can't hold root's files.
-        self.run_batch((format!("Moved {} to the trash", what(&paths)), "Couldn't trash"), paths, None, ops::may_change,
+        self.run_batch((format!("Moved {} to {}", what(&paths), self.the_trash()), "Couldn't trash"), paths, None, ops::may_change,
             |p| ops::trash(p).map(|(c, u)| (c, Some(u))).map_err(|e| if e.denied {
                 let why = if e.msg.starts_with("Permission denied") { "you don't have permission to move it, so it can't go to your trash" } else { &e.msg };
                 ops::Fail { msg: format!("{why}. Delete permanently asks for your password instead"), ..e }
@@ -1000,7 +1005,7 @@ impl App {
         ui.label(egui::RichText::new(format!("{} selected  ·  {}", items.len(), human(size))).strong());
         if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(items, true); ui.close(); }
-        if ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_items(items, false); ui.close(); }
+        if ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text("Del")).clicked() { self.trash_items(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del")).clicked() {
             self.ask_delete(items); ui.close();
         }
@@ -1106,14 +1111,14 @@ impl App {
                     });
                 }
                 Ask::Trash { paths } => {
-                    ui.heading(format!("Move {} to the trash?", what(paths)));
+                    ui.heading(format!("Move {} to {}?", what(paths), self.the_trash()));
                     ui.add_space(6.0);
                     name_list(ui, paths);
                     if paths.len() == 1 { ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak()); }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.button("Move to trash").clicked() || enter { go = true; }
+                        if ui.button(self.to_trash()).clicked() || enter { go = true; }
                     });
                 }
                 Ask::Rename { path, name } => {
@@ -1165,7 +1170,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.button("Move to trash instead").clicked() { to_trash = true; }
+                        if paths.iter().any(|p| crate::trash::item(p).is_none()) && ui.button(format!("{} instead", self.to_trash())).clicked() { to_trash = true; }
                         if ui.button(egui::RichText::new("Delete permanently").color(red)).clicked() { go = true; }
                     });
                 }
@@ -1589,7 +1594,7 @@ impl App {
             if sel.len() > 12 { names.push(format!("and {} more", sel.len() - 12)); }
             ui.strong(format!("{} selected  ·  {}", sel.len(), human(size))).on_hover_text(names.join("\n"));
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text("Move to the trash").clicked() { self.trash_items(&sel, false); }
+                if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text(self.to_trash()).clicked() { self.trash_items(&sel, false); }
                 ui.menu_button("More", |ui| self.selection_actions(ui, &sel));
                 if ui.button("Clear").clicked() { self.selected.clear(); }
             });
@@ -1716,7 +1721,7 @@ impl App {
             if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).clicked() { self.ask_rename(i); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(&[i], false); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(&[i], true); ui.close(); }
-            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i], false); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i], false); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
             let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
                 .on_disabled_hover_text("Wait for the current operation to finish.");
@@ -2313,8 +2318,8 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
 
 #[test]
 fn home_shows_as_tilde() {
-    let h = PathBuf::from(std::env::var_os("HOME").unwrap());
-    assert_eq!((tilde(&h), tilde(&h.join("a/b")), tilde(Path::new("/elsewhere/x"))), ("~".into(), "~/a/b".into(), "/elsewhere/x".into()));
+    let h = crate::home().unwrap();
+    assert_eq!((tilde(h), tilde(&h.join("a/b")), tilde(Path::new("/elsewhere/x"))), ("~".into(), "~/a/b".into(), "/elsewhere/x".into()));
     assert_eq!(untilde(&tilde(&h.join("a b"))), h.join("a b"));
 }
 
@@ -2331,10 +2336,9 @@ fn goto_suggests_matching_subfolders() {
     assert_eq!(complete(&format!("{base}Do")), None, "Documents, Downloads and docs-old share nothing more");
     assert_eq!(complete(&format!("{base}Dow")), Some(format!("{base}Downloads/")));
     assert_eq!(complete(&format!("{base}zz")), None);
-    let home = std::env::var("HOME").unwrap();
     assert_eq!(untilde("backup"), std::env::current_dir().unwrap().join("backup"));
-    assert_eq!(untilde("~/Downloads"), PathBuf::from(&home).join("Downloads"));
-    assert_eq!(tilde(&PathBuf::from(&home).join("a b")), "~/a b");
+    assert_eq!(untilde("~/Downloads"), crate::home().unwrap().join("Downloads"));
+    assert_eq!(tilde(&crate::home().unwrap().join("a b")), "~/a b");
     std::fs::remove_dir_all(&t).unwrap();
 }
 

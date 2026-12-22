@@ -5,7 +5,7 @@ use crate::trash;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -152,7 +152,35 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
 }
 
 /// `p`, and everything in it, may be moved or renamed.
-fn unprotected(p: &Path) -> Result<()> { not_backup(p)?; nothing_protected_inside(p, false) }
+fn unprotected(p: &Path) -> Result<()> {
+    not_backup(p)?;
+    // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
+    let p_real = real(p);
+    if let Some(m) = mount_points().into_iter().find(|m| m.starts_with(&p_real) && *m != p_real) {
+        return Err(fail(format!("{} in it is another drive or mount, and that would go along. Unmount it first", m.display())));
+    }
+    nothing_protected_inside(p, false)
+}
+
+/// Everything mounted right now.
+fn mount_points() -> Vec<PathBuf> {
+    let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    text.split(|&b| b == b'\n').filter_map(|l| l.split(|&b| b == b' ').nth(4)).map(unescape_mount).collect()
+}
+
+/// A path as the kernel writes it in its lists: space, tab, newline and backslash as `\040` and so on.
+fn unescape_mount(s: &[u8]) -> PathBuf {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let code = s.get(i + 1..i + 4).filter(|d| s[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match code {
+            Some(d) => { out.push(d.iter().fold(0u8, |n, c| n.wrapping_mul(8).wrapping_add(c - b'0'))); i += 4; }
+            None => { out.push(s[i]); i += 1; }
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
 
 /// The same question about a path from the window, before the first of several items is changed.
 pub(crate) fn may_change(path: &Path) -> Result<()> { pinned([path], |[p]| unprotected(p)) }
@@ -164,6 +192,8 @@ fn real(p: &Path) -> PathBuf {
         _ => p.to_path_buf(),
     }
 }
+
+fn disp_name(p: &Path) -> String { p.file_name().unwrap_or_default().to_string_lossy().into_owned() }
 
 fn name_of(path: &Path) -> Result<OsString> { Ok(path.file_name().ok_or_else(|| fail("no file name"))?.to_os_string()) }
 
@@ -246,7 +276,7 @@ const EXT4: i64 = 0xEF53; // ext2/3/4 share it
 /// FAT (most USB sticks) can't hold a file of 4 GiB or more, FAT, exFAT and most SMB shares can't hold
 /// symlinks, and a copy needs that much free space, unless the drive can share it with the original.
 /// Hardlinked files are counted once per name, because the copy makes each one a separate file.
-fn fits_on(path: &Path, dir: &Path, moving: bool) -> Result<()> {
+pub(crate) fn fits_on(path: &Path, dir: &Path, moving: bool) -> Result<()> {
     #[derive(Default)]
     struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64, special: Option<PathBuf> }
     fn walk(p: &Path, w: &mut Walk) {
@@ -323,7 +353,7 @@ fn no_symlinks(e: &Error) -> bool { matches!(e.raw_os_error(), Some(libc::EPERM 
 /// Move `from` to the full path `to`. Same filesystem: one atomic rename. Another filesystem: copy
 /// everything, then remove what was copied from the original; if the copy fails, the partial copy is
 /// removed and the original is untouched.
-fn move_path(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_path(from: &Path, to: &Path) -> Result<()> {
     guard(from)?;
     if real(to).starts_with(real(from)) { return Err(fail("can't move a folder into itself")); }
     // Once SMB has been asked about the new name, it holds on to it and no longer takes the rename: don't ask.
@@ -663,6 +693,18 @@ pub fn undo(u: Undo) -> Result<Change> {
 /// Undo newest first, stopping at the first failure. Returns what was undone, why it stopped, and what is
 /// still left to undo: the failed step too, unless it changed something itself (then it can't be retried).
 pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
+    // What was purged from the trash or removed since can't come back: that step is over, or it would block
+    // every undo before it for good.
+    let gone = |u: &Undo| match u {
+        Undo::Restore { item: p, .. } | Undo::MoveBack { now: p, .. } => is_there(p).is_ok_and(|x| !x).then(|| disp_name(p)),
+        Undo::Batch(_) => None,
+    };
+    let no_longer = |names: &[String]| {
+        let shown: Vec<_> = names.iter().take(3).map(|n| format!("“{n}”")).collect();
+        let more = match names.len() - shown.len() { 0 => String::new(), n => format!(" and {n} more") };
+        fail(format!("{}{more} {} there any more, so {} can't be brought back", shown.join(", "), if names.len() == 1 { "isn't" } else { "aren't" }, if names.len() == 1 { "it" } else { "they" }))
+    };
+    if let Some(n) = gone(&u) { return (Change::default(), Some(no_longer(&[n])), None); }
     let r: Result<Change> = match &u {
         Undo::Restore { item, info } => (|| {
             let dest = trash::restore(item, info)?;
@@ -680,14 +722,15 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
         })(),
         Undo::Batch(_) => {
             let Undo::Batch(mut us) = u else { unreachable!() };
-            let mut all = Change::default();
+            let (mut all, mut lost) = (Change::default(), vec![]);
             while let Some(u) = us.pop() {
+                if let Some(n) = gone(&u) { lost.push(n); continue; }
                 let (c, e, left) = undo_some(u);
                 all.removed.extend(c.removed);
                 all.added.extend(c.added);
                 if e.is_some() { us.extend(left); return (all, e, (!us.is_empty()).then_some(Undo::Batch(us))); }
             }
-            return (all, None, None);
+            return (all, (!lost.is_empty()).then(|| no_longer(&lost)), None);
         }
     };
     match r {
@@ -696,9 +739,35 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
     }
 }
 
+/// Open `files` and `info` of the trash `dir`, made if they aren't there. Someone else could have made it first
+/// on a shared drive, or put a link in its place: each folder is opened without following links and checked,
+/// and what's in it is only made and opened through that, so nothing is ever made where a link leads.
+fn open_trash(dir: &Path, uid: u32, home: bool) -> Result<(OwnedFd, OwnedFd)> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use rustix::io::Errno;
+    let unusable = |e: Error| if home { e.into() } else { fail(format!("this drive has no trash you can use ({e}); delete permanently instead")) };
+    let part = |at: &OwnedFd, name: &OsStr, shown: &Path| -> Result<OwnedFd> {
+        let not_ours = || fail(format!("{} isn't a trash folder that only you control; delete permanently instead", shown.display()));
+        match mkdirat(at, name, Mode::RWXU) { Ok(()) | Err(Errno::EXIST) => {} Err(e) => return Err(unusable(e.into())) }
+        let fd = openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| if matches!(e, Errno::NOTDIR | Errno::LOOP) { not_ours() } else { unusable(e.into()) })?;
+        let it = proc_path(&fd).join(".");
+        let open_to_others = || -> std::io::Result<bool> { Ok(std::fs::metadata(&it)?.mode() & 0o022 != 0) };
+        if std::fs::metadata(&it)?.uid() != uid && has_owners(&it) { return Err(not_ours()); }
+        // Yours, only made too open (a umask of 002, or an older version of bloatmap): that can be put right.
+        if open_to_others()? { let _ = std::fs::set_permissions(&it, std::os::unix::fs::PermissionsExt::from_mode(0o700)); }
+        if open_to_others()? { return Err(fail(format!("this drive lets everyone change everything, also a trash at {}; delete permanently instead", shown.display()))); }
+        Ok(fd)
+    };
+    let above = dir.parent().unwrap_or(Path::new("/"));
+    if home { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(above)?; }
+    let fd = part(&open_dir(above)?, &name_of(dir)?, dir)?;
+    Ok((part(&fd, "files".as_ref(), &dir.join("files"))?, part(&fd, "info".as_ref(), &dir.join("info"))?))
+}
+
 /// Move to the desktop trash (freedesktop.org spec), the same one file managers use.
 pub fn trash(path: &Path) -> Result<(Change, Undo)> {
-    trash_with(path, &trash::home())
+    trash_with(path, trash::home())
 }
 
 fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
@@ -710,40 +779,37 @@ fn trash_with(path: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
 fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, Undo)> {
     unprotected(from)?;
     guard(from)?;
-    let dev = std::fs::symlink_metadata(from)?.dev();
     let uid = rustix::process::geteuid().as_raw();
-    // Home trash if it's on the same drive; otherwise the drive's own trash, which stores paths relative to the drive.
-    let near = home_trash.ancestors().find_map(|a| std::fs::metadata(a).ok()).map(|m| m.dev());
-    let (dir, top) = if near == Some(dev) {
-        std::fs::create_dir_all(home_trash)?;
+    let path_real = real(from);
+    if trash::item_in(&path_real, home_trash).is_some() { return Err(fail("it's already in the trash")); }
+    // Home trash if it's on the same mount (a rename can't cross from one to another, even of the same drive);
+    // otherwise the drive's own trash, which stores paths relative to the drive.
+    let at = where_(from)?;
+    let same = |d: &Path| where_(&d.join(".")).is_ok_and(|w| w == at);
+    let near = home_trash.ancestors().find(|a| std::fs::metadata(a).is_ok());
+    let (dir, top) = if near.is_some_and(same) {
         (home_trash.to_path_buf(), None)
     } else {
-        let mut top = path.parent().unwrap_or(path);
-        while let Some(p) = top.parent() && std::fs::metadata(p).is_ok_and(|m| m.dev() == dev) { top = p; }
+        let mut top = path_real.parent().unwrap_or(&path_real);
+        while let Some(p) = top.parent() && same(p) { top = p; }
         let shared = top.join(".Trash");
         let ok_shared = std::fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0); // must be sticky
         let dir = if ok_shared { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
-            .map_err(|e| fail(format!("this drive has no trash you can use ({e}); delete permanently instead")))?;
         (dir, Some(top.to_path_buf()))
     };
-    for d in ["files", "info"] { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join(d))?; }
-    // Someone else could have made the folder first (or a symlink in its place) on a shared drive.
-    let (files, infos) = (open_dir(&dir.join("files"))?, open_dir(&dir.join("info"))?);
-    for d in [dir.clone(), dir.join("files"), dir.join("info"), proc_path(&files).join("."), proc_path(&infos).join(".")] {
-        let m = std::fs::symlink_metadata(&d)?;
-        if !m.is_dir() || (m.uid() != uid && has_owners(&d)) || m.mode() & 0o022 != 0 {
-            return Err(fail(format!("{} isn't a trash folder that only you control; delete permanently instead", d.display())));
-        }
-    }
-    let rel = match &top { Some(t) => path.strip_prefix(t).unwrap_or(path), None => path };
+    if dir.starts_with(&path_real) { return Err(fail("the trash itself is in there, so it can't go into it")); }
+    if path_real.starts_with(&dir) { return Err(fail("it's already in the trash")); }
+    let (files, infos) = open_trash(&dir, uid, top.is_none())?;
+    let rel = match &top { Some(t) => path_real.strip_prefix(t).unwrap_or(&path_real), None => &path_real };
     let encoded = &crate::actions::file_uri(rel)["file://".len()..];
     let content = format!("[Trash Info]\nPath={encoded}\nDeletionDate={}\n", local_time());
     let name = name_of(path)?;
     // Reserve a name by creating its .trashinfo exclusively (as the spec says), then move the item in.
     for k in 1..10_000 {
-        let mut n = name.clone();
-        if k > 1 { n.push(format!(".{k}")); }
+        let more = if k > 1 { format!(".{k}") } else { String::new() };
+        // Room for ".trashinfo": names can be 255 bytes. Restoring uses the full name in there.
+        let mut n = shortened(&name, 255 - ".trashinfo".len() - more.len());
+        n.push(more);
         let mut info_name = n.clone();
         info_name.push(".trashinfo");
         let (info, info_at) = (dir.join("info").join(&info_name), proc_path(&infos).join(&info_name));
@@ -764,6 +830,14 @@ fn trash_pinned(path: &Path, from: &Path, home_trash: &Path) -> Result<(Change, 
         }
     }
     Err(fail("too many items with this name in the trash"))
+}
+
+/// The first `max` bytes of a name, not cutting a letter in half.
+fn shortened(name: &OsStr, max: usize) -> OsString {
+    let b = name.as_bytes();
+    let mut end = b.len().min(max);
+    while end < b.len() && end > 0 && b[end] & 0xC0 == 0x80 { end -= 1; }
+    OsStr::from_bytes(&b[..end]).to_os_string()
 }
 
 pub(crate) fn local_time() -> String { // 2026-12-21T16:05:09
@@ -1014,6 +1088,94 @@ fn a_folder_with_a_backup_in_it_stays() {
         std::fs::set_permissions(t.join("closed/in"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn the_trash_takes_what_it_can_and_says_why_not() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let t = crate::test_dir("trash-odd");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("share")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    let bin = t.join("share/Trash");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+    let put = |n: &OsStr| { let p = t.join(n); std::fs::write(&p, "x").unwrap(); p };
+    // Made as open as a umask of 002 leaves it, by hand or by an older version: put right, not refused.
+    if has_owners(&t) {
+        for d in ["share/Trash", "share/Trash/files", "share/Trash/info"] {
+            std::fs::create_dir(t.join(d)).unwrap();
+            std::fs::set_permissions(t.join(d), std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let (_, u) = trash_with(&put("a".as_ref()), &bin).map_err(|e| e.msg).unwrap();
+        for d in [&bin, &bin.join("files"), &bin.join("info")] { assert_eq!(mode(d) & 0o022, 0, "{}", d.display()); }
+        undo(u).unwrap();
+        // New: private from the start.
+        std::fs::remove_dir_all(&bin).unwrap();
+        trash_with(&put("a".as_ref()), &bin).unwrap();
+        assert_eq!((mode(&bin), mode(&bin.join("info"))), (0o700, 0o700));
+    }
+    // Longer than ".trashinfo" leaves room for, twice, also with letters of several bytes.
+    for long in ["n".repeat(251), "ü".repeat(127)] {
+        let mut undos = vec![];
+        for _ in 0..2 { undos.push(trash_with(&put(long.as_ref()), &bin).map_err(|e| e.msg).unwrap().1); }
+        assert!(undo(undos.pop().unwrap()).unwrap().added[0].ends_with(&long), "back under its full name");
+    }
+    // A name that isn't UTF-8 is found again.
+    let odd = OsStr::from_bytes(b"caf\xe9");
+    if std::fs::write(t.join(odd), "x").is_ok() {
+        let (c, _) = trash_with(&t.join(odd), &bin).unwrap();
+        assert!(trash::item_in(&c.added[0], &bin).is_some());
+    }
+    // Already in there, or the trash is in it.
+    let (c, _) = trash_with(&put("b".as_ref()), &bin).unwrap();
+    for p in [c.added[0].clone(), bin.join("files"), bin.join("info")] {
+        let e = trash_with(&p, &bin).unwrap_err().msg;
+        assert!(e.contains("already in the trash"), "{}: {e}", p.display());
+    }
+    for p in [t.join("share"), bin.clone()] {
+        let e = trash_with(&p, &bin).unwrap_err().msg;
+        assert!(e.contains("the trash itself is in there"), "{}: {e}", p.display());
+    }
+    // A link where the trash or a part of it should be: nothing is made behind it.
+    std::fs::create_dir(t.join("elsewhere")).unwrap();
+    std::fs::create_dir(t.join("bin3")).unwrap();
+    if symlink("elsewhere", t.join("bin2")).is_ok() && symlink("../elsewhere", t.join("bin3/files")).is_ok() {
+        let f = put("c".as_ref());
+        for b in ["bin2", "bin3"] { assert!(trash_with(&f, &t.join(b)).unwrap_err().msg.contains("only you control"), "{b}"); }
+        assert!(f.is_file() && std::fs::read_dir(t.join("elsewhere")).unwrap().next().is_none(), "made something behind the link");
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn undo_goes_on_without_what_is_gone() {
+    let t = crate::test_dir("undo-gone");
+    let _ = std::fs::remove_dir_all(&t);
+    let (home_trash, work) = (t.join("Trash"), t.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let mut us = vec![];
+    for n in ["a", "b", "c", "d"] { std::fs::write(work.join(n), n).unwrap(); us.push(trash_with(&work.join(n), &home_trash).unwrap().1); }
+    // "b" and "d" were purged from the trash meanwhile.
+    for n in ["b", "d"] { std::fs::remove_file(home_trash.join("files").join(n)).unwrap(); }
+    let (c, e, left) = undo_some(Undo::Batch(us));
+    assert_eq!(c.added, [work.join("c"), work.join("a")]);
+    let e = e.unwrap();
+    assert!(e.msg.contains("“d”, “b” aren't there any more") && !e.denied, "{}", e.msg);
+    assert!(left.is_none(), "nothing to try again");
+    // A single one, and a rename whose file was removed.
+    let (_, u) = trash_with(&work.join("a"), &home_trash).unwrap();
+    std::fs::remove_file(home_trash.join("files/a")).unwrap();
+    assert!(matches!(undo_some(u), (_, Some(e), None) if e.msg.contains("isn't there any more")));
+    let (_, u) = rename(&work.join("c"), "c2").unwrap();
+    std::fs::remove_file(work.join("c2")).unwrap();
+    assert!(matches!(undo_some(u), (_, Some(_), None)));
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn mount_points_are_read_like_the_kernel_writes_them() {
+    assert_eq!(unescape_mount(br"/mnt/My\040Disk\134x\0a"), Path::new(r"/mnt/My Disk\x\0a"));
+    assert!(mount_points().iter().any(|m| m == Path::new("/proc")));
 }
 
 #[test]

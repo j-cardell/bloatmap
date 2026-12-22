@@ -68,7 +68,7 @@ pub fn classify(path: &Path) -> Option<Found> { Rules::read().classify(path) }
 
 /// `path` with the symlinks above it resolved. If it's a symlink itself, it stays one: changing or deleting it
 /// does nothing to what it leads to. Folders that don't exist yet are added as they are.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) };
     for a in dir.ancestors() {
         if let Ok(real) = std::fs::canonicalize(a) { return real.join(dir.strip_prefix(a).expect("an ancestor")).join(name); }

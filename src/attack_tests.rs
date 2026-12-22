@@ -32,6 +32,18 @@ fn delete_folder_with_a_drive_mounted_inside() {
     assert_eq!(read("/data/victim/mnt/precious"), "precious", "deleted files on the drive mounted inside");
 }
 
+/// The kernel allows renaming a folder with a drive mounted in it. In the trash, emptying it would empty the drive.
+#[test] #[ignore]
+fn a_folder_with_a_drive_mounted_inside_stays_put() {
+    throwaway_only();
+    let p = Path::new("/data/victim");
+    for (how, r) in [("trash", trash(p).map(|_| ())), ("rename", rename(p, "x").map(|_| ())), ("move", move_into(p, Path::new("/data/rootdest")).map(|_| ()))] {
+        show(&r);
+        assert!(r.is_err_and(|e| e.msg.contains("/data/victim/mnt") && !e.partial), "{how}");
+        assert_eq!(read("/data/victim/mnt/precious"), "precious", "{how}");
+    }
+}
+
 #[test] #[ignore]
 fn delete_bind_mount_on_the_same_drive() {
     throwaway_only();
@@ -110,6 +122,13 @@ fn root_trash_through_a_symlinked_trash_folder() {
     // run as root; mallory made /mnt/shared/.Trash-0 -> /etc
     let r = trash(Path::new("/mnt/shared/rootfile")); show(&r);
     assert!(!exists("/etc/files") && !exists("/etc/info"), "wrote into /etc through mallory's symlink");
+    // The same without the sticky bit, where the kernel doesn't stop anyone from following it.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions("/mnt/shared", std::fs::Permissions::from_mode(0o777)).unwrap();
+    let r = trash(Path::new("/mnt/shared/rootfile")); show(&r);
+    std::fs::set_permissions("/mnt/shared", std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(r.is_err() && exists("/mnt/shared/rootfile"));
+    assert!(!exists("/etc/files") && !exists("/etc/info"), "wrote into /etc through mallory's symlink");
 }
 
 #[test] #[ignore]
@@ -136,9 +155,16 @@ fn restore_from_a_drive_trash_with_dot_dot() {
 #[test] #[ignore]
 fn normal_trash_and_restore_still_work() {
     throwaway_only();
-    // Same drive as the home trash, and a drive with its own trash.
-    for p in ["/root/ordinary", "/mnt/small/ordinary"] {
-        let (_, u) = trash(Path::new(p)).map_err(|e| e.msg).unwrap();
+    // Same drive as the home trash, a drive with its own trash, and a second mount of a drive.
+    std::fs::write("/data/bindview/ordinary", "ordinary\n").unwrap();
+    for p in ["/root/ordinary", "/mnt/small/ordinary", "/data/bindview/ordinary"] {
+        let r = trash(Path::new(p)); show(&r);
+        if p.starts_with("/data/") && matches!(fs_type(Path::new("/data")), SMB2 | CIFS) {
+            // An SMB share shows every file as the user's it's mounted for: root has no trash there that only root controls.
+            assert!(r.is_err_and(|e| e.msg.contains("only you control")) && read(p) == "ordinary\n");
+            continue;
+        }
+        let (_, u) = r.map_err(|e| e.msg).unwrap();
         assert!(!exists(p));
         undo(u).map_err(|e| e.msg).unwrap();
         assert_eq!(read(p), "ordinary\n");
