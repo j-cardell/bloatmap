@@ -9,7 +9,7 @@
 //! - `Hint`: only the name suggests a backup. Nothing is locked; the card says so.
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Error, ErrorKind, Read, Result};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -34,37 +34,52 @@ pub struct Rules { rsnapshot: Vec<PathBuf>, fstab: Vec<PathBuf> }
 impl Rules {
     pub fn read() -> Rules { Rules { rsnapshot: rsnapshot_roots(Path::new("/etc/rsnapshot.conf"), 0), fstab: fstab_mounts() } }
 
-    /// The strongest finding for `path` or any folder above it.
-    fn classify(&self, path: &Path) -> Option<Found> {
+    /// The strongest finding for `path` or any folder above it. An error: there's no telling.
+    fn classify(&self, path: &Path) -> Result<Option<Found>> {
+        if let Some(Err(e)) = path.parent().map(std::fs::canonicalize) && !absent(&e) { return Err(unsure(path, e)); }
         let real = real_path(path);
         let mut best: Option<Found> = None;
-        for a in real.ancestors() {
-            if let Some(f) = check_one(a, &self.rsnapshot) && best.as_ref().is_none_or(|b| f.tier > b.tier) { best = Some(f); }
-            if best.as_ref().is_some_and(|b| b.tier == Tier::Locked) { return best; }
+        // A link itself is an ordinary file: what it leads to doesn't matter, and may not answer.
+        let link = std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_symlink());
+        for a in real.ancestors().skip(link as usize) {
+            if let Some(f) = check_one(a, &self.rsnapshot).map_err(|e| unsure(a, e))? && best.as_ref().is_none_or(|b| f.tier > b.tier) { best = Some(f); }
+            if best.as_ref().is_some_and(|b| b.tier == Tier::Locked) { return Ok(best); }
         }
-        btrfs_snapshot(&real, &self.fstab).or(best)
+        Ok(btrfs_snapshot(&real, &self.fstab).map_err(|e| unsure(&real, e))?.or(best))
     }
 
-    /// Why the folder `dir` (symlinks resolved) can't go along when a folder above it is changed: it's a backup.
+    /// Whether the folder `dir` (symlinks resolved) can go along when a folder above it is changed: not if it's a backup.
     /// `names`: what's in it. `subvol`: it's on another btrfs subvolume than its parent.
-    pub fn refusal_below(&self, dir: &Path, names: &[OsString], subvol: bool) -> Option<String> {
+    pub fn refusal_below(&self, dir: &Path, names: &[OsString], subvol: bool) -> Result<()> {
         const TELLS: [&str; 7] = ["README", "config", "kopia.repository.f", "info.json", "info.xml", "snapshot", "fileinfo.bz2"];
         // Most folders are ruled out by their names alone, without asking the drive again.
         let maybe = names.iter().any(|n| TELLS.iter().any(|t| n == t) || is_rotation(n))
             || dir.file_name().is_some_and(|n| n == "System Volume Information")
             || dir.parent().and_then(Path::file_name).is_some_and(|n| n == "snapshot")
             || self.rsnapshot.iter().any(|r| r == dir);
-        let f = maybe.then(|| check_one(dir, &self.rsnapshot)).flatten();
-        let f = f.filter(|f| f.tier != Tier::Hint).or_else(|| subvol.then(|| btrfs_snapshot(dir, &self.fstab)).flatten())?;
-        refusal(&f)?;
-        Some(match f.tier {
+        let mut f = if maybe { check_one(dir, &self.rsnapshot).map_err(|e| unsure(dir, e))?.filter(|f| f.tier != Tier::Hint) } else { None };
+        if f.is_none() && subvol { f = btrfs_snapshot(dir, &self.fstab).map_err(|e| unsure(dir, e))?; }
+        let Some(f) = f.filter(|f| refusal(f).is_some()) else { return Ok(()) };
+        Err(Error::other(match f.tier {
             Tier::Locked => format!("{} in it is {}. bloatmap never changes those", dir.display(), f.what),
             _ => format!("{} in it is {}, which bloatmap keeps read-only. Go there, right-click it and choose Unlock changes if you really mean to", dir.display(), f.what),
-        })
+        }))
     }
 }
 
-pub fn classify(path: &Path) -> Option<Found> { Rules::read().classify(path) }
+/// For showing. Before changing anything, ask `check`: that one also says no when there's no telling.
+pub fn classify(path: &Path) -> Option<Found> { Rules::read().classify(path).ok().flatten() }
+
+/// "It isn't there", as opposed to "can't look".
+fn absent(e: &Error) -> bool { matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) || e.raw_os_error() == Some(libc::ELOOP) }
+
+fn unsure(p: &Path, e: Error) -> Error { Error::new(e.kind(), format!("can't tell if {} is a backup, so it stays as it is ({e})", p.display())) }
+
+fn is(p: &Path, what: fn(&std::fs::Metadata) -> bool) -> Result<bool> {
+    match std::fs::metadata(p) { Ok(m) => Ok(what(&m)), Err(e) if absent(&e) => Ok(false), Err(e) => Err(e) }
+}
+fn is_file(p: &Path) -> Result<bool> { is(p, std::fs::Metadata::is_file) }
+fn is_dir(p: &Path) -> Result<bool> { is(p, std::fs::Metadata::is_dir) }
 
 /// `path` with the symlinks above it resolved. If it's a symlink itself, it stays one: changing or deleting it
 /// does nothing to what it leads to. Folders that don't exist yet are added as they are.
@@ -76,42 +91,56 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn check_one(a: &Path, rsnapshot: &[PathBuf]) -> Option<Found> {
+fn check_one(a: &Path, rsnapshot: &[PathBuf]) -> Result<Option<Found>> {
     let name = a.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let above = |n: usize| a.ancestors().nth(n).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let found = |tier, tool: &str| Some(Found { tier, root: a.to_path_buf(), what: format!("{tool} from {}", date_in(&name).unwrap_or_else(|| date_of(a))) });
+    let found = |tier, tool: &str| Ok(Some(Found { tier, root: a.to_path_buf(), what: format!("{tool} from {}", date_in(&name).unwrap_or_else(|| date_of(a))) }));
 
     // Confirmed snapshots and repositories.
     if above(1) == "snapshot" && above(2) == ".zfs" { return found(Tier::Locked, "a ZFS snapshot"); }
     // The numbered folder, not just the snapshot in it: without its info.xml Snapper loses track of it.
-    if above(1) == ".snapshots" && !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) && (a.join("info.xml").is_file() || a.join("snapshot").is_dir()) {
+    if above(1) == ".snapshots" && !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) && (is_file(&a.join("info.xml"))? || is_dir(&a.join("snapshot"))?) {
         return found(Tier::Locked, "a Snapper snapshot");
     }
-    if starts_with(&a.join("README"), b"This is a Borg Backup repository") { return found(Tier::Locked, "a Borg backup repository"); }
-    if a.join("config").is_file() && ["keys", "snapshots", "data", "index"].iter().all(|d| a.join(d).is_dir()) {
-        return found(Tier::Locked, "a restic backup repository");
+    let config = is_file(&a.join("config"))?;
+    match starts_with(&a.join("README"), b"This is a Borg Backup repository") {
+        Ok(true) => return found(Tier::Locked, "a Borg backup repository"),
+        Ok(false) => {}
+        // Someone's private README, with nothing else of Borg's beside it.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && !config => {}
+        Err(e) => return Err(e),
     }
-    if a.join("kopia.repository.f").is_file() { return found(Tier::Locked, "a Kopia backup repository"); }
+    if config {
+        let mut all = true;
+        for d in ["keys", "snapshots", "data", "index"] { all = all && is_dir(&a.join(d))?; }
+        if all { return found(Tier::Locked, "a restic backup repository"); }
+    }
+    if is_file(&a.join("kopia.repository.f"))? { return found(Tier::Locked, "a Kopia backup repository"); }
     // Restore points are only at the top of a Windows drive. USB sticks have a folder of this name with next to nothing in it.
-    if name == "System Volume Information" && a.parent().is_some_and(is_ntfs_top) { return found(Tier::Locked, "Windows restore points"); }
+    if name == "System Volume Information" && let Some(top) = a.parent() && is_ntfs_top(top)? { return found(Tier::Locked, "Windows restore points"); }
 
     // Backup tools that keep plain folders.
-    if above(1) == "snapshots" && above(2).starts_with("timeshift") && a.join("info.json").is_file() { return found(Tier::Guarded, "a Timeshift backup"); }
-    if a.join("fileinfo.bz2").is_file() && a.join("backup").is_dir() { return found(Tier::Guarded, "a Back In Time snapshot"); }
-    if rsnapshot.iter().any(|r| r == a) || rotates(a) { return found(Tier::Guarded, "rsnapshot backups"); }
+    if above(1) == "snapshots" && above(2).starts_with("timeshift") && is_file(&a.join("info.json"))? { return found(Tier::Guarded, "a Timeshift backup"); }
+    if is_file(&a.join("fileinfo.bz2"))? && is_dir(&a.join("backup"))? { return found(Tier::Guarded, "a Back In Time snapshot"); }
+    if rsnapshot.iter().any(|r| r == a) || rotates(a)? { return found(Tier::Guarded, "rsnapshot backups"); }
 
     // Only the name.
     let n = name.to_lowercase();
     if n.starts_with("backup") || n == ".snapshots" || n == "snapshots" || n.starts_with("timeshift") {
         return found(Tier::Hint, "possibly a backup");
     }
-    None
+    Ok(None)
 }
 
 /// Whether `p` is a regular file that begins with `text`. Reads no more than that: it could be anything.
-fn starts_with(p: &Path, text: &[u8]) -> bool {
+fn starts_with(p: &Path, text: &[u8]) -> Result<bool> {
     let mut b = vec![0; text.len()];
-    std::fs::metadata(p).is_ok_and(|m| m.is_file()) && std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == text
+    if !is_file(p)? { return Ok(false); }
+    match std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)) {
+        Ok(()) => Ok(b == text),
+        Err(e) if absent(&e) || e.kind() == ErrorKind::UnexpectedEof => Ok(false), // gone since, or shorter
+        Err(e) => Err(e),
+    }
 }
 
 /// The names rsnapshot gives its backups: "daily.0" is the newest, "daily.1" the one before.
@@ -122,45 +151,55 @@ fn is_rotation(n: &OsStr) -> bool {
 
 /// Whether `dir` holds rsnapshot backups going by the names, for a backup drive this computer's settings don't
 /// mention. Two of them at least: a single "daily.0" could be anything.
-fn rotates(dir: &Path) -> bool {
-    let has = |k: &str, n: u8| dir.join(format!("{k}.{n}")).is_dir();
-    let first: Vec<_> = ROTATIONS.into_iter().filter(|k| has(k, 0)).collect();
-    first.len() > 1 || first.first().is_some_and(|k| has(k, 1))
+fn rotates(dir: &Path) -> Result<bool> {
+    let has = |k: &str, n: u8| is_dir(&dir.join(format!("{k}.{n}")));
+    let mut first = vec![];
+    for k in ROTATIONS { if has(k, 0)? { first.push(k); } }
+    Ok(match first[..] { [] => false, [k] => has(k, 1)?, _ => true })
 }
 
 /// Whether `dir` is where an NTFS drive is mounted.
-fn is_ntfs_top(dir: &Path) -> bool {
+fn is_ntfs_top(dir: &Path) -> Result<bool> {
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
     // ntfs, ntfs3, and FUSE, which ntfs-3g uses: that one could be another drive too, so rather locked than not.
     const NTFS: [i64; 3] = [0x5346_544E, 0x7366_746E, 0x6573_5546];
     let mount = |p: &Path| statx(CWD, p, AtFlags::empty(), StatxFlags::MNT_ID).map(|s| s.stx_mnt_id).ok();
-    rustix::fs::statfs(dir).is_ok_and(|s| NTFS.contains(&s.f_type)) && dir.parent().is_none_or(|p| mount(p) != mount(dir))
+    Ok(NTFS.contains(&rustix::fs::statfs(dir)?.f_type) && dir.parent().is_none_or(|p| mount(p) != mount(dir)))
 }
 
 /// The btrfs snapshot (a subvolume made from another) that `path` is on. Only the innermost subvolume counts:
 /// a /home of its own isn't part of the snapshot the system booted from. And the running system is never a
 /// backup, also when it's a writable snapshot after a rollback (openSUSE, a Timeshift restore): that's the
 /// subvolume mounted at / or where /etc/fstab says.
-fn btrfs_snapshot(path: &Path, fstab: &[PathBuf]) -> Option<Found> {
+fn btrfs_snapshot(path: &Path, fstab: &[PathBuf]) -> Result<Option<Found>> {
     use std::os::unix::fs::MetadataExt;
     const BTRFS: i64 = 0x9123_683E;
     let dev = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.dev()).ok(); // every subvolume has its own
-    let near = path.ancestors().find(|a| dev(a).is_some())?;
-    let on = dev(near);
+    let mut near = path;
+    let on = loop {
+        match std::fs::symlink_metadata(near) {
+            Ok(m) => break Some(m.dev()),
+            Err(e) if absent(&e) => match near.parent() { Some(p) => near = p, None => return Ok(None) },
+            Err(e) => return Err(e),
+        }
+    };
     // From its top folder down. With only a folder of it mounted (a bind mount), that one stands in for the top.
     // `near` is in it even if it was swapped for something else since we asked: never empty.
     let mut chain: Vec<&Path> = near.ancestors().skip(1).take_while(|a| dev(a) == on).collect();
     chain.reverse();
     chain.push(near);
-    if !rustix::fs::statfs(chain[0]).is_ok_and(|s| s.f_type == BTRFS) { return None; }
-    let open = |p: &Path| { use rustix::fs::{open, Mode, OFlags}; open(p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).ok() };
-    let live = |m: &Path| dev(m) == on && open(m).is_some_and(|fd| !read_only(&fd));
-    if live(Path::new("/")) || fstab.iter().any(|m| live(m)) { return None; }
+    if rustix::fs::statfs(chain[0])?.f_type != BTRFS { return Ok(None); }
+    let open = |p: &Path| { use rustix::fs::{open, Mode, OFlags}; open(p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(Error::from) };
+    let live = |m: &Path| dev(m) == on && open(m).is_ok_and(|fd| !read_only(&fd));
+    if live(Path::new("/")) || fstab.iter().any(|m| live(m)) { return Ok(None); }
     // Any folder in it can tell, so if you may enter the top one but not list it, ask the next.
-    let fd = chain.iter().find_map(|p| open(p))?;
-    if !crate::scan::is_snapshot(&fd) { return None; }
+    let mut why = None;
+    let Some(fd) = chain.iter().find_map(|p| open(p).map_err(|e| if !absent(&e) { why = Some(e); }).ok()) else {
+        return why.map_or(Ok(None), Err); // no error: a single file mounted by itself
+    };
+    if !crate::scan::is_snapshot(&fd) { return Ok(None); }
     let made = crate::scan::subvol_made(&fd).map_or_else(|| date_of(chain[0]), day);
-    Some(Found { tier: Tier::Locked, root: chain[0].to_path_buf(), what: format!("a btrfs snapshot from {made}") })
+    Ok(Some(Found { tier: Tier::Locked, root: chain[0].to_path_buf(), what: format!("a btrfs snapshot from {made}") }))
 }
 
 fn read_only(fd: &rustix::fd::OwnedFd) -> bool {
@@ -229,7 +268,7 @@ pub const UNLOCK_FOR: Duration = Duration::from_secs(10 * 60);
 /// Allow changes inside a guarded backup for a while. Locked ones can't be unlocked.
 pub fn unlock(root: &Path) { *UNLOCKED.lock().unwrap() = Some((root.to_path_buf(), Instant::now() + UNLOCK_FOR)); }
 /// The unlock given in the window, for the root helper: until when, in Unix time. The time spent on the password counts.
-pub fn unlock_until(root: &Path, unix: u64) -> Result<(), String> {
+pub fn unlock_until(root: &Path, unix: u64) -> std::result::Result<(), String> {
     let left = (UNIX_EPOCH + Duration::from_secs(unix)).duration_since(SystemTime::now()).ok().filter(|d| !d.is_zero() && *d <= UNLOCK_FOR);
     let left = left.ok_or("the 10 minutes for changing that backup are over. Unlock it again")?;
     *UNLOCKED.lock().unwrap() = Some((root.to_path_buf(), Instant::now() + left));
@@ -245,8 +284,8 @@ pub fn unlocked() -> Option<(PathBuf, Duration)> {
     }
 }
 
-/// Whether bloatmap may change `path`. The reason, for people, when it may not.
-pub fn check(path: &Path) -> Result<(), String> { classify(path).and_then(|f| refusal(&f)).map_or(Ok(()), Err) }
+/// Whether bloatmap may change `path`. The reason, for people, when it may not: also when there's no telling.
+pub fn check(path: &Path) -> Result<()> { Rules::read().classify(path)?.and_then(|f| refusal(&f)).map_or(Ok(()), |e| Err(Error::other(e))) }
 
 /// Why nothing inside `f` may change right now, or None if it may.
 pub fn refusal(f: &Found) -> Option<String> {
@@ -362,7 +401,7 @@ fn recognizes_backup_layouts() {
     touch("rs2.conf", &format!("snapshot_root\t\t{}/\t\n", t.join("rs-link").display()));
     let rules = Rules { rsnapshot: rsnapshot_roots(&t.join("rs.conf"), 0), ..Rules::read() };
     assert_eq!(rules.rsnapshot, [std::fs::canonicalize(t.join("rsnap")).unwrap()]);
-    let tier = |p: &str| rules.classify(&t.join(p)).map(|f| (f.tier, f.what.split(" from ").next().unwrap().to_string()));
+    let tier = |p: &str| rules.classify(&t.join(p)).unwrap().map(|f| (f.tier, f.what.split(" from ").next().unwrap().to_string()));
     use Tier::*;
     assert_eq!(tier("timeshift/snapshots/2026-12-12_10-00-01/localhost/home"), Some((Guarded, "a Timeshift backup".into())));
     assert_eq!(tier("bit/backintime/host/user/1/20261212-100000-123/backup/etc"), Some((Guarded, "a Back In Time snapshot".into())));
@@ -392,7 +431,7 @@ fn recognizes_backup_layouts() {
     mk("stick/System Volume Information");
     assert_eq!(tier("stick/System Volume Information/x"), None);
     // Dates: from the name, which is when the backup ran.
-    let date = |p: &str| rules.classify(&t.join(p)).unwrap().what.split(" from ").nth(1).unwrap().to_string();
+    let date = |p: &str| rules.classify(&t.join(p)).unwrap().unwrap().what.split(" from ").nth(1).unwrap().to_string();
     assert_eq!(date("timeshift/snapshots/2026-12-12_10-00-01/x"), "12 Dec 2026");
     assert_eq!(date("bit/backintime/host/user/1/20261212-100000-123/backup"), "12 Dec 2026");
     assert_eq!((date_in("99999999"), date_in("2026-13-01"), date_in("borg")), (None, None, None));
@@ -403,6 +442,34 @@ fn recognizes_backup_layouts() {
     // The running system is never mistaken for a backup, even when / or /home is a writable snapshot.
     for p in [PathBuf::from("/"), std::env::temp_dir(), PathBuf::from(std::env::var_os("HOME").unwrap_or_default())] {
         assert!(classify(&p).is_none_or(|f| f.tier != Locked), "{} came out locked: {:?}", p.display(), classify(&p));
+    }
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn no_telling_is_no() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::test_dir("backups-unsure");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("repo/data")).unwrap();
+    std::fs::write(t.join("repo/README"), "This is a Borg Backup repository.\n").unwrap();
+    std::fs::write(t.join("repo/data/1"), "x").unwrap();
+    let private = |on| std::fs::set_permissions(t.join("repo/README"), std::fs::Permissions::from_mode(if on { 0 } else { 0o644 })).unwrap();
+    private(true);
+    if std::fs::File::open(t.join("repo/README")).is_err() { // root, FAT and some shares can still read it
+        assert!(check(&t.join("repo/data/1")).is_ok(), "just a README that isn't yours");
+        std::fs::write(t.join("repo/config"), "[repository]\n").unwrap();
+        for p in ["repo/data/1", "repo/data", "repo"] {
+            let e = check(&t.join(p)).unwrap_err();
+            assert!(e.kind() == ErrorKind::PermissionDenied && e.to_string().contains("can't tell if"), "{p}: {e}"); // root may know
+        }
+        let e = crate::ops::delete(&t).unwrap_err();
+        assert!(e.denied && !e.partial && e.msg.contains("can't tell if") && t.join("repo/data/1").exists(), "{}", e.msg);
+    }
+    private(false);
+    // A link into a backup, or to nowhere, is only a link.
+    for (l, to) in [("to-repo", t.join("repo")), ("round", t.join("round")), ("nowhere", "/nonexistent/x".into())] {
+        if std::os::unix::fs::symlink(&to, t.join(l)).is_ok() { assert!(check(&t.join(l)).is_ok(), "{l}"); }
     }
     std::fs::remove_dir_all(&t).unwrap();
 }

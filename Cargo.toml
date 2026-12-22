@@ -2,7 +2,7 @@
 name = "bloatmap"
 version = "0.1.0-beta.13"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Fast disk usage treemap for Linux"
 license = "MIT"
 repository = "https://github.com/j-cardell/bloatmap"

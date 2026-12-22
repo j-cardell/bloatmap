@@ -85,7 +85,7 @@ fn watch_files(conf: &Path, poke: Sender<()>) {
             let in_top = Some(e.wd()) == top;
             if in_top && !e.file_name().is_some_and(|n| matches!(n.to_bytes(), b"kdeglobals" | b"gtk-4.0" | b"gtk-3.0" | b"Kvantum")) { continue; }
             if poke.send(()).is_err() { return; }
-            if in_top { break; } // a theme folder may have appeared or gone: watch again
+            if in_top || e.file_name().is_some_and(|n| n.to_bytes() == b"kvantum.kvconfig") { break; } // the theme folders may be other ones now: watch again
         }
     }
 }
@@ -106,8 +106,7 @@ fn watch_portal(poke: Sender<()>) {
         for _ in std::io::BufReader::new(out).lines().map_while(Result::ok).skip(1) {
             if poke.send(()).is_err() { let _ = child.kill(); return; }
         }
-        let _ = child.wait();
-        return;
+        let _ = child.wait(); // it may not work here: try the other
     }
 }
 
@@ -257,6 +256,8 @@ fn portal_accent() -> Option<Color32> {
 }
 
 fn gsettings(key: &str) -> Option<String> {
+    // As root it reads root's settings, no use here, and leaves a folder of root's in your runtime folder: then your desktop can't save its own.
+    if rustix::process::geteuid().is_root() { return None; }
     let o = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", key]).output().ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string())
 }

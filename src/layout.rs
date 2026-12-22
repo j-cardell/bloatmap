@@ -44,11 +44,11 @@ fn squarify(s: &[u64], rect: [f32; 4], out: &mut Vec<[f32; 4]>) {
 
 fn ridge(s: &mut [f32; 4], r: [f32; 4], h: f32) {
     let (x1, x2, y1, y2) = (r[0], r[0] + r[2], r[1], r[1] + r[3]);
-    if r[2] > 0.0 { s[1] += 4.0 * h * (x2 + x1) / (x2 - x1); s[0] -= 4.0 * h / (x2 - x1); }
-    if r[3] > 0.0 { s[3] += 4.0 * h * (y2 + y1) / (y2 - y1); s[2] -= 4.0 * h / (y2 - y1); }
+    if r[2] > 0.0 { s[1] += 4.0 * h * (x2 + x1) / r[2]; s[0] -= 4.0 * h / r[2]; }
+    if r[3] > 0.0 { s[3] += 4.0 * h * (y2 + y1) / r[3]; s[2] -= 4.0 * h / r[3]; }
 }
 
-// shortcut: f32 world coords lose precision past ~1e5x zoom on huge trees; switch to per-focus relative coords then.
+// shortcut: f32 world coords are good for the 2e4x where `zoom_step` stops; closer needs coords relative to the focus.
 /// Lay out what's worth drawing for `view` (world rect on screen) at `ppu` pixels per world unit.
 /// Folders that are off-screen or smaller than a few pixels become one solid block, so the instance count
 /// is bounded by screen size, not file count. Zooming in triggers a finer layout of what's visible.
@@ -64,6 +64,7 @@ pub fn compute(tree: &Tree, world: [f32; 2], view: [f32; 4], ppu: [f32; 2], focu
     let mut stack = vec![(0usize, r, r, [0.0f32; 4], H0)];
     while let Some((i, rect, prect, surf, h)) = stack.pop() {
         l.rects[i] = rect;
+        if tree.nodes[i].size == 0 { continue; } // the whole map can be: an empty folder, or a filter nothing matches
         let mut surf = surf;
         ridge(&mut surf, rect, h);
         let n = &tree.nodes[i];
@@ -128,6 +129,8 @@ mod tests {
         assert_eq!(corner, id("d"), "over the specks: the folder itself");
         assert!(super::behind(&tree, &l.rects, corner));
         assert!(!super::behind(&tree, &l.rects, id("d/big")), "a file is a file");
+        let none = super::compute(&tree.filtered(|_| false), [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [1.0, 1.0], 0);
+        assert!(none.instances.is_empty(), "nothing to show: not one block as big as the map");
         std::fs::remove_dir_all(&t).unwrap();
     }
 

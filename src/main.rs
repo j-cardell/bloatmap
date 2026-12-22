@@ -51,7 +51,6 @@ pub fn home() -> Option<&'static std::path::Path> {
 
 fn main() -> eframe::Result {
     let _ = actions::OPEN_FILES.set(raise_open_files());
-    let _ = rayon::ThreadPoolBuilder::new().stack_size(DEEP_STACK).build_global(); // they scan sibling folders in parallel
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.
     if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
@@ -60,6 +59,7 @@ fn main() -> eframe::Result {
         // SAFETY: first thing in main, before any other thread exists.
         unsafe { std::env::remove_var(k) }
     }
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(DEEP_STACK).build_global(); // they scan sibling folders in parallel
     // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(list) = ops::AsRoot::parse_all(&args) {
@@ -71,6 +71,8 @@ fn main() -> eframe::Result {
         if let Err(e) = r { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
         return Ok(());
     }
+    // Never on to the window: it would open as root, on a folder called --as-root.
+    if args.first().is_some_and(|a| a == "--as-root") { eprintln!("--as-root: not a list of operations"); std::process::exit(2); }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let last = settings::load();
     let last = last.last_folder.filter(|p| {

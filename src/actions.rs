@@ -208,7 +208,8 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>) 
         }
         unlock_too(&mut c);
         c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output()
-            .map_err(|e| std::io::Error::new(e.kind(), format!("couldn't start pkexec: {e}")))
+            .map_err(|e| if e.raw_os_error() == Some(libc::E2BIG) { std::io::Error::other("too many items to do as root in one go. Pick fewer, or the folder they're in") }
+                else { std::io::Error::new(e.kind(), format!("couldn't start pkexec: {e}")) })
     };
     match run() {
         Ok(out) => outcome(out.status.code(), &out.stdout, &out.stderr, ops.len()),
