@@ -368,11 +368,14 @@ fn a_root_window_always_asks_before_trashing() {
 /// “name” for one item, "N items" for several.
 fn what(paths: &[PathBuf]) -> String { if paths.len() == 1 { format!("“{}”", disp(&paths[0])) } else { format!("{} items", paths.len()) } }
 
+/// A line break in a name mustn't look like another item.
+fn one_line(s: String) -> String { s.replace(char::is_control, "\u{FFFD}") }
+
 /// The names in a dialog about several items, so you see what you're about to change. In a root window (`full`)
 /// where they are too, also of one: "lib" could be anyone's.
 fn name_list(ui: &mut egui::Ui, paths: &[PathBuf], full: bool) {
     if paths.len() < 2 && !full { return; }
-    let mut s: Vec<String> = paths.iter().take(6).map(|p| if full { p.display().to_string() } else { disp(p) }).collect();
+    let mut s: Vec<String> = paths.iter().take(6).map(|p| one_line(if full { p.display().to_string() } else { disp(p) })).collect();
     if paths.len() > 6 { s.push(format!("and {} more", paths.len() - 6)); }
     ui.label(egui::RichText::new(s.join("\n")).weak());
 }
@@ -1484,13 +1487,13 @@ impl App {
         let resp = egui::Modal::new(egui::Id::unique("root-ask")).show(ctx, |ui| {
             ui.set_width(560.0);
             let red = ink(ui.ctx(), RED);
-            ui.heading(format!("{verb} as root?"));
+            ui.heading(if ops.len() == 1 { format!("{verb} as root?") } else { format!("{verb} {} items as root?", ops.len()) });
             ui.add_space(6.0);
             ui.label("Your own permissions aren't enough for this. As root, bloatmap would:");
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 const MOST: usize = 500;
-                for op in ops.iter().take(MOST) { ui.label(egui::RichText::new(op.say()).strong()); }
+                for op in ops.iter().take(MOST) { ui.label(egui::RichText::new(one_line(op.say())).strong()); }
                 if ops.len() > MOST { ui.strong(format!("and {} more", ops.len() - MOST)); }
             });
             ui.add_space(4.0);
@@ -1983,6 +1986,11 @@ impl App {
             self.toast(if h == 0 { "That's the whole view. Pick something in it" }
                 else if self.tree.nodes[h].flags & SKIPPED != 0 { "Snapshots, other drives and folders you can't open can't be changed here" }
                 else { "Some files in this folder are hidden by the filter. Show everything to change the folder" }.into());
+            return true;
+        }
+        // Picked some, but pointing at another: no telling which is meant. The menu names its item.
+        if del && !in_sel && !sel.is_empty() && aim != Aim::Menu {
+            self.toast(format!("Nothing changed: {} picked, but not the one under the pointer. Point at a picked one, or press Esc to pick nothing", if sel.len() == 1 { "1 item is".into() } else { format!("{} items are", sel.len()) }));
             return true;
         }
         let items = if in_sel { sel } else { vec![h] };

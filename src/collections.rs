@@ -84,13 +84,13 @@ impl Places {
     }
 }
 
-/// Home folders of real users (uid ≥ 1000) and root, from /etc/passwd, plus $HOME. Links are resolved, as in the scan.
+/// Home folders of real users (uid ≥ 1000, but not nobody) and root, from /etc/passwd, plus $HOME. Links are resolved, as in the scan.
 pub fn homes() -> Vec<std::path::PathBuf> {
     let mut v: Vec<std::path::PathBuf> = crate::home().map(Into::into).into_iter().collect();
     for line in std::fs::read_to_string("/etc/passwd").unwrap_or_default().lines() {
         let f: Vec<&str> = line.split(':').collect();
         if let (Some(uid), Some(home)) = (f.get(2).and_then(|u| u.parse::<u32>().ok()), f.get(5))
-            && (uid == 0 || (1000..60000).contains(&uid)) {
+            && (uid == 0 || (uid >= 1000 && uid != 65534)) {
             let p = crate::backups::real_path(std::path::Path::new(home)); // leaves the folder itself alone: it could be an automount
             v.push(if p.is_symlink() { std::fs::canonicalize(&p).unwrap_or(p) } else { p });
         }

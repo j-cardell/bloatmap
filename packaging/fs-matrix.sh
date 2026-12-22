@@ -123,6 +123,18 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             grep -E '^    |assert|panicked' <<<"$out" | sed 's/^ */            /' || true
             umount /live /rofstab /bind; sed -i '\#^'"$dev"' /\(live\|rofstab\) #d' /etc/fstab
         fi
+        if [ ${fs%-full} = btrfs ]; then
+            b=$m/sr; mkdir -p $b/got; btrfs -q subvolume create $b/sent; echo data > $b/sent/data; btrfs -q subvolume snapshot -r $b/sent $b/first
+            btrfs -q send $b/first | btrfs -q receive $b/got
+            if out=$(cd / && BM_DIR=$b /t --ignored --exact ops::attack::btrfs_received_backups_are_locked --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      received backups are locked"; else echo "  BROKEN  received backups are locked"; fails=$((fails+1)); fi
+            grep -E 'assert|panicked|refused:' <<<"$out" | sed 's/^ */            /' || true
+        fi
+        case $fs in ext4|xfs|btrfs|f2fs)
+            if out=$(cd / && BM_DIR=$m/chattr BM_OTHER=/tmp/chattr-$fs /t --ignored --exact ops::attack::locked_files_stop_a_delete_before_it_starts --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      locked files stop a delete before it starts"; else echo "  BROKEN  locked files stop a delete before it starts"; fails=$((fails+1)); fi
+            grep -E 'assert|panicked' <<<"$out" | sed 's/^ */            /' || true ;;
+        esac
         if [ $fs = vfat ]; then # mounted for everyone, so that every file is root's
             truncate -s 64M /var/tmp/everyone.img; mkfs vfat /var/tmp/everyone.img; mkdir -p /everyone; mount -t vfat -o loop,uid=0,gid=0,umask=000 /var/tmp/everyone.img /everyone
             if out=$(cd / && runuser -u alice -- env BM_DIR=/tmp/everyone-src BM_DEST=/everyone HOME=~alice /t --ignored --exact ops::attack::copy_to_a_drive_where_nothing_is_yours --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
