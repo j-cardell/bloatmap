@@ -965,7 +965,7 @@ impl App {
                 for (k, what) in [("Scroll", "Zoom"), ("Drag", "Pan"), ("Double-click", "Go into a folder"), ("Backspace or mouse back", "Up one level"),
                     ("Home", "Back to the top"), ("Right-click", "Actions"), ("Del", "Move the item under the pointer to the trash"),
                     ("Shift+Del", "Delete permanently (asks first)"), ("Ctrl+click", "Pick several; keys then act on all of them"), ("Checkbox in the folder list", "Pick several, too"), ("Shift+click", "Pick a range in the folder list"), ("F2", "Rename"), ("Ctrl+Z", "Undo"), ("Ctrl+L", "Go to a folder"),
-                    ("Esc", "Clear the selection, then show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
+                    ("Esc", "Close a window, clear the selection, then show everything again"), ("F5", "Rescan"), ("Ctrl+,", "Preferences"), ("Ctrl+Q", "Quit")] {
                     ui.label(egui::RichText::new(k).strong());
                     ui.label(what);
                     ui.end_row();
@@ -2123,6 +2123,8 @@ impl eframe::App for App {
             if prefs { self.windows[0] = true; }
             if rescan && !self.busy() { self.start_scan(self.root.clone(), None); }
         }
+        // Before the other things Esc does (clear the selection or filter, cancel a scan).
+        if self.keys && self.windows.contains(&true) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { self.windows = [false; 3]; }
         if self.settings != self.saved {
             self.apply_settings(&ctx);
             if let Err(e) = crate::settings::save(&self.settings, &self.saved) { self.toast(format!("Couldn't save preferences: {e}")); }
@@ -2470,6 +2472,10 @@ impl eframe::App for App {
 
             let painter = ui.painter_at(rect);
             let t = self.tree.clone();
+            if t.nodes[0].size == 0 {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, if self.filter.is_all() { "This folder takes no space" } else { "Nothing matches this filter" },
+                    egui::FontId::proportional(16.0), ui.visuals().weak_text_color());
+            }
             // Folder labels on folders big enough to read; only walk what's on screen.
             // Breadth-first so bigger (outer) folders claim label space first; a label that would
             // overlap one already drawn is skipped, and long names are cut with "…" to fit the block.

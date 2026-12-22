@@ -64,6 +64,7 @@ pub fn compute(tree: &Tree, world: [f32; 2], view: [f32; 4], ppu: [f32; 2], focu
     let mut stack = vec![(0usize, r, r, [0.0f32; 4], H0)];
     while let Some((i, rect, prect, surf, h)) = stack.pop() {
         l.rects[i] = rect;
+        if tree.nodes[i].size == 0 { continue; } // the whole map can be: an empty folder, or a filter nothing matches
         let mut surf = surf;
         ridge(&mut surf, rect, h);
         let n = &tree.nodes[i];
@@ -128,6 +129,8 @@ mod tests {
         assert_eq!(corner, id("d"), "over the specks: the folder itself");
         assert!(super::behind(&tree, &l.rects, corner));
         assert!(!super::behind(&tree, &l.rects, id("d/big")), "a file is a file");
+        let none = super::compute(&tree.filtered(|_| false), [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [1.0, 1.0], 0);
+        assert!(none.instances.is_empty(), "nothing to show: not one block as big as the map");
         std::fs::remove_dir_all(&t).unwrap();
     }
 
