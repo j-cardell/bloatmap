@@ -167,7 +167,8 @@ pub struct App {
     ask: Option<Ask>,
     ask_focused: Option<(std::mem::Discriminant<Ask>, bool)>, // the dialog whose text box had its turn
     root_asks: (Sender<actions::RootAsk>, Receiver<actions::RootAsk>), // from the operation's thread, which waits for the answer
-    root_ask: Option<(actions::RootAsk, Instant)>, // the one on screen, and since when
+    root_ask: Option<actions::RootAsk>, // the one on screen
+    settled: Instant, // since when the question on screen has been in front of you (`armed`)
     settings: Settings,
     applied: Settings, // what they were the last time they changed
     saved: Settings, // what's on disk
@@ -327,6 +328,30 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> o
 /// Added to a success message, when `k` of `n` items were done as root.
 fn by_root(k: usize, n: usize) -> String {
     match k { 0 => String::new(), k if k == n => " as root".into(), k => format!(" ({k} of {n} as root)") }
+}
+
+/// Whether a question's button for going ahead may be clicked yet: not when the question has only just come up, maybe
+/// right under the second half of a double click, or under the click that brought the window to the front.
+/// `since`: when it was last not in front of you. `fresh`: it's new.
+fn armed(ctx: &egui::Context, since: &mut Instant, fresh: bool, wait: Duration) -> bool {
+    if fresh || ctx.input(|i| !i.focused || i.events.contains(&egui::Event::WindowFocused(true))) { *since = Instant::now(); }
+    let ready = since.elapsed() >= wait;
+    if !ready { ctx.request_repaint_after(Duration::from_millis(100)); }
+    ready
+}
+
+#[test]
+fn a_question_that_just_came_up_cant_be_clicked() {
+    let long_ago = || Instant::now() - Duration::from_secs(9);
+    let ask = |input: egui::RawInput, fresh| {
+        let (mut since, mut ready) = (long_ago(), false);
+        let _ = egui::Context::default().run_ui(input, |ui| ready = armed(ui.ctx(), &mut since, fresh, Duration::from_secs(1)));
+        ready
+    };
+    assert!(ask(egui::RawInput::default(), false));
+    assert!(!ask(egui::RawInput::default(), true), "new");
+    assert!(!ask(egui::RawInput { focused: false, ..Default::default() }, false), "behind another window");
+    assert!(!ask(egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() }, false), "just brought to the front");
 }
 
 /// Whether trashing `n` items is asked about first. In a root window always, whatever root's own preferences say:
@@ -775,7 +800,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             drawn: None, part: WHOLE, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
-            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, undo_older: false, ask: None, ask_focused: None, root_asks: channel(), root_ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, applied: settings.clone(), saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, undo_older: false, ask: None, ask_focused: None, root_asks: channel(), root_ask: None, settled: Instant::now(), panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, applied: settings.clone(), saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -1018,7 +1043,7 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui.add(egui::Button::new("Open folder…").shortcut_text("Ctrl+L")).clicked() { self.focus_goto = true; ui.close(); }
                 if ui.add_enabled(!self.busy(), egui::Button::new("Rescan").shortcut_text("F5")).clicked() { self.start_scan(self.root.clone(), None); ui.close(); }
-                if !self.is_root && ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() { self.confirm_root = true; ui.close(); }
+                if !self.is_root && ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() { self.confirm_root = true; self.settled = Instant::now(); ui.close(); }
                 ui.separator();
                 if ui.add(egui::Button::new("Quit").shortcut_text("Ctrl+Q")).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
             });
@@ -1200,7 +1225,7 @@ impl App {
     }
 
     fn poll_op(&mut self, ctx: &egui::Context) {
-        if let Ok(q) = self.root_asks.1.try_recv() { self.root_ask = Some((q, Instant::now())); }
+        if let Ok(q) = self.root_asks.1.try_recv() { self.root_ask = Some(q); self.settled = Instant::now(); }
         let Some(op) = &self.op else { return };
         let (r, work) = match op.rx.try_recv() {
             Ok(r) => r,
@@ -1411,6 +1436,7 @@ impl App {
             }).inner
         });
         if resp.inner || resp.should_close() { self.closing = false; }
+        self.settled = Instant::now(); // a question under this one only starts to count now
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
@@ -1431,7 +1457,8 @@ impl App {
     /// operation's thread waits for the answer.
     fn root_dialog(&mut self, ctx: &egui::Context) {
         if self.closing { return; } // one question at a time
-        let Some(((ops, _), since)) = &self.root_ask else { return };
+        let ready = armed(ctx, &mut self.settled, false, Duration::from_secs(1));
+        let Some((ops, _)) = &self.root_ask else { return };
         let verb = ops[0].say().split(' ').next().unwrap_or_default().to_string();
         let mut answer = None;
         let resp = egui::Modal::new(egui::Id::unique("root-ask")).show(ctx, |ui| {
@@ -1452,14 +1479,11 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() { answer = Some(false); }
-                // It comes up by itself, maybe right under a click meant for something else.
-                let ready = since.elapsed() > Duration::from_secs(1);
-                if !ready { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
                 if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(format!("{verb} as root")).color(red))).clicked() { answer = Some(true); }
             });
         });
         if answer.is_none() && resp.should_close() { answer = Some(false); }
-        if let Some(yes) = answer && let Some(((ops, tx), _)) = self.root_ask.take() {
+        if let Some(yes) = answer && let Some((ops, tx)) = self.root_ask.take() {
             if yes && let Some(op) = &mut self.op { op.root += ops.len(); }
             let _ = tx.send(yes);
         }
@@ -1471,6 +1495,7 @@ impl App {
         // The text box gets the keyboard once, when its dialog appears: after that Tab must be able to leave it.
         let which = (std::mem::discriminant(&ask), matches!(ask, Ask::Unlock { step: 2.., .. }));
         let first = was != Some(which);
+        let ready = armed(ctx, &mut self.settled, first, Duration::from_millis(500));
         let (mut keep, mut go, mut to_trash) = (true, false, false);
         let red = ink(ctx, RED);
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
@@ -1515,7 +1540,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.button(self.to_trash()).clicked() || (enter && !self.is_root) { go = true; }
+                        if ui.add_enabled(ready, egui::Button::new(self.to_trash())).clicked() || (enter && !self.is_root) { go = true; }
                     });
                 }
                 Ask::Rename { path, name } => {
@@ -1571,8 +1596,8 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if paths.iter().any(|p| crate::trash::item(p).is_none()) && ui.button(format!("{} instead", self.to_trash())).clicked() { to_trash = true; }
-                        if ui.button(egui::RichText::new("Delete permanently").color(red)).clicked() { go = true; }
+                        if paths.iter().any(|p| crate::trash::item(p).is_none()) && ui.add_enabled(ready, egui::Button::new(format!("{} instead", self.to_trash()))).clicked() { to_trash = true; }
+                        if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Delete permanently").color(red))).clicked() { go = true; }
                     });
                 }
             }
@@ -2418,6 +2443,7 @@ impl eframe::App for App {
             }
         }
         if self.confirm_root {
+            let ready = armed(&ctx, &mut self.settled, false, Duration::from_millis(500));
             let resp = egui::Modal::new(egui::Id::unique("root-confirm")).show(&ctx, |ui| {
                 ui.set_max_width(440.0);
                 ui.heading("Rescan as root?");
@@ -2431,7 +2457,7 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() { self.confirm_root = false; }
-                    if ui.button(egui::RichText::new("Rescan as root").color(ink(ui.ctx(), RED))).clicked() {
+                    if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Rescan as root").color(ink(ui.ctx(), RED)))).clicked() {
                         self.confirm_root = false;
                         let (tx, rx) = channel();
                         let path = self.root.clone(); // not the map's: after a failed first scan that's empty
@@ -2552,6 +2578,7 @@ impl eframe::App for App {
                 ui.colored_label(ink(ui.ctx(), RED), egui::RichText::new("⚠ Running as root: every action works on every file").strong());
             } else if ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() {
                 self.confirm_root = true;
+                self.settled = Instant::now();
             }
             let searching = self.dupes.as_ref().is_some_and(Dupes::busy);
             if ui.add_enabled(!searching && !self.tree.nodes.is_empty(), egui::Button::new("Find duplicates"))

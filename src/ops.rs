@@ -227,7 +227,7 @@ fn guard(path: &Path) -> Result<()> {
 fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
     if !std::fs::symlink_metadata(top)?.is_dir() { return Ok(()); }
     let (rules, named) = (crate::backups::Rules::read(), real(top)); // backups are recognised by their real path
-    let through = |p: &Path| fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()));
+    let through = |p: &Path| fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't move or delete through it", p.display()));
     if emptying && let Some(m) = mounted_in(&named)? { return Err(through(&m)); }
     let mut stack = vec![(top.to_path_buf(), where_(top)?, false)];
     while let Some((d, at, subvol)) = stack.pop() {
@@ -238,6 +238,13 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
             Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(Fail { denied: true, ..fail(format!("{} can't be read, so there's no telling if a backup is in it", shown.display())) }),
             r => r?,
         };
+        // Looking into a folder can mount a drive on it: a NAS shows its other drives as folders until then.
+        match where_(&d.join(".")) {
+            Ok(w) if w != at => return Err(through(&shown)),
+            Err(e) if e.kind() == ErrorKind::NotFound && d != top => continue,
+            Err(e) if e.kind() != ErrorKind::PermissionDenied => return Err(e.into()), // no entry: nothing in it can be removed either
+            _ => {}
+        }
         let mut names = vec![];
         for e in entries {
             let e = e?;
@@ -245,11 +252,14 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
             if !e.file_type()?.is_dir() { continue; } // file_type doesn't follow symlinks
             let p = e.path();
             let w = match where_(&p) { Err(e) if e.kind() == ErrorKind::NotFound => continue, w => w? };
-            if emptying && w != at { return Err(through(&p)); }
-            if w.2 == at.2 { stack.push((p, w, w != at)); } // another drive mounted there stays where it is
+            // A btrfs subvolume may go along when the folder only gets another name or place; a mounted drive never.
+            if w.2 != at.2 || (emptying && w != at) { return Err(through(&shown.join(e.file_name()))); }
+            stack.push((p, w, w != at));
         }
         rules.refusal_below(&shown, &names, subvol)?;
     }
+    // Once more: before 5.8 the kernel gives no mount ids, so one mounted by the looking only shows in the list.
+    if let Some(m) = mounted_in(&named)? { return Err(through(&m)); }
     Ok(())
 }
 
@@ -370,6 +380,8 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         // NFS, SMB and some FUSE drives don't support the no-replace flag at all.
         // shortcut: check-then-rename can lose a race with someone creating `to` at that moment; fine for network drives.
         Err(Errno::INVAL) => {
+            // NFS remembers for up to a minute that nothing was there. A current look at the folder ends that.
+            ask_the_drive(CWD, &to.parent().unwrap_or(Path::new("/")).join("."))?;
             if is_there(to)? { return Err(exists()); }
             std::fs::rename(from, to).map_err(|e| if e.raw_os_error() == Some(libc::EINVAL) {
                 Error::new(ErrorKind::InvalidInput, "that drive doesn't allow this name (FAT and exFAT refuse some characters)")
@@ -693,18 +705,26 @@ fn copy_xattrs(from: BorrowedFd, to: BorrowedFd, owned: bool, privileged: bool) 
 fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, moving: bool, top: &mut Option<(u64, u64)>) -> std::io::Result<Copied> {
     use rustix::fs::{fchmod, fchown, fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid};
     let root = rustix::process::geteuid().is_root();
-    let st = statat(src, sname, AtFlags::SYMLINK_NOFOLLOW)?;
-    let (kind, owner) = (FileType::from_raw_mode(st.st_mode), (Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid))));
+    let kind = FileType::from_raw_mode(statat(src, sname, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
+    // From the opened item only, like its contents: by name, someone could swap in another file between the two
+    // looks, and root would give the contents of one the owner of the other.
+    let owner = |st: &rustix::fs::Stat| (Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid)));
     let changed = || Error::other(format!("{} changed while it was being copied", sname.to_string_lossy()));
     if kind == FileType::Symlink {
-        let target = rustix::fs::readlinkat(src, sname, Vec::new()).map_err(|_| changed())?;
+        let link = openat(src, sname, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+        let st = fstat(&link)?;
+        if FileType::from_raw_mode(st.st_mode) != kind { return Err(changed()); }
+        let (target, owner) = (rustix::fs::readlinkat(&link, "", Vec::new())?, owner(&st));
         // Not a permission problem: a password wouldn't help, so it mustn't read as one.
         rustix::fs::symlinkat(target.as_c_str(), dst, dname).map_err(Error::from).map_err(|e| if no_symlinks(&e) {
             Error::other(format!("this drive can't store symlinks, like “{}”", sname.to_string_lossy()))
         } else { e })?;
         // Where owners can't be set (root on NFS with root_squash), the link keeps the copier's, like files do.
         if root {
-            match rustix::fs::chownat(dst, dname, owner.0, owner.1, AtFlags::SYMLINK_NOFOLLOW) {
+            // Through a handle too: `dst` can be a folder where others may put something else under this name.
+            let made = openat(dst, dname, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+            if FileType::from_raw_mode(fstat(&made)?.st_mode) != kind { return Err(changed()); }
+            match rustix::fs::chownat(&made, "", owner.0, owner.1, AtFlags::EMPTY_PATH) {
                 Err(rustix::io::Errno::PERM) | Ok(()) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -718,6 +738,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
     let fd = openat(src, sname, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map_err(|e| if e == rustix::io::Errno::LOOP { changed() } else { e.into() })?;
     let st = fstat(&fd)?;
     if FileType::from_raw_mode(st.st_mode) != kind { return Err(changed()); }
+    let owner = owner(&st);
     if *top == Some((st.st_dev, st.st_ino)) { return Err(Error::other("can't copy a folder into itself")); }
     // As root, copies keep their owner: otherwise a user's setuid program would become a root-owned
     // setuid copy, and a user's files moved across drives would end up belonging to root. Where the
@@ -760,10 +781,14 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
     };
     if kind == FileType::Directory {
         mkdirat(dst, dname, Mode::RWXU)?; // opened up to the original's mode once filled
-        // NOFOLLOW: if someone swapped a symlink in, this fails. A real folder of theirs could still be
-        // swapped in, but nothing is redirected: every name inside is created fresh (EXCL) or fails.
+        // NOFOLLOW: if someone swapped a symlink in, this fails. Another folder could still be swapped in at the
+        // top (nobody else gets into the ones below): with something in it, it isn't ours to fill and give away.
         let out = openat(dst, dname, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|_| changed())?;
-        if top.is_none() { let o = fstat(&out)?; *top = Some((o.st_dev, o.st_ino)); }
+        if top.is_none() {
+            for e in Dir::read_from(&out)? { if !matches!(e?.file_name().to_bytes(), b"." | b"..") { return Err(changed()); } }
+            let o = fstat(&out)?;
+            *top = Some((o.st_dev, o.st_ino));
+        }
         let mut items = HashMap::new();
         for e in Dir::read_from(&fd)? {
             let e = e?;
