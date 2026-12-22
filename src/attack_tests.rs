@@ -51,6 +51,19 @@ fn delete_bind_mount_on_the_same_drive() {
     assert_eq!(read("/data/src/precious"), "precious", "deleted the bind mount's source");
 }
 
+/// Kernels before 5.8 don't give mount ids: a bind mount on the same drive looks like any folder.
+#[test] #[ignore]
+fn bind_mounts_are_safe_on_an_old_kernel() {
+    throwaway_only();
+    OLD_KERNEL.set(true);
+    for (how, r) in [("delete", delete(Path::new("/data/bindview")).map(|_| ())), ("move", move_into(Path::new("/data/bindview"), Path::new("/mnt/small")).map(|_| ())),
+        ("delete what it's in", delete(Path::new("/data/holdsbind")).map(|_| ())), ("move what it's in", move_into(Path::new("/data/holdsbind"), Path::new("/mnt/small")).map(|_| ()))] {
+        show(&r);
+        assert!(r.is_err_and(|e| e.msg.contains("mount") && !e.partial), "{how}");
+        assert_eq!(read("/data/src/precious"), "precious", "{how}");
+    }
+}
+
 #[test] #[ignore]
 fn trash_bind_mount_on_the_same_drive() {
     throwaway_only();

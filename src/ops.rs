@@ -55,9 +55,15 @@ fn fail(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: false
 fn partial(msg: impl Into<String>) -> Fail { Fail { msg: msg.into(), partial: true, denied: false } }
 pub type Result<T> = std::result::Result<T, Fail>;
 
+// For tests: act like a kernel before 5.8.
+#[cfg(test)]
+thread_local! { static OLD_KERNEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 /// Device and mount id. A btrfs subvolume changes the device; a bind mount on the same drive only
-/// changes the mount id (kernels before 5.8 report 0 for it, so only the device counts there).
+/// changes the mount id (kernels before 5.8 report 0 for it, so there only the list of mounts tells).
 fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
+    #[cfg(test)]
+    if OLD_KERNEL.get() { return std::fs::symlink_metadata(p).map(|m| (rustix::fs::major(m.dev()), rustix::fs::minor(m.dev()), 0)); }
     use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
     let s = statx(CWD, p, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, StatxFlags::MNT_ID)?;
     Ok((s.stx_dev_major, s.stx_dev_minor, if s.stx_mask & StatxFlags::MNT_ID.bits() != 0 { s.stx_mnt_id } else { 0 }))
@@ -175,7 +181,8 @@ fn system_and_home_folders_stay() {
 fn guard(path: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| fail("that's the top of the filesystem"))?;
-    if md.is_dir() && where_(&parent.join("."))? != where_(path)? { // "/.": the folder itself, if `parent` is a link to it
+    // "/.": the folder itself, if `parent` is a link to it
+    if md.is_dir() && (where_(&parent.join("."))? != where_(path)? || mount_points()?.contains(&real(path))) {
         return Err(fail("that's a separate mount or btrfs subvolume; bloatmap won't move or delete those"));
     }
     Ok(())
@@ -187,6 +194,8 @@ fn guard(path: &Path) -> Result<()> {
 fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
     if !std::fs::symlink_metadata(top)?.is_dir() { return Ok(()); }
     let (rules, named) = (crate::backups::Rules::read(), real(top)); // backups are recognised by their real path
+    let through = |p: &Path| fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()));
+    if emptying && let Some(m) = mounted_in(&named)? { return Err(through(&m)); }
     let mut stack = vec![(top.to_path_buf(), where_(top)?, false)];
     while let Some((d, at, subvol)) = stack.pop() {
         let shown = named.join(d.strip_prefix(top).expect("inside top"));
@@ -203,7 +212,7 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
             if !e.file_type()?.is_dir() { continue; } // file_type doesn't follow symlinks
             let p = e.path();
             let w = match where_(&p) { Err(e) if e.kind() == ErrorKind::NotFound => continue, w => w? };
-            if emptying && w != at { return Err(fail(format!("{} is another drive or subvolume mounted inside; bloatmap won't delete through it", p.display()))); }
+            if emptying && w != at { return Err(through(&p)); }
             if w.2 == at.2 { stack.push((p, w, w != at)); } // another drive mounted there stays where it is
         }
         rules.refusal_below(&shown, &names, subvol)?;
@@ -216,18 +225,20 @@ fn unprotected(p: &Path) -> Result<()> {
     not_vital(p)?;
     not_backup(p)?;
     // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
-    let p_real = real(p);
-    if let Some(m) = mount_points().into_iter().find(|m| m.starts_with(&p_real) && *m != p_real) {
+    if let Some(m) = mounted_in(&real(p))? {
         return Err(fail(format!("{} in it is another drive or mount, and that would go along. Unmount it first", m.display())));
     }
     nothing_protected_inside(p, false)
 }
 
-/// Everything mounted right now.
-fn mount_points() -> Vec<PathBuf> {
-    let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    text.split(|&b| b == b'\n').filter_map(|l| l.split(|&b| b == b' ').nth(4)).map(unescape_mount).collect()
+/// Everything mounted right now. Not being able to tell is an error, not "nothing".
+fn mount_points() -> Result<Vec<PathBuf>> {
+    let text = std::fs::read("/proc/self/mountinfo").map_err(|e| fail(format!("can't tell what's mounted where, so nothing is changed ({e})")))?;
+    Ok(text.split(|&b| b == b'\n').filter_map(|l| l.split(|&b| b == b' ').nth(4)).map(unescape_mount).collect())
 }
+
+/// Something mounted below `real` (a real path), if there is.
+fn mounted_in(real: &Path) -> Result<Option<PathBuf>> { Ok(mount_points()?.into_iter().find(|m| m.starts_with(real) && m != real)) }
 
 /// A path as the kernel writes it in its lists: space, tab, newline and backslash as `\040` and so on.
 fn unescape_mount(s: &[u8]) -> PathBuf {
@@ -245,6 +256,18 @@ fn unescape_mount(s: &[u8]) -> PathBuf {
 
 /// The same question about a path from the window, before the first of several items is changed.
 pub(crate) fn may_change(path: &Path) -> Result<()> { pinned([path], |[p]| unprotected(p)) }
+
+/// And whether it may be deleted, by you: what needs root is known before anything is gone.
+pub(crate) fn may_delete(path: &Path) -> Result<()> { pinned([path], |[p]| deletable(p)) }
+
+fn deletable(p: &Path) -> Result<()> {
+    not_vital(p)?;
+    not_backup(p)?;
+    guard(p)?;
+    nothing_protected_inside(p, true)?;
+    // Else your own files in it would be gone by the time a password is asked for, also if you then say no.
+    removable(p)
+}
 
 /// `p` with its parent folder's symlinks resolved, so "is this inside that" checks can't be fooled.
 fn real(p: &Path) -> PathBuf {
@@ -431,7 +454,7 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// Whether your permissions let you remove `top` and everything in it, asked before an hour of copying.
+/// Whether your permissions let you remove `top` and everything in it, asked before the first of it goes.
 fn removable(top: &Path) -> Result<()> {
     use rustix::fs::{accessat, Access, AtFlags, CWD};
     use rustix::io::Errno;
@@ -440,7 +463,7 @@ fn removable(top: &Path) -> Result<()> {
     let may_empty = |d: &Path| match accessat(CWD, d, Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS) {
         Ok(()) => Ok(()),
         Err(Errno::ACCESS | Errno::PERM) => Err(no(d)),
-        Err(Errno::ROFS) => Err(fail("the drive it's on is read-only, so it can be copied but not moved")),
+        Err(Errno::ROFS) => Err(fail("the drive it's on is read-only: things there can be copied, but not moved or deleted")),
         Err(e) => Err(Error::from(e).into()),
     };
     // In a sticky folder like /tmp, only the owner of a file (or of the folder) may remove it.
@@ -711,6 +734,12 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
         copy_xattrs(src.as_fd(), out.as_fd(), owned, privileged); // after the contents: writing clears capabilities
         chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st));
+        // Some shares (sshfs) only say now that they couldn't keep what was written.
+        // SAFETY: the handle is ours, and into_raw_fd means nobody else closes it.
+        if unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(out)) } != 0 {
+            let e = Error::last_os_error();
+            if e.kind() != ErrorKind::Interrupted { return Err(e); }
+        }
         // As it was before the first byte was read: a change since then shows, also one while copying.
         Ok(Copied::Item(Stamp::of(&st)))
     }
@@ -719,10 +748,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
 pub fn delete(path: &Path) -> Result<Change> {
     let in_trash = trash::item(path).filter(|(item, _)| item == path);
     pinned([path], |[p]| {
-        not_vital(p)?;
-        not_backup(p)?;
-        guard(p)?;
-        nothing_protected_inside(p, true)?;
+        deletable(p)?;
         // Stopped by permissions partway: finishing as root is still what was asked for.
         // A single file is there or gone; of a folder, some may be gone already.
         let is_dir = std::fs::symlink_metadata(p)?.is_dir();
@@ -1086,7 +1112,11 @@ impl AsRoot {
         let (unlocks, list): (Vec<_>, Vec<_>) = list.iter().partition(|op| matches!(op, AsRoot::Unlock(..)));
         for op in unlocks { let _ = op.run(); } // expired: what's in that backup is refused below, the rest isn't its business
         if list.len() > 1 {
-            for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p).map_err(|e| op.named(e))?; } }
+            for op in &list { match op {
+                AsRoot::Delete(p) => may_delete(p),
+                AsRoot::Rename(p, _) | AsRoot::Move(p, _) => may_change(p),
+                _ => Ok(()),
+            }.map_err(|e| op.named(e))?; }
         }
         list.iter().try_for_each(|op| {
             op.run().map_err(|e| { let e = Fail { partial: e.partial || changed, ..e }; if list.len() > 1 { op.named(e) } else { e } })?;
@@ -1292,8 +1322,14 @@ fn a_refused_delete_says_whether_something_may_be_gone() {
     if std::fs::write(t.join("closed/probe"), "").is_err() { // else a drive without permissions
         let e = delete(&t.join("closed/f")).unwrap_err();
         assert!(e.denied && !e.partial, "a file is still all there");
-        let e = delete(&t.join("closed")).unwrap_err();
-        assert!(e.denied && e.partial);
+        // Your own files next to it, in a folder you may change, aren't gone before the password either.
+        std::fs::create_dir(t.join("open")).unwrap();
+        std::fs::write(t.join("open/mine"), "m").unwrap();
+        for p in [t.join("closed"), t.clone()] {
+            let e = delete(&p).unwrap_err();
+            assert!(e.denied && !e.partial, "{}: {}", p.display(), e.msg);
+        }
+        assert!(t.join("closed/f").exists() && t.join("closed/sub").exists() && t.join("open/mine").exists());
     }
     mode(0o755);
     std::fs::remove_dir_all(&t).unwrap();
@@ -1327,7 +1363,7 @@ fn undo_goes_on_without_what_is_gone() {
 #[test]
 fn mount_points_are_read_like_the_kernel_writes_them() {
     assert_eq!(unescape_mount(br"/mnt/My\040Disk\134x\0a"), Path::new(r"/mnt/My Disk\x\0a"));
-    assert!(mount_points().iter().any(|m| m == Path::new("/proc")));
+    assert!(mount_points().unwrap().iter().any(|m| m == Path::new("/proc")));
 }
 
 #[test]

@@ -263,6 +263,7 @@ fn running(done: &str) -> String {
 
 /// The work of `App::run_batch`, apart from the window so tests can run it. `as_root` asks for the password.
 /// `check`: whether an item may be changed at all. With several, that's asked about each before the first is changed.
+// shortcut: when moving, `check` doesn't know about the destination, so a mix can need a second yes and password.
 pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> ops::Result<()>, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
          root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> (usize, Option<ops::Fail>)) -> Done {
     let mut all = ops::Change { removed: vec![], added: vec![] };
@@ -270,11 +271,19 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> o
     let mut begun = vec![]; // items left for root that may be partly done already
     let n = paths.len();
     let name = |p: &Path, e: ops::Fail| if n == 1 { e } else { ops::Fail { msg: format!("“{}”: {}", disp(p), e.msg), ..e } };
+    let mut first = vec![]; // what only root can check
     if n > 1 {
-        // Not readable without a password: `each` finds that too, and root checks again.
-        for p in paths { if let Err(e) = check(p) && !e.denied { return Err(name(p, e)); } }
+        for p in paths { match check(p) { Err(e) if e.denied => first.push(p), r => r.map_err(|e| name(p, e))? } }
     }
-    for p in paths {
+    // Those go first: root may find a backup in one, or you may say no, and then nothing else is touched either.
+    if !is_root && let Some(op) = &root && !first.is_empty() {
+        let ops: Vec<_> = first.iter().map(|p| op(p.to_path_buf())).collect();
+        let (k, e) = as_root(&ops);
+        for op in &ops[..k] { let c = op.change(); all.removed.extend(c.removed); all.added.extend(c.added); ok += 1; }
+        warn = e;
+    } else { first.clear(); }
+    for p in paths.iter().filter(|p| !first.contains(p)) {
+        if warn.is_some() { break; }
         match each(p) {
             Ok((c, u)) => { all.removed.extend(c.removed); all.added.extend(c.added); undos.extend(u); ok += 1; }
             Err(e) if e.denied && !is_root && root.is_some() => { if e.partial { begun.push(p.clone()); } later.push(root.as_ref().unwrap()(p.clone())); }
@@ -1255,7 +1264,7 @@ impl App {
                 }
             }
             Ask::Delete { paths, .. } => {
-                self.run_batch((format!("Deleted {}", what(&paths)), "Couldn't delete"), paths, None, ops::may_change, |p| ops::delete(p).map(|c| (c, None)),
+                self.run_batch((format!("Deleted {}", what(&paths)), "Couldn't delete"), paths, None, ops::may_delete, |p| ops::delete(p).map(|c| (c, None)),
                     Some(Box::new(ops::AsRoot::Delete)));
             }
         }
@@ -1339,7 +1348,7 @@ impl App {
         });
         if answer.is_none() && resp.should_close() { answer = Some(false); }
         if let Some(yes) = answer && let Some(((ops, tx), _)) = self.root_ask.take() {
-            if yes && let Some(op) = &mut self.op { op.root = ops.len(); }
+            if yes && let Some(op) = &mut self.op { op.root += ops.len(); }
             let _ = tx.send(yes);
         }
     }
@@ -2706,6 +2715,15 @@ fn batch_stops_at_the_first_failure_and_asks_once_for_the_rest() {
     let check = |p: &Path| if disp(p) == "x" { Err(ops::Fail { msg: "a backup".into(), partial: false, denied: false }) } else { Ok(()) };
     let e = batch(&p(&["a", "x"]), false, check, |_: &Path| panic!("changed something first"), root(), yes).err().unwrap();
     assert!(e.msg.contains("“x”") && e.msg.contains("a backup") && !e.partial, "{}", e.msg);
+
+    // What only root can look into goes first: if root finds a backup there, your own items are still untouched.
+    let closed = |p: &Path| if disp(p).starts_with('r') { Err(ops::Fail { msg: "permission".into(), partial: false, denied: true }) } else { Ok(()) };
+    let backup = |ops: &[ops::AsRoot]| { assert_eq!(ops.len(), 1); (0, Some(ops::Fail { msg: "a backup".into(), partial: false, denied: false })) };
+    let e = batch(&p(&["a", "r1", "b"]), false, closed, |_: &Path| panic!("changed something first"), root(), backup).err().unwrap();
+    assert!(e.msg == "a backup" && !e.partial, "{}", e.msg);
+    let (c, u, warn) = batch(&p(&["a", "r1", "b", "r2"]), false, closed, each, root(), yes).unwrap();
+    assert_eq!((c.removed, warn.is_none()), (p(&["r1", "r2", "a", "b"]), true));
+    assert!(matches!(u, Some(ops::Undo::Batch(ref v)) if v.len() == 2));
 
     assert!(batch(&p(&["x", "a"]), false, fine, each, root(), yes).is_err(), "nothing done: a plain error");
     let (c, _, warn) = batch(&p(&["a", "r1", "r2"]), false, fine, each, root(), no).unwrap();

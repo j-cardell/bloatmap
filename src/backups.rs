@@ -107,12 +107,23 @@ fn check_one(a: &Path, rsnapshot: &[PathBuf]) -> Result<Option<Found>> {
         Err(e) if e.kind() == ErrorKind::PermissionDenied && a.join("config").is_symlink() => false,
         r => r?,
     };
-    match starts_with(&a.join("README"), b"This is a Borg Backup repository") {
+    let readme = a.join("README");
+    // Without "Backup" from Borg 1.0, and repositories keep the file they were made with.
+    match starts_with(&readme, b"This is a Borg Backup repository").and_then(|yes| Ok(yes || starts_with(&readme, b"This is a Borg repository")?)) {
         Ok(true) => return found(Tier::Locked, "a Borg backup repository"),
         Ok(false) => {}
         // Someone's private README, with nothing else of Borg's beside it.
         Err(e) if e.kind() == ErrorKind::PermissionDenied && !config => {}
         Err(e) => return Err(e),
+    }
+    // Borg 2 says it in its `config` folder. Anyone can have a private folder of that name: not a sign by itself.
+    for (f, text) in [("config/config", &b"# This is a Borg Backup repository"[..]), ("config/readme", b"This is a Borg Backup repository")] {
+        match starts_with(&a.join(f), text) {
+            Ok(true) => return found(Tier::Locked, "a Borg backup repository"),
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
     }
     if config {
         let mut all = true;
@@ -394,6 +405,8 @@ fn recognizes_backup_layouts() {
     mk("bit/backintime/host/user/1/20261212-100000-123/backup/etc"); touch("bit/backintime/host/user/1/20261212-100000-123/fileinfo.bz2", "");
     mk(".snapshots/42/snapshot/usr"); touch(".snapshots/42/info.xml", "<snapshot/>");
     mk("borg/data/0"); touch("borg/README", "This is a Borg Backup repository.\nSee https://borgbackup.readthedocs.io/\n"); touch("borg/config", "[repository]\n");
+    mk("borg10/data/0"); touch("borg10/README", "This is a Borg repository\n"); touch("borg10/config", "[repository]\n"); // as Borg 1.0 made them
+    mk("borg2/config"); mk("borg2/packs"); touch("borg2/config/config", "# This is a Borg Backup repository.\n# See https://borgbackup.readthedocs.io/\n\n[repository]\nversion = 5\n");
     for d in ["keys", "snapshots", "data", "index"] { mk(&format!("restic/{d}")); } touch("restic/config", "x");
     mk("kopia/p0"); touch("kopia/kopia.repository.f", "{}");
     mk("pool/.zfs/snapshot/daily-1/etc");
@@ -410,7 +423,7 @@ fn recognizes_backup_layouts() {
     assert_eq!(tier("timeshift/snapshots/2026-12-12_10-00-01/localhost/home"), Some((Guarded, "a Timeshift backup".into())));
     assert_eq!(tier("bit/backintime/host/user/1/20261212-100000-123/backup/etc"), Some((Guarded, "a Back In Time snapshot".into())));
     assert_eq!(tier(".snapshots/42/snapshot/usr"), Some((Locked, "a Snapper snapshot".into())));
-    assert_eq!(tier("borg/data/0"), Some((Locked, "a Borg backup repository".into())));
+    for p in ["borg/data/0", "borg10/data/0", "borg2/packs"] { assert_eq!(tier(p), Some((Locked, "a Borg backup repository".into())), "{p}"); }
     assert_eq!(tier("restic/data"), Some((Locked, "a restic backup repository".into())));
     assert_eq!(tier("kopia/p0"), Some((Locked, "a Kopia backup repository".into())));
     assert_eq!(tier("pool/.zfs/snapshot/daily-1/etc"), Some((Locked, "a ZFS snapshot".into())));
