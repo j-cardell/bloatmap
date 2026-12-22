@@ -12,6 +12,7 @@ set -euo pipefail
 PKGS="dosfstools exfatprogs xfsprogs btrfs-progs f2fs-tools ntfsprogs nfs-utils util-linux samba cifs-utils iproute-tc nftables"
 
 if [ "${1:-}" = inside ]; then # in the VM, as root
+    [ -d /bloatmap-throwaway ] || { echo "\"inside\" is only for the throwaway VM that this script starts: run it without arguments" >&2; exit 1; }
     FS=${FS:-ext4 xfs btrfs btrfs-full f2fs vfat exfat ntfs3 nfs nfs3 smb}
     rpm -q $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null || dnf -y -q install $PKGS "kernel-modules-extra-$(uname -r)" >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice
@@ -232,5 +233,5 @@ boot "$tools"
 "${ssh[@]}" "sudo tee /attack.sh >/dev/null" < packaging/attack.sh
 "${ssh[@]}" "sudo tee /fs-matrix.sh >/dev/null" < packaging/fs-matrix.sh
 echo "VM: $("${ssh[@]}" 'uname -r; grep PRETTY /etc/os-release' | tr '\n' ' ')"
-"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo FS='$FS' FLAKY='${FLAKY:-}' STALL='${STALL:-}' bash /fs-matrix.sh inside" || {
+"${ssh[@]}" -o ServerAliveInterval=10 -o ServerAliveCountMax=30 "sudo mkdir -p /bloatmap-throwaway && sudo FS='$FS' FLAKY='${FLAKY:-}' STALL='${STALL:-}' bash /fs-matrix.sh inside" || {
     r=$?; echo "-- VM console, last lines:"; tail -25 "$w/console.log"; exit $r; }

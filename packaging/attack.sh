@@ -4,6 +4,7 @@
 #   packaging/attack.sh
 set -euo pipefail
 if [ "${1:-}" = inside ]; then
+    [ -d /bloatmap-throwaway ] || { echo "\"inside\" is only for the throwaway container that this script starts: run it without arguments" >&2; exit 1; }
     command -v runuser >/dev/null || dnf -y -q install util-linux >/dev/null
     id alice >/dev/null 2>&1 || useradd -u 1000 alice; id mallory >/dev/null 2>&1 || useradd -u 1001 mallory
     mkdir -p /data /mnt/small /mnt/shared
@@ -70,5 +71,5 @@ if [ "${1:-}" = inside ]; then
 fi
 cd "$(dirname "$0")/.."
 bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
-podman run --rm --privileged -v "$bin":/t:ro -v "$PWD/packaging/attack.sh":/attack.sh:ro \
+podman run --rm --privileged --tmpfs /bloatmap-throwaway -v "$bin":/t:ro -v "$PWD/packaging/attack.sh":/attack.sh:ro \
     docker.io/library/fedora:latest bash /attack.sh inside
