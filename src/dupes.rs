@@ -61,7 +61,8 @@ fn find_here(t: &Tree, root: usize, job: &Job) -> Option<Vec<Group>> {
             job.unread.fetch_add(1, Relaxed);
             return None;
         };
-        (FileType::from_raw_mode(st.stx_mode as u32) == FileType::RegularFile && st.stx_blocks * 512 >= MIN_SIZE)
+        (FileType::from_raw_mode(st.stx_mode as u32) == FileType::RegularFile && st.stx_blocks * 512 >= MIN_SIZE
+            && st.stx_size >= MIN_SIZE) // a file can have space reserved and nothing in it
             .then_some((st.stx_size, (st.stx_dev_major, st.stx_dev_minor, st.stx_ino), p, st.stx_blocks * 512))
     }).collect();
     if job.cancel.load(Relaxed) { return None; }
@@ -415,5 +416,17 @@ fn every_set_of_copies_counts() {
         .map(|g| { let mut v: Vec<String> = g.copies.iter().map(|c| c.paths[0].file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v }).collect();
     g.sort();
     assert_eq!(g, [["a1", "a2"], ["b1", "b2"], ["c1", "c2"]]);
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn reserved_space_is_not_a_copy() {
+    let t = crate::test_dir("dupes-reserved");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(&t).unwrap();
+    for n in ["a", "b"] { std::fs::write(t.join(n), "").unwrap(); }
+    let ok = ["a", "b"].iter().all(|n| std::process::Command::new("fallocate").args(["-n", "-l", "2M"]).arg(t.join(n)).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()));
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    if ok { assert!(find(&tree, 0, &Job::default()).unwrap().is_empty(), "two empty files"); }
     std::fs::remove_dir_all(&t).unwrap();
 }

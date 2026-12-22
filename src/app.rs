@@ -89,6 +89,7 @@ struct Dupes {
     groups: Vec<(crate::dupes::Group, MergeState)>,
     done: bool,
     open: bool,
+    cancelled: Option<Instant>, // when a search was told to stop
     closed_merging: bool, // the window was closed during a merge
     merging: Option<Receiver<(usize, crate::dupes::Group, Option<String>)>>, // the group afterwards, and what went wrong
 }
@@ -161,12 +162,15 @@ pub struct App {
     relaunch: Option<Receiver<std::io::Result<bool>>>,
     op: Option<Op>,
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
+    undo_older: bool, // the last operation can't be undone, so Ctrl+Z would hit one before it: say so first
     undo_new: bool, // whether the last operation put something on it (what root did isn't there)
     ask: Option<Ask>,
+    ask_focused: Option<(std::mem::Discriminant<Ask>, bool)>, // the dialog whose text box had its turn
     root_asks: (Sender<actions::RootAsk>, Receiver<actions::RootAsk>), // from the operation's thread, which waits for the answer
     root_ask: Option<(actions::RootAsk, Instant)>, // the one on screen, and since when
     settings: Settings,
-    saved: Settings, // what's on disk; saved again when `settings` differs
+    applied: Settings, // what they were the last time they changed
+    saved: Settings, // what's on disk
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
     focus_goto: bool,
     typing: bool, // a text box or button had the keyboard when the last frame began
@@ -245,7 +249,8 @@ type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, O
 type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
 // `label`: what an undo it returns is listed as (Ctrl+Z puts back what it couldn't undo under the old name).
 // `n`: how many items it's about. `root`: how many of them you let it do as root.
-struct Op { done: String, fail: String, label: String, n: usize, root: usize, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+struct Op { done: String, fail: String, label: String, n: usize, root: usize, involved: Vec<PathBuf>, rx: Receiver<(OpResult, OwnWork)> }
+type OwnWork = Vec<(PathBuf, ops::Seen, ops::Seen)>; // see `ops::own_work`
 
 /// How a key found its item: under the pointer on the map or in the folder list, or named by an open right-click menu.
 #[derive(Clone, Copy, PartialEq)]
@@ -266,6 +271,15 @@ fn running(done: &str) -> String {
 // shortcut: when moving, `check` doesn't know about the destination, so a mix can need a second yes and password.
 pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> ops::Result<()>, each: impl Fn(&Path) -> ops::Result<(ops::Change, Option<ops::Undo>)>,
          root: Option<Box<dyn Fn(PathBuf) -> ops::AsRoot + Send>>, as_root: impl Fn(&[ops::AsRoot]) -> (usize, Option<ops::Fail>)) -> Done {
+    // Root doesn't know where your trash is, so the notes of what it deletes there are removed here.
+    let as_root = |ops: &[ops::AsRoot]| {
+        let notes: Vec<_> = ops.iter().map(|op| match op { ops::AsRoot::Delete(p) => crate::trash::item(p).filter(|(item, _)| item == p), _ => None }).collect();
+        let r = as_root(ops);
+        for (_, info) in notes.iter().take(r.0).flatten() {
+            if let Err(e) = std::fs::remove_file(info) && e.kind() != std::io::ErrorKind::NotFound { log(&format!("couldn't remove the trash's note {}: {e}", info.display())); }
+        }
+        r
+    };
     let mut all = ops::Change { removed: vec![], added: vec![] };
     let (mut undos, mut later, mut ok, mut warn) = (vec![], vec![], 0, None);
     let mut begun = vec![]; // items left for root that may be partly done already
@@ -504,6 +518,103 @@ fn a_folder_made_after_the_scan_is_looked_up_near_it() {
     std::fs::remove_dir_all(&t).unwrap();
 }
 
+/// What to scan when asked for `path`. If that's `part` of the map of `top` but has become a symlink or had a drive
+/// mounted on it, it isn't part of it any more: then all of `top`. Links on the way to a whole scan are resolved,
+/// because what operations change is reported by real path.
+fn to_scan(path: PathBuf, top: &Path, part: bool) -> PathBuf {
+    if part && !path.is_symlink() && scan::same_mount(top, &path) { return path; }
+    let whole = if part { top.into() } else { path };
+    std::fs::canonicalize(&whole).unwrap_or(whole)
+}
+
+#[test]
+fn a_part_that_leads_elsewhere_is_not_scanned_into_the_map() {
+    let t = crate::test_dir("to-scan");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("top/a")).unwrap();
+    std::fs::create_dir(t.join("other")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    let top = t.join("top");
+    assert_eq!(to_scan(top.join("a"), &top, true), top.join("a"));
+    std::fs::remove_dir(top.join("a")).unwrap();
+    std::os::unix::fs::symlink(t.join("other"), top.join("a")).unwrap();
+    assert_eq!(to_scan(top.join("a"), &top, true), top);
+    assert_eq!(to_scan(top.join("a"), &top, false), t.join("other"), "opened by itself: where the link leads");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+/// Change the map `full` as an operation changed the disk. Returns the folders to scan again, because something
+/// went into one inside them that the map doesn't have.
+fn patch(full: &mut Tree, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) -> Vec<usize> {
+    for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
+    let mut dirs = vec![];
+    for (p, sub) in added {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+        dirs.push(dir.to_path_buf());
+        // Nothing is ever overwritten, so what the map has there was already gone.
+        if let Some(i) = full.find(&p).filter(|&i| i != 0) { full.remove(i); }
+        if let Some(d) = full.find(dir).filter(|&d| full.is_dir(d) && full.nodes[d].flags & SKIPPED == 0) {
+            full.add_child(d, std::os::unix::ffi::OsStrExt::as_bytes(name), sub);
+        }
+    }
+    full.settle_links();
+    // Only now: all of the above moves nodes around.
+    let mut missed: Vec<_> = dirs.iter().filter_map(|d| new_since(full, d)).collect();
+    missed.sort_unstable();
+    missed.dedup();
+    missed
+}
+
+#[test]
+fn patching_the_map_matches_the_disk() {
+    let t = crate::test_dir("patch");
+    let _ = std::fs::remove_dir_all(&t);
+    for d in ["p", "q"] { std::fs::create_dir_all(t.join(d)).unwrap(); }
+    let t = std::fs::canonicalize(&t).unwrap();
+    let put = |p: &str, kb: usize| { std::fs::write(t.join(p), vec![1u8; kb << 10]).unwrap(); std::fs::File::open(t.join(p)).unwrap().sync_all().unwrap(); };
+    let now = || scan::scan(&t, &Default::default()).unwrap();
+    let item = |p: &str| (t.join(p), scan::scan_item(&t.join(p)).unwrap());
+    put("p/big", 500);
+    put("q/big", 400);
+    let mut m = now();
+    // Something into a new folder in p, then q becomes the bigger one: it's still p that has to be looked at.
+    std::fs::create_dir(t.join("p/new")).unwrap();
+    put("p/new/f", 8);
+    put("q/f2", 200);
+    let missed = patch(&mut m, &[], vec![item("p/new/f"), item("q/f2")]);
+    assert_eq!(missed.iter().map(|&i| m.path(i)).collect::<Vec<_>>(), [t.join("p")]);
+    // The name was free on disk, though the map still had something there.
+    let mut m = now();
+    std::fs::remove_file(t.join("q/big")).unwrap();
+    std::fs::rename(t.join("q/f2"), t.join("q/big")).unwrap();
+    patch(&mut m, &[t.join("q/f2")], vec![item("q/big")]);
+    assert_eq!(m.nodes[0].size, now().nodes[0].size);
+    // Many into one folder: its list isn't copied each time.
+    for k in 0..60 { put(&format!("p/{k}"), 4); }
+    let before = m.nodes.len();
+    patch(&mut m, &[], (0..60).map(|k| item(&format!("p/{k}"))).collect());
+    assert!(m.nodes.len() < before + 70, "{before} -> {}", m.nodes.len());
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+/// Whether `key` went down with exactly these modifiers. Not `key_pressed`: that counts a held key again and again,
+/// and the frame's own modifiers are those at its end, when a quick Shift may be up again.
+fn pressed(events: &[egui::Event], key: egui::Key, with: egui::Modifiers) -> bool {
+    events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && modifiers.matches_exact(with)))
+}
+
+#[test]
+fn keys_count_once_and_only_with_their_modifiers() {
+    use egui::{Key, Modifiers};
+    let ev = |key, repeat, modifiers| [egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers }];
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    assert!(pressed(&ev(Key::Z, false, ctrl), Key::Z, Modifiers::COMMAND));
+    assert!(!pressed(&ev(Key::Z, true, ctrl), Key::Z, Modifiers::COMMAND), "held");
+    assert!(!pressed(&ev(Key::Z, false, ctrl | Modifiers::SHIFT), Key::Z, Modifiers::COMMAND), "redo, elsewhere");
+    assert!(pressed(&ev(Key::Delete, false, Modifiers::SHIFT), Key::Delete, Modifiers::SHIFT));
+    assert!(!pressed(&ev(Key::Delete, false, Modifiers::SHIFT), Key::Delete, Modifiers::NONE), "not to the trash");
+}
+
 /// Whether a node takes up space on the map: an empty folder doesn't.
 fn has_block(t: &Tree, i: usize) -> bool { t.nodes[i].size > 0 && t.nodes[i].flags & SKIPPED == 0 }
 
@@ -664,7 +775,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             drawn: None, part: WHOLE, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
-            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, ask: None, root_asks: channel(), root_ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, undo_older: false, ask: None, ask_focused: None, root_asks: channel(), root_ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, applied: settings.clone(), saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -736,11 +847,13 @@ impl App {
         // Every rescan of a part adds its names, and names past 4 GB would come out as other ones: start over in time.
         if self.full.names.len() > u32::MAX as usize / 2 && target.is_some() { (path, target) = (self.root.clone(), None); }
         self.backups.clear();
+        if let Some(s) = &self.scan { s.progress.cancel.store(true, Relaxed); } // this one takes its place
         let progress = Arc::new(Progress::default());
         let (tx, rx) = channel();
         let p = progress.clone();
         // A deep folder tree recurses deep; the default 2 MiB stack would overflow (see main).
-        let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
+        let (top, part) = (self.root.clone(), target.is_some());
+        let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || { let _ = tx.send(scan::scan(&to_scan(path, &top, part), &p)); });
         self.scan = Some(Scan { progress, rx, started: Instant::now(), target, prev_root: self.root.clone(), cancelled: None });
     }
 
@@ -764,13 +877,14 @@ impl App {
     }
 
     fn finish_scan(&mut self, t: Tree, started: Instant, target: Option<usize>) {
-        match target {
+        match target.filter(|&i| self.full.path(i) == t.root_path) { // see `to_scan`
             // `i` indexes `full` (callers map view indices to `full` first). It still does: operations, which
             // move nodes around, and scans never run at the same time (`busy`).
             Some(i) => { let full = Arc::make_mut(&mut self.full); full.splice(i, t); full.settle_links(); }
             None => {
                 // Another folder than before: start at its top, not zoomed into the one you came from.
                 if self.full.root_path != t.root_path { self.tree = Arc::default(); }
+                self.root = t.root_path.clone();
                 self.full = Arc::new(t);
                 self.scan_secs = started.elapsed().as_secs_f32();
                 self.scanned_root();
@@ -962,7 +1076,8 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Interface size");
-                ui.add(egui::Slider::new(&mut s.scale, 0.75..=1.75).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                ui.add(egui::Slider::new(&mut s.scale, 0.75..=1.75).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)));
                 ui.end_row();
                 ui.label("Sizes");
                 ui.horizontal(|ui| {
@@ -1040,15 +1155,18 @@ impl App {
         if self.busy() { return self.wait(); } // a scan began while a dialog was open
         let (tx, rx) = channel();
         let root = self.full.root_path.clone();
+        let (older, on): (Vec<_>, _) = (self.undo.iter().flat_map(|(_, u)| u.folders()).collect(), involved.clone());
         // Copying and scanning go one call deeper per folder.
         let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || {
-            let r = f().map(|(c, u, warn)| {
+            let (r, work) = ops::own_work(&older, &on, f);
+            let r = r.map(|(c, u, warn)| {
                 // Scan what appeared inside the scanned folder now, off the UI thread.
-                let added = c.added.into_iter().map(|p| backups::real_path(&p)).filter(|p| p.starts_with(&root) && *p != root)
+                // Not what went to a drive mounted there since: that one isn't on this map.
+                let added = c.added.into_iter().map(|p| backups::real_path(&p)).filter(|p| p.starts_with(&root) && *p != root && scan::same_mount(&root, p.parent().unwrap_or(p)))
                     .filter_map(|p| scan::scan_item(&p).ok().map(|t| (p, t))).collect();
-                (c.removed, added, u, warn)
+                (c.removed.iter().map(|p| backups::real_path(p)).collect(), added, u, warn)
             });
-            let _ = tx.send(r);
+            let _ = tx.send((r, work));
         });
         self.op = Some(Op { label: done.clone(), n: 1, root: 0, done, fail, involved, rx });
     }
@@ -1075,38 +1193,29 @@ impl App {
         let mut kept = self.kept();
         if let ([from], [(to, _)]) = (removed, &added[..]) && from.parent() == to.parent() { kept.renamed(from, to); }
         self.tree = Arc::default(); // the view may share `full`: let go so make_mut doesn't copy millions of nodes
-        let full = Arc::make_mut(&mut self.full);
-        for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
-        let mut missed = vec![];
-        for (p, sub) in added {
-            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
-            missed.extend(new_since(full, dir));
-            if full.find(&p).is_none() && let Some(d) = full.find(dir).filter(|&d| full.is_dir(d) && full.nodes[d].flags & SKIPPED == 0) {
-                full.add_child(d, std::os::unix::ffi::OsStrExt::as_bytes(name), sub);
-            }
-        }
-        full.settle_links();
+        let missed = patch(Arc::make_mut(&mut self.full), removed, added);
         self.reclassify();
         self.show_at(self.filter, kept);
-        missed.sort_unstable();
-        missed.dedup();
         missed
     }
 
     fn poll_op(&mut self, ctx: &egui::Context) {
         if let Ok(q) = self.root_asks.1.try_recv() { self.root_ask = Some((q, Instant::now())); }
         let Some(op) = &self.op else { return };
-        let r = match op.rx.try_recv() {
+        let (r, work) = match op.rx.try_recv() {
             Ok(r) => r,
             Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint_after(Duration::from_millis(50)); return; }
-            Err(_) => Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true, denied: false }),
+            Err(_) => (Err(ops::Fail { msg: "the operation stopped unexpectedly".into(), partial: true, denied: false }), vec![]),
         };
         let op = self.op.take().unwrap();
+        for (_, u) in &mut self.undo { u.catch_up(&work); }
         self.backups.clear(); // what was a backup may have moved, or a folder became one
         match r {
             Ok((removed, added, undo, warn)) => {
                 let missed = if removed.is_empty() && added.is_empty() { vec![] } else { self.apply(&removed, added) };
                 self.undo_new = undo.is_some();
+                // An undo is listed under another name than its own message.
+                self.undo_older = undo.is_none() && op.label == op.done;
                 if let Some(u) = undo {
                     // What root did, or what never happened, isn't in it.
                     let label = if u.count() < op.n { format!("{} (only {} of {})", op.label, u.count(), op.n) } else { op.label.clone() };
@@ -1130,7 +1239,7 @@ impl App {
         // Something changed before it failed: the tree can't be trusted there, so look again.
         // One item (and maybe where it went): just that area. Several, possibly far apart: everything.
         if e.partial && op.involved.len() > 2 { self.start_scan(self.root.clone(), None); }
-        else if e.partial { let to = op.involved.last().unwrap().clone(); self.refresh_after_move(&op.involved[0], &to); }
+        else if e.partial { let to = op.involved.last().unwrap().clone(); let to = within({ let to = to.clone(); move || backups::real_path(&to) }).unwrap_or(to); self.refresh_after_move(&op.involved[0], &to); }
     }
 
     /// Which trash "the trash" is: a root window has root's, not yours.
@@ -1163,7 +1272,10 @@ impl App {
     }
 
     /// Whether `p` is in a backup or snapshot. None until the background lookup answers (the window redraws then).
-    fn backup(&mut self, p: &Path) -> Option<Found> { self.backups.get(p).flatten() }
+    fn backup(&mut self, p: &Path) -> Option<Found> {
+        if p.as_os_str().is_empty() { return None; } // a collection is things from several places
+        self.backups.get(p).flatten()
+    }
 
     /// Keys act on what's under the pointer: if that's in a locked backup, say so instead.
     /// Not known yet: go ahead, the operation checks again before changing anything.
@@ -1181,7 +1293,7 @@ impl App {
     fn trash_items(&mut self, items: &[usize], ask: bool) {
         let Some(mut paths) = self.paths_of(items) else { return };
         paths.retain(|p| crate::trash::item(p).is_none()); // already in the trash
-        if paths.is_empty() { return; }
+        if paths.is_empty() { return self.toast("Already in the trash. Shift+Del deletes it for good".into()); }
         if ask || asks_before_trash(self.is_root, self.settings.confirm_trash, paths.len()) { if self.busy() { return self.wait(); } self.ask = Some(Ask::Trash { paths }); } else { self.trash_paths(paths); }
     }
 
@@ -1289,7 +1401,7 @@ impl App {
             ui.heading("Quit now?");
             ui.add_space(6.0);
             ui.label(&work);
-            ui.label("Quitting leaves it half done. What's being moved or copied stays where it was, but a copy that isn't finished stays behind too, as a hidden “.bloatmap-part” item.");
+            ui.label("Quitting leaves it half done. What's being moved or copied stays where it was, or is already complete at the new place. A copy that isn't finished stays behind too, as a hidden “.bloatmap-part” item.");
             if self.op.as_ref().is_some_and(|op| op.root > 0) { ui.label(egui::RichText::new("The part that runs as root goes on by itself.").weak()); }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -1354,12 +1466,17 @@ impl App {
     }
 
     fn ask_dialog(&mut self, ctx: &egui::Context) {
+        let was = self.ask_focused.take();
         let Some(mut ask) = self.ask.take() else { return };
+        // The text box gets the keyboard once, when its dialog appears: after that Tab must be able to leave it.
+        let which = (std::mem::discriminant(&ask), matches!(ask, Ask::Unlock { step: 2.., .. }));
+        let first = was != Some(which);
         let (mut keep, mut go, mut to_trash) = (true, false, false);
         let red = ink(ctx, RED);
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
             ui.set_width(460.0);
-            let mut enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // A question on top of this one gets the keys. Not a held key: it may have been held since before.
+            let mut enter = !self.closing && ui.input(|i| pressed(&i.events, egui::Key::Enter, egui::Modifiers::NONE));
             if self.is_root { ui.colored_label(red, egui::RichText::new("AS ROOT").strong()); }
             match &mut ask {
                 Ask::Unlock { root, what, step, typed } => {
@@ -1378,7 +1495,7 @@ impl App {
                     ui.add_space(8.0);
                     if *step >= 2 {
                         let r = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY).hint_text(&name));
-                        if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                        if first { r.request_focus(); }
                         ui.add_space(8.0);
                     }
                     ui.horizontal(|ui| {
@@ -1406,7 +1523,7 @@ impl App {
                     ui.add_space(6.0);
                     name_list(ui, std::slice::from_ref(path), self.is_root);
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                    if first { r.request_focus(); }
                     let ok = !name.is_empty() && !name.contains('/') && *name != disp(path);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1419,7 +1536,7 @@ impl App {
                     ui.add_space(6.0);
                     name_list(ui, paths, self.is_root);
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
-                    if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                    if first { r.request_focus(); }
                     // Once per change of the text, not every frame: on a network share each look can be slow.
                     // Not a folder yet: look again every 2 s, so a share that comes back is noticed without retyping.
                     let stale = !self.dest_check.1 && self.dest_check.3.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
@@ -1428,7 +1545,7 @@ impl App {
                         self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest), Some(Instant::now()));
                     }
                     if !self.dest_check.1 { ui.ctx().request_repaint_after(Duration::from_secs(2)); }
-                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { caret_to_end(ui.ctx(), r.id, &s); *dest = s; enter = false; } } // Enter picked it: not "go" yet
+                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { caret_to_end(ui.ctx(), r.id, &s); r.request_focus(); *dest = s; enter = false; } } // Enter picked it: not "go" yet
                     let ok = self.dest_check.1;
                     let to = untilde(dest.trim());
                     let blocked = paths.iter().find_map(|p| self.backup(&to.join(p.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f)));
@@ -1463,7 +1580,7 @@ impl App {
         if !keep { self.del_lock = None; return; } // Cancel wins: Enter on a focused Cancel button is a click on it, and also "Enter"
         if go { self.confirm(ask); }
         else if to_trash { if let Ask::Delete { paths, .. } = ask { self.trash_paths(paths); } }
-        else if !resp.should_close() { self.ask = Some(ask); }
+        else if !resp.should_close() { self.ask = Some(ask); self.ask_focused = Some(which); }
         else { self.del_lock = None; }
     }
 
@@ -1546,7 +1663,7 @@ impl App {
         let (tx, rx) = channel();
         let (t, j) = (self.tree.clone(), job.clone());
         std::thread::spawn(move || { let _ = tx.send(crate::dupes::find(&t, 0, &j)); });
-        self.dupes = Some(Dupes { title: format!("Duplicates in {}", self.rel_path(0)), job, rx, groups: vec![], done: false, open: true, merging: None, closed_merging: false });
+        self.dupes = Some(Dupes { title: format!("Duplicates in {}", self.rel_path(0)), job, rx, groups: vec![], done: false, open: true, merging: None, cancelled: None, closed_merging: false });
     }
 
     /// The duplicates window: progress while searching, then groups with Merge buttons.
@@ -1655,6 +1772,11 @@ impl App {
             d.merging = Some(rx);
         }
         if d.merging.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
+        // Stuck on a share that's gone: stop waiting for the search, like for a scan. Its threads end when it answers.
+        if !d.done && d.job.cancel.load(Relaxed) {
+            if d.cancelled.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) { self.dupes = None; return; }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         // Closing the window stops what it was doing; that takes a moment.
         let mut stopped = None;
         if !open && d.busy() { d.job.cancel.store(true, Relaxed); } else if !open {
@@ -1740,10 +1862,11 @@ impl App {
         }
                 // On top of everything and kept inside the window, so long paths can spill over the side panels.
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("card")));
-        let galley = painter.layout_no_wrap(card, egui::FontId::proportional(13.0), Color32::WHITE);
         let screen = ctx.content_rect();
+        // Wrapped: the end of a long path is the name of what Del would act on.
+        let galley = painter.layout(card, egui::FontId::proportional(13.0), Color32::WHITE, (screen.width() - 40.0).max(80.0));
         at.x = at.x.min(screen.max.x - galley.size().x - 20.0).max(screen.min.x + 12.0);
-        at.y = at.y.min(screen.max.y - galley.size().y - 20.0);
+        at.y = at.y.min(screen.max.y - galley.size().y - 20.0).max(screen.min.y + 12.0);
         let bg = Rect::from_min_size(at, galley.size()).expand(9.0);
         painter.rect_filled(bg.translate(egui::vec2(0.0, 3.0)), 9.0, Color32::from_black_alpha(90));
         painter.rect_filled(bg, 9.0, Color32::from_rgba_unmultiplied(24, 26, 32, 240));
@@ -1780,14 +1903,20 @@ impl App {
     /// Del, Shift+Del and F2 on the item under the pointer. On (or inside) a selected item, the first two act on the whole selection.
     /// Whether one of them was pressed.
     fn item_keys(&mut self, ui: &egui::Ui, h: usize, pos: Pos2, aim: Aim) -> bool {
-        // Not `key_pressed`: that counts a held key again and again, each time on whatever is there by then.
-        let pressed = |k| ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k)));
-        let (del, shift, f2) = (pressed(egui::Key::Delete), ui.input(|i| i.modifiers.shift), pressed(egui::Key::F2));
+        let down = |k, m| ui.input(|i| pressed(&i.events, k, m));
+        let shift = down(egui::Key::Delete, egui::Modifiers::SHIFT);
+        let (del, f2) = (shift || down(egui::Key::Delete, egui::Modifiers::NONE), down(egui::Key::F2, egui::Modifiers::NONE));
         if !del && !f2 { return false; }
         let sel = self.selection();
         let in_sel = self.tree.chain(h).iter().any(|a| sel.contains(a));
         if aim == Aim::Map && !(in_sel && del) && self.tree.chain(self.focus).contains(&h) {
             self.toast("Files too small to draw here. Zoom in, or point at one in the folder list".into());
+            return true;
+        }
+        if !(in_sel && del) && !self.editable(h) {
+            self.toast(if h == 0 { "That's the whole view. Pick something in it" }
+                else if self.tree.nodes[h].flags & SKIPPED != 0 { "Snapshots, other drives and folders you can't open can't be changed here" }
+                else { "Some files in this folder are hidden by the filter. Show everything to change the folder" }.into());
             return true;
         }
         let items = if in_sel { sel } else { vec![h] };
@@ -2063,7 +2192,8 @@ impl App {
                 Tier::Hint => { ui.label(egui::RichText::new("Might be a backup, going by its name. Take care.").weak()); }
             }
         }
-        if locked {
+        let part = is_dir && self.filter.hides_files(); // copying takes the hidden files too
+        if locked && i != 0 && !part {
             ui.separator();
             if ui.add_enabled(!self.busy(), egui::Button::new("Copy to…")).on_hover_text("Copy it out of the backup: the backup itself isn't changed").clicked() {
                 self.ask_move(&[i], true); ui.close();
@@ -2082,9 +2212,9 @@ impl App {
             let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
             if del.clicked() { self.ask_delete(&[i]); ui.close(); }
         }
-        if !locked && i != 0 && is_dir && self.filter.hides_files() {
+        if i != 0 && part {
             ui.separator();
-            ui.label(egui::RichText::new("Filtered view: Show everything to move or delete it").weak());
+            ui.label(egui::RichText::new("Filtered view: Show everything to copy, move or delete it").weak());
         }
         if let Some((item, info)) = crate::trash::item(&path) {
             ui.separator();
@@ -2094,7 +2224,7 @@ impl App {
             if ui.add_enabled(!self.busy(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).clicked() {
                 ui.close();
                 let n = disp(&item);
-                self.run_op(format!("Restored “{n}” to {to}"), format!("Couldn't restore “{n}”"), vec![item.clone()],
+                self.run_op(format!("Restored “{n}” to {to}"), format!("Couldn't restore “{n}”"), std::iter::once(item.clone()).chain(crate::trash::original(&info).ok()).collect(),
                     move || ops::undo(ops::Undo::restore(item, info)).map(|c| (c, None)));
             }
         }
@@ -2212,12 +2342,21 @@ impl eframe::App for App {
         }
         // Before the other things Esc does (clear the selection or filter, cancel a scan).
         if self.keys && self.windows.contains(&true) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { self.windows = [false; 3]; }
-        if self.settings != self.saved {
+        if self.settings != self.applied {
             self.apply_settings(&ctx);
-            if let Err(e) = crate::settings::save(&self.settings, &self.saved) { self.toast(format!("Couldn't save preferences: {e}")); }
-            self.saved = self.settings.clone();
+            // What couldn't be saved is still different from `saved`, so it goes along with the next change.
+            match crate::settings::save(&self.settings, &self.saved) {
+                Ok(()) => self.saved = self.settings.clone(),
+                Err(e) => self.toast(format!("Couldn't save preferences: {e}")),
+            }
+            self.applied = self.settings.clone();
         }
-        if self.keys && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
+        if self.keys && ctx.input(|i| pressed(&i.events, egui::Key::Z, egui::Modifiers::COMMAND)) {
+            match self.undo.last() {
+                Some((label, _)) if self.undo_older && !self.busy() => { let msg = format!("The last thing can't be undone. Ctrl+Z again undoes: {label}"); self.undo_older = false; self.toast(msg); }
+                _ => self.undo_last(),
+            }
+        }
 
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
@@ -2271,7 +2410,7 @@ impl eframe::App for App {
         // The root instance from "Rescan as root" runs on its own: only a failed start is reported here.
         if let Some(rx) = &self.relaunch {
             match rx.try_recv() {
-                Ok(Ok(true)) => self.relaunch = None,
+                Ok(Ok(true)) => { self.relaunch = None; self.toast("The root window is closed. If you changed something there, F5 shows it here".into()); }
                 Ok(Ok(false)) => { self.relaunch = None; self.toast("Root scan cancelled".into()); }
                 Ok(Err(e)) => { self.relaunch = None; self.report(&format!("Rescan as root: {e}")); }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.relaunch = None; self.report("Rescan as root: it stopped unexpectedly"); }
@@ -2522,7 +2661,8 @@ impl eframe::App for App {
 
             let v = self.view;
             let to_world = |v: [f32; 4], p: Pos2| [v[0] + (p.x - rect.min.x) / rect.width() * v[2], v[1] + (p.y - rect.min.y) / rect.height() * v[3]];
-            if let Some(p) = resp.hover_pos() {
+            // A window too narrow for a map has nothing to zoom, and dividing by its size would lose the view for good.
+            if let Some(p) = resp.hover_pos() && rect.is_positive() {
                 let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
                 let f = zoom_step(v, self.world, (-scroll * 0.003).exp() / pinch);
                 if (f - 1.0).abs() > 1e-4 {
@@ -2533,7 +2673,7 @@ impl eframe::App for App {
                     self.view = self.clamp_view([w[0] - fx * nw, w[1] - fy * nh, nw, nh]);
                 }
             }
-            if resp.dragged_by(egui::PointerButton::Primary) {
+            if resp.dragged_by(egui::PointerButton::Primary) && rect.is_positive() {
                 self.anim = None;
                 let d = resp.drag_delta();
                 self.view[0] -= d.x / rect.width() * self.view[2];
@@ -2795,4 +2935,17 @@ fn age_filter() {
     for (f, folder) in [(Filter::default(), true), (Filter { colls: 1, ..Filter::default() }, true), (year, false), (year_video, false), (Filter { kinds: 1, ..Filter::default() }, false)] {
         assert_eq!((editable(&t, f, 0), editable(&t, f, 1), editable(&t, f, 2)), (false, folder, true), "{f:?}");
     }
+}
+
+#[test]
+fn what_root_deletes_from_your_trash_leaves_no_note() {
+    let t = crate::test_dir("root-notes");
+    let _ = std::fs::remove_dir_all(&t);
+    let (item, info) = (t.join(".Trash-1000/files/x"), t.join(".Trash-1000/info/x.trashinfo"));
+    for f in [&item, &info] { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, "1").unwrap(); }
+    let denied = |_: &Path| Err(ops::Fail { msg: "no".into(), partial: false, denied: true });
+    let go = |ok: usize| batch(std::slice::from_ref(&item), false, |_| Ok(()), denied, Some(Box::new(ops::AsRoot::Delete)), |_| (ok, (ok == 0).then(|| ops::Fail { msg: "no".into(), partial: false, denied: false })));
+    assert!(go(0).is_err() && info.exists(), "still there, so is its note");
+    assert!(go(1).is_ok() && !info.exists());
+    std::fs::remove_dir_all(&t).unwrap();
 }

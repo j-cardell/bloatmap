@@ -19,7 +19,7 @@ pub enum Undo { Restore { item: PathBuf, info: PathBuf, seen: Option<Seen> }, Mo
 /// How an item looked right after the operation: undo is about that one, not about whatever has its name by then.
 /// For a folder that's whether something was added to or taken from its top level. No inode or device number
 /// (some shares make those up, mounting again changes them), and times are what the drive makes of them.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Seen { kind: std::fs::FileType, size: u64, modified: i64 }
 
 impl Seen {
@@ -35,13 +35,45 @@ impl Undo {
     pub fn back(now: PathBuf, was: PathBuf) -> Undo { Undo::MoveBack { seen: Seen::of(&now).ok(), now, was } }
     pub fn paths(&self) -> Vec<PathBuf> {
         match self {
-            Undo::Restore { item, .. } => vec![item.clone()],
+            Undo::Restore { item, info, .. } => std::iter::once(item.clone()).chain(trash::original(info).ok()).collect(),
             Undo::MoveBack { now, was, .. } => vec![now.clone(), was.clone()],
             Undo::Batch(us) => us.iter().flat_map(Undo::paths).collect(),
         }
     }
+    /// The folders it would bring back, and how they looked.
+    pub fn folders(&self) -> Vec<(PathBuf, Seen)> {
+        match self {
+            Undo::Restore { item: p, seen: Some(s), .. } | Undo::MoveBack { now: p, seen: Some(s), .. } if s.kind.is_dir() => vec![(p.clone(), s.clone())],
+            Undo::Batch(us) => us.iter().flat_map(Undo::folders).collect(),
+            _ => vec![],
+        }
+    }
+    /// Take over what `own_work` found out.
+    pub fn catch_up(&mut self, work: &[(PathBuf, Seen, Seen)]) {
+        match self {
+            Undo::Restore { item: p, seen: Some(s), .. } | Undo::MoveBack { now: p, seen: Some(s), .. } =>
+                if let Some((.., after)) = work.iter().find(|(q, before, _)| q == p && s.still(before)) { *s = after.clone(); },
+            Undo::Batch(us) => us.iter_mut().for_each(|u| u.catch_up(work)),
+            _ => {}
+        }
+    }
     /// How many items it brings back.
     pub fn count(&self) -> usize { if let Undo::Batch(us) = self { us.len() } else { 1 } }
+}
+
+/// Run `f`, an operation of ours on the items `on`. It changes the folders they're in too, and an older undo of
+/// such a folder mustn't take that for someone else's doing: returns how those of `older` looked before and after.
+/// Not any that had been changed already.
+// shortcut: a folder renamed twice is only followed under its newest name; undoing the first rename may then refuse.
+pub fn own_work<T>(older: &[(PathBuf, Seen)], on: &[PathBuf], f: impl FnOnce() -> T) -> (T, Vec<(PathBuf, Seen, Seen)>) {
+    if older.is_empty() { return (f(), vec![]); }
+    let dirs: std::collections::HashSet<&Path> = on.iter().filter_map(|p| p.parent()).collect();
+    let dirs: Vec<PathBuf> = dirs.into_iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect();
+    // By name first: an older one may be on a share that has stopped answering.
+    let ours: Vec<_> = older.iter().filter(|(p, s)| dirs.iter().any(|d| d.file_name() == p.file_name() && *d == crate::backups::real_path(p))
+        && Seen::of(p).is_ok_and(|now| s.still(&now))).collect();
+    let r = f();
+    (r, ours.into_iter().filter_map(|(p, s)| Some((p.clone(), s.clone(), Seen::of(p).ok()?))).collect())
 }
 
 /// `partial`: the op failed after changing something, so the app must rescan instead of trusting its tree.
@@ -362,9 +394,10 @@ const EXT4: i64 = 0xEF53; // ext2/3/4 share it
 /// Hardlinked files are counted once per name, because the copy makes each one a separate file.
 pub(crate) fn fits_on(path: &Path, dir: &Path, moving: bool) -> Result<()> {
     #[derive(Default)]
-    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64, special: Option<PathBuf> }
+    struct Walk { total: u64, biggest: Option<(u64, PathBuf)>, linked: u64, symlinks: u64, special: Option<PathBuf>, refused: Option<PathBuf> }
     fn walk(p: &Path, w: &mut Walk) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
+        if w.refused.is_none() && p.file_name().is_some_and(refused_on_fat) { w.refused = Some(p.into()); }
         if m.is_dir() {
             for e in std::fs::read_dir(p).into_iter().flatten().flatten() { walk(&e.path(), w); }
         } else if m.is_file() {
@@ -382,6 +415,9 @@ pub(crate) fn fits_on(path: &Path, dir: &Path, moving: bool) -> Result<()> {
     let mut w = Walk::default();
     walk(path, &mut w);
     if let Some(p) = w.special { return Err(fail(format!("{} is a socket, pipe or device, and those can't be copied", p.display()))); }
+    if let Some(p) = w.refused.filter(|_| matches!(to, MSDOS | EXFAT)) {
+        return Err(fail(format!("{}: this drive is FAT or exFAT, and names there can't have any of \" * : < > ? | \\ in them", p.display())));
+    }
     if let Some((len, p)) = w.biggest.as_ref().filter(|b| to == MSDOS && from != MSDOS && b.0 > u32::MAX as u64) {
         return Err(fail(format!(
             "“{}” is {:.1} GB, and this drive is FAT, which can't hold a single file of 4 GiB (4.29 GB) or more. Reformatting the drive as exFAT would fit it",
@@ -423,6 +459,9 @@ fn can_clone(file: &Path, dir: &Path) -> bool {
 
 /// Whether symlinks can be made in `dir`, found by making one and removing it. The filesystem type can't
 /// tell: an SMB share holds them or not depending on how it was mounted (mfsymlinks).
+/// Names FAT and exFAT refuse.
+fn refused_on_fat(name: &OsStr) -> bool { name.as_bytes().iter().any(|b| *b < 0x20 || b"\"*:<>?|\\".contains(b)) }
+
 fn holds_symlinks(dir: &Path) -> bool {
     let probe = dir.join(format!(".bloatmap-symlink-test-{}", std::process::id()));
     match std::os::unix::fs::symlink(".", &probe) {
@@ -770,6 +809,15 @@ pub fn rename(path: &Path, new_name: &str) -> Result<(Change, Undo)> {
     Ok((Change { removed: vec![path.into()], added: vec![to.clone()] }, Undo::back(to, path.into())))
 }
 
+/// Make the folders above `dest` that aren't there, starting inside the nearest one that is.
+pub(crate) fn make_parents(dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() && let Some(near) = parent.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()) && near != parent {
+        let fd = open_dir(near)?;
+        std::fs::create_dir_all(proc_path(&fd).join(parent.strip_prefix(near).expect("an ancestor")))?;
+    }
+    Ok(())
+}
+
 pub fn move_into(path: &Path, dir: &Path) -> Result<(Change, Undo)> {
     let to = dir.join(name_of(path)?);
     pinned([path, &to], |[p, to]| {
@@ -830,6 +878,7 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
         Undo::MoveBack { now, was, .. } => (|| {
+            if was.parent().is_some_and(|d| is_there(d).is_ok_and(|x| !x)) { not_backup(was)?; make_parents(was)?; }
             pinned([now, was], |[now, was]| {
                 unprotected(now)?;
                 // The same file in the same folder is already checked, and on SMB only asking about the old name
@@ -1631,4 +1680,49 @@ fn undo_leaves_what_changed_since() {
     std::fs::write(from.join("b"), "longer than before").unwrap();
     assert!(matches!(undo_some(u), (_, Some(e), None) if e.msg.contains("left where it is")));
     std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn undo_knows_our_own_work_from_that_of_others() {
+    let t = crate::test_dir("own-work");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("X")).unwrap();
+    let t = std::fs::canonicalize(&t).unwrap();
+    for f in ["X/f", "X/g"] { std::fs::write(t.join(f), "1").unwrap(); }
+    std::fs::create_dir(t.join("bin")).unwrap();
+    let old = |p: &str| std::fs::File::open(t.join(p)).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400)).unwrap();
+    old("X");
+    let (_, mut a) = rename(&t.join("X"), "Y").unwrap();
+    let ((_, b), work) = own_work(&a.folders(), &[t.join("Y/f"), t.join("bin/f")], || move_into(&t.join("Y/f"), &t.join("bin")).unwrap());
+    a.catch_up(&work);
+    let (_, work) = own_work(&a.folders(), &b.paths(), || undo(b).unwrap());
+    a.catch_up(&work);
+    undo(a).map_err(|e| e.msg).unwrap();
+    // Someone else was there first: our work on top of theirs doesn't hide it.
+    old("X");
+    let (_, mut a) = rename(&t.join("X"), "Y").unwrap();
+    std::fs::write(t.join("Y/theirs"), "1").unwrap();
+    let (_, work) = own_work(&a.folders(), &[t.join("Y/f")], || delete(&t.join("Y/f")).unwrap());
+    a.catch_up(&work);
+    assert!(undo(a).unwrap_err().msg.contains("changed since"));
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn undo_makes_a_folder_that_is_gone() {
+    let t = crate::test_dir("undo-gone");
+    let _ = std::fs::remove_dir_all(&t);
+    for d in ["a/b", "c"] { std::fs::create_dir_all(t.join(d)).unwrap(); }
+    std::fs::write(t.join("a/b/f"), "1").unwrap();
+    let (_, u) = move_into(&t.join("a/b/f"), &t.join("c")).unwrap();
+    delete(&t.join("a")).unwrap();
+    undo(u).map_err(|e| e.msg).unwrap();
+    assert!(t.join("a/b/f").exists());
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+#[test]
+fn names_fat_refuses() {
+    for n in ["a:b", "what?", "a\\b", "tab\there"] { assert!(refused_on_fat(OsStr::new(n)), "{n}"); }
+    for n in ["plain.txt", "ünï (1) [2] + ; = ,", "..."] { assert!(!refused_on_fat(OsStr::new(n)), "{n}"); }
 }
