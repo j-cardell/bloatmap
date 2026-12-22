@@ -157,6 +157,8 @@ pub struct App {
     saved: Settings, // what's on disk; saved again when `settings` differs
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
     focus_goto: bool,
+    typing: bool, // a text box or button had the keyboard when the last frame began
+    keys: bool,   // this frame's keys are for the map and folder list: no dialog, menu or text box had them
     panel_hover: Option<(usize, Pos2)>, // the row under the pointer in the Folders panel, and where to put its card
     panel_menu: Option<(usize, u64)>, // like `menu_target`, for a row
     panel_menu_open: bool,
@@ -178,6 +180,10 @@ type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, O
 type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
 // `label`: what an undo it returns is listed as (Ctrl+Z puts back what it couldn't undo under the old name).
 struct Op { done: String, fail: String, label: String, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+
+/// How a key found its item: under the pointer on the map or in the folder list, or named by an open right-click menu.
+#[derive(Clone, Copy, PartialEq)]
+enum Aim { Map, Row, Menu }
 
 /// A dialog waiting for the user before an operation.
 enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 } }
@@ -286,14 +292,17 @@ fn places() -> Vec<(String, PathBuf)> {
     out
 }
 
-/// The deepest folder whose rectangle holds all of `view`.
-fn container(t: &Tree, rects: &[[f32; 4]], view: [f32; 4]) -> usize {
-    let e = view[2].max(view[3]) * 1e-3; // float slack: a view fitted to a folder is "inside" it
-    let holds = |r: [f32; 4]| r[0] <= view[0] + e && r[1] <= view[1] + e && r[0] + r[2] >= view[0] + view[2] - e && r[1] + r[3] >= view[1] + view[3] - e;
-    let mut i = 0;
+/// The deepest folder whose rectangle holds all of `view`. Looks from `focus` down if that still does:
+/// a folder squeezed to nothing beside a huge one is otherwise hard to tell from it.
+fn container(t: &Tree, rects: &[[f32; 4]], view: [f32; 4], focus: usize) -> usize {
+    // Float slack, so a view fitted to a folder is "inside" it. Per side: views can be 1000 times taller than wide.
+    let e = |k: usize| (view[k + 2] * 1e-3).max((view[k] + view[k + 2]) * 4.0 * f32::EPSILON);
+    let side = |r: [f32; 4], k: usize| r[k] <= view[k] + e(k) && r[k] + r[k + 2] >= view[k] + view[k + 2] - e(k);
+    let holds = |r: [f32; 4]| r[2] > 0.0 && side(r, 0) && side(r, 1);
+    let mut i = if focus < rects.len() && holds(rects[focus]) { focus } else { 0 };
     'down: loop {
         for c in t.children(i) {
-            if t.is_dir(c) && t.nodes[c].flags & SKIPPED == 0 && rects[c][2] > 0.0 && holds(rects[c]) { i = c; continue 'down; }
+            if t.is_dir(c) && t.nodes[c].flags & SKIPPED == 0 && holds(rects[c]) { i = c; continue 'down; }
         }
         return i;
     }
@@ -310,14 +319,46 @@ fn container_follows_the_view() {
     let l = layout::compute(&tree, [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [1.0, 1.0], 0);
     let r = &l.rects;
     let (a, deep) = (tree.find(&t.join("a")).unwrap(), tree.find(&t.join("a/deep")).unwrap());
-    assert_eq!(container(&tree, r, [0.0, 0.0, 1000.0, 1000.0]), 0, "everything in view: the top folder");
-    assert_eq!(container(&tree, r, r[a]), deep, "a holds only deep, which fills it");
+    assert_eq!(container(&tree, r, [0.0, 0.0, 1000.0, 1000.0], deep), 0, "everything in view: the top folder");
+    assert_eq!(container(&tree, r, r[a], 0), deep, "a holds only deep, which fills it");
     let inside = [r[deep][0] + 1.0, r[deep][1] + 1.0, r[deep][2] / 2.0, r[deep][3] / 2.0];
-    assert_eq!(container(&tree, r, inside), deep);
+    assert_eq!(container(&tree, r, inside, 0), deep);
     let across = [r[a][0], r[a][1], 1000.0, 1000.0];
-    assert_eq!(container(&tree, r, across), 0, "spanning a and b: their parent");
+    assert_eq!(container(&tree, r, across, a), 0, "spanning a and b: their parent");
+    // A sliver, 5000 times taller than wide: the huge folder left of it doesn't hold it.
+    let mut thin = r.clone();
+    let b = tree.find(&t.join("b")).unwrap();
+    (thin[a], thin[deep], thin[b]) = ([0.0, 0.0, 999.8, 1000.0], [0.0, 0.0, 999.8, 1000.0], [999.8, 0.0, 0.2, 1000.0]);
+    for focus in [0, b] { assert_eq!(container(&tree, &thin, thin[b], focus), b, "from {focus}"); }
     std::fs::remove_dir_all(&t).unwrap();
 }
+
+/// The nearest folder at or above `i` that `ok` accepts, else the top.
+fn climb(t: &Tree, mut i: usize, ok: impl Fn(usize) -> bool) -> usize {
+    while i != 0 && !ok(i) { i = t.nodes[i].parent as usize; }
+    i
+}
+
+#[test]
+fn an_emptied_folder_hands_over_to_the_one_above() {
+    let t = crate::test_dir("emptied");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("a/one")).unwrap();
+    std::fs::write(t.join("a/one/f"), vec![0u8; 300_000]).unwrap();
+    std::fs::write(t.join("a/big"), vec![0u8; 300_000]).unwrap();
+    let mut tree = scan::scan(&t, &Default::default()).unwrap();
+    tree.remove(tree.find(&t.join("a/one/f")).unwrap());
+    let (a, one) = (tree.find(&t.join("a")).unwrap(), tree.find(&t.join("a/one")).unwrap());
+    assert_eq!((has_block(&tree, one), climb(&tree, one, |i| has_block(&tree, i))), (false, a));
+    let l = layout::compute(&tree, [1000.0, 1000.0], [0.0, 0.0, 1000.0, 1000.0], [1.0, 1.0], one);
+    assert_eq!(climb(&tree, one, |i| area(l.rects[i]) > 0.0), a, "it has no place on the map either");
+    std::fs::remove_dir_all(&t).unwrap();
+}
+
+/// Whether a node takes up space on the map: an empty folder doesn't.
+fn has_block(t: &Tree, i: usize) -> bool { t.nodes[i].size > 0 && t.nodes[i].flags & SKIPPED == 0 }
+
+fn area(r: [f32; 4]) -> f32 { r[2] * r[3] }
 
 const MAX_KIDS: usize = 200;
 
@@ -442,7 +483,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 3], file_count: 0,
-            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -598,7 +639,8 @@ impl App {
         self.sel_anchor = None;
         self.selected = if same_view { kept.selected.iter().filter_map(|p| self.tree.find(p)).collect() } else { vec![] };
         self.sel_version = self.tree_version;
-        self.focus = kept.focus.as_ref().and_then(|p| p.ancestors().find_map(|a| self.tree.find(a))).unwrap_or(0);
+        let found = kept.focus.as_ref().and_then(|p| p.ancestors().find_map(|a| self.tree.find(a))).unwrap_or(0);
+        self.focus = climb(&self.tree, found, |i| has_block(&self.tree, i)); // it may have just been emptied
         // Still in the same place: leave the Folders panel scrolled where it is, else let it find the new one.
         let same_place = same_view && kept.focus.is_some_and(|p| self.tree.path(self.focus) == p);
         self.panel_focus = if same_place { self.focus } else { usize::MAX };
@@ -781,6 +823,9 @@ impl App {
         self.windows[2] = open;
     }
 
+    /// Whether a dialog is waiting for an answer.
+    fn asking(&self) -> bool { self.ask.is_some() || self.confirm_root }
+
     fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
 
     fn editable(&self, i: usize) -> bool { editable(&self.tree, self.filter, i) }
@@ -906,11 +951,11 @@ impl App {
         (!paths.is_empty()).then_some(paths)
     }
 
-    fn trash_items(&mut self, items: &[usize]) {
+    fn trash_items(&mut self, items: &[usize], ask: bool) {
         let Some(mut paths) = self.paths_of(items) else { return };
         paths.retain(|p| crate::trash::item(p).is_none()); // already in the trash
         if paths.is_empty() { return; }
-        if self.settings.confirm_trash || paths.len() > 1 { if !self.busy() { self.ask = Some(Ask::Trash { paths }); } } else { self.trash_paths(paths); }
+        if ask || self.settings.confirm_trash || paths.len() > 1 { if !self.busy() { self.ask = Some(Ask::Trash { paths }); } } else { self.trash_paths(paths); }
     }
 
     fn ask_move(&mut self, items: &[usize], copy: bool) {
@@ -946,7 +991,7 @@ impl App {
         ui.label(egui::RichText::new(format!("{} selected  ·  {}", items.len(), human(size))).strong());
         if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(items, true); ui.close(); }
-        if ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_items(items); ui.close(); }
+        if ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text("Del")).clicked() { self.trash_items(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del")).clicked() {
             self.ask_delete(items); ui.close();
         }
@@ -1020,7 +1065,7 @@ impl App {
         let red = Color32::from_rgb(242, 120, 92);
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
             ui.set_width(460.0);
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             match &mut ask {
                 Ask::Unlock { root, what, step, typed } => {
                     let name = disp(root);
@@ -1087,7 +1132,7 @@ impl App {
                         self.dest_check = (dest.clone(), within(move || d.is_dir()).unwrap_or(false), suggest(dest), Some(Instant::now()));
                     }
                     if !self.dest_check.1 { ui.ctx().request_repaint_after(Duration::from_secs(2)); }
-                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; } }
+                    for s in self.dest_check.2.clone() { if ui.selectable_label(false, &s).clicked() { *dest = s; enter = false; } } // Enter picked it: not "go" yet
                     let ok = self.dest_check.1;
                     let to = untilde(dest.trim());
                     let blocked = paths.iter().find_map(|p| self.backup(&to.join(p.file_name().unwrap_or_default())).and_then(|f| backups::refusal(&f)));
@@ -1116,9 +1161,10 @@ impl App {
                 }
             }
         });
+        if !keep { return; } // Cancel wins: Enter on a focused Cancel button is a click on it, and also "Enter"
         if go { self.confirm(ask); }
         else if to_trash { if let Ask::Delete { paths, .. } = ask { self.trash_paths(paths); } }
-        else if keep && !resp.should_close() { self.ask = Some(ask); }
+        else if !resp.should_close() { self.ask = Some(ask); }
     }
 
     /// Side panel note while looking inside a backup or snapshot.
@@ -1303,7 +1349,7 @@ impl App {
                 st.store(ui.ctx(), resp.id);
             }
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) || std::mem::take(&mut self.focus_goto) {
+        if (!self.asking() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
             self.goto = dir_text(&self.tree.path(self.focus)); // not what was typed before Esc
             // Selected, like a browser's address bar: typing replaces it, an arrow key keeps it to edit.
@@ -1387,16 +1433,29 @@ impl App {
     }
 
     /// Del, Shift+Del and F2 on the item under the pointer. On (or inside) a selected item, the first two act on the whole selection.
-    fn item_keys(&mut self, ui: &egui::Ui, h: usize, pos: Pos2) {
-        let (del, shift, f2) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.modifiers.shift, i.key_pressed(egui::Key::F2)));
+    /// Whether one of them was pressed.
+    fn item_keys(&mut self, ui: &egui::Ui, h: usize, pos: Pos2, aim: Aim) -> bool {
+        // Not `key_pressed`: that counts a held key again and again, each time on whatever is there by then.
+        let pressed = |k| ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k)));
+        let (del, shift, f2) = (pressed(egui::Key::Delete), ui.input(|i| i.modifiers.shift), pressed(egui::Key::F2));
+        if !del && !f2 { return false; }
         let sel = self.selection();
-        let items = if self.tree.chain(h).iter().any(|a| sel.contains(a)) { sel } else { vec![h] };
+        let in_sel = self.tree.chain(h).iter().any(|a| sel.contains(a));
+        if aim == Aim::Map && !(in_sel && del) && self.tree.chain(self.focus).contains(&h) {
+            self.toast("Files too small to draw here. Zoom in, or point at one in the folder list".into());
+            return true;
+        }
+        let items = if in_sel { sel } else { vec![h] };
+        // Between the drawn items of a folder it's easy to think you're on a file: ask first.
+        let ask = aim == Aim::Map && !in_sel && layout::behind(&self.tree, &self.rects, h);
+        if aim == Aim::Menu { self.del_lock = None; } // the menu names its item
         // After a trash the next item slides under the pointer; a second Del waits until the pointer moves.
         if self.del_lock.is_some_and(|l| l.distance(pos) > 4.0) { self.del_lock = None; }
         if del && shift { self.ask_delete(&items); }
         else if del && self.del_lock.is_some() { self.toast("Move the pointer to pick the next item to trash".into()); }
-        else if del { self.trash_items(&items); self.del_lock = Some(pos); }
+        else if del { self.trash_items(&items, ask); self.del_lock = Some(pos); }
         if f2 { self.ask_rename(h); }
+        true
     }
 
     /// Left panel: the current view as a folder tree, biggest first. Click to zoom; follows the map's focus.
@@ -1416,6 +1475,7 @@ impl App {
         let mut pick = None;
         let font = egui::FontId::proportional(13.0);
         let (text, weak, hover) = (ui.visuals().strong_text_color(), ui.visuals().weak_text_color(), ui.visuals().widgets.hovered.weak_bg_fill);
+        let any_menu = egui::Popup::is_any_open(ui.ctx()); // another row's: that one stays the item in question
         let (mut toggle, mut go) = (None, None);
         let mut covered: Option<usize> = None; // depth of a selected folder: rows deeper than it are part of it
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1443,7 +1503,7 @@ impl App {
                 else if resp.hovered() { painter.rect_filled(rect, 4.0, hover); }
                 let menu = self.panel_menu_open_on(&resp, i);
                 if menu { painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, weak), egui::StrokeKind::Inside); }
-                else if resp.hovered() { self.panel_hover = Some((i, egui::pos2(rect.right() + 14.0, rect.top()))); }
+                else if resp.hovered() && !any_menu { self.panel_hover = Some((i, egui::pos2(rect.right() + 14.0, rect.top()))); }
                 // A checkbox where it can be picked: on the row under the pointer, and on all once something is.
                 let pickable = self.editable(i) && !inside;
                 if picked || (pickable && (resp.hovered() || !sel.is_empty())) {
@@ -1519,7 +1579,7 @@ impl App {
             if sel.len() > 12 { names.push(format!("and {} more", sel.len() - 12)); }
             ui.strong(format!("{} selected  ·  {}", sel.len(), human(size))).on_hover_text(names.join("\n"));
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text("Move to the trash").clicked() { self.trash_items(&sel); }
+                if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text("Move to the trash").clicked() { self.trash_items(&sel, false); }
                 ui.menu_button("More", |ui| self.selection_actions(ui, &sel));
                 if ui.button("Clear").clicked() { self.selected.clear(); }
             });
@@ -1646,7 +1706,7 @@ impl App {
             if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).clicked() { self.ask_rename(i); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(&[i], false); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(&[i], true); ui.close(); }
-            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i]); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new("Move to trash").shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i], false); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
             let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
                 .on_disabled_hover_text("Wait for the current operation to finish.");
@@ -1693,7 +1753,7 @@ impl App {
                 ui.label(egui::RichText::new(format!("Scanning {}", self.root.display())).size(20.0).strong());
                 ui.label(egui::RichText::new(format!("{files} files · {} · {secs:.1} s", human(bytes))).size(15.0).weak());
                 ui.add_space(8.0);
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancel = true; }
+                if ui.button("Cancel").clicked() || (self.keys && ui.input(|i| i.key_pressed(egui::Key::Escape))) { cancel = true; }
             });
         });
         ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -1717,12 +1777,17 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         while let Ok(t) = self.theme_rx.try_recv() { self.theme = t; self.apply_settings(&ctx); }
+        // Settled before anything is drawn: the Esc that closes a menu, dialog or text box this frame does nothing else.
+        // egui drops the focus before we see that Esc, so what counts is who had it a frame ago.
+        let typing = ctx.egui_wants_keyboard_input();
+        let was_typing = std::mem::replace(&mut self.typing, typing);
+        self.keys = !typing && !was_typing && !self.asking() && !egui::Popup::is_any_open(&ctx);
         self.dupes_window(&ctx);
         self.poll_op(&ctx);
         self.poll_updates(&ctx);
         self.ask_dialog(&ctx);
         self.windows(&ctx);
-        if !ctx.egui_wants_keyboard_input() && self.ask.is_none() {
+        if self.keys {
             let (quit, prefs, rescan) = ctx.input_mut(|i| (
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q)),
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma)),
@@ -1736,8 +1801,7 @@ impl eframe::App for App {
             if let Err(e) = crate::settings::save(&self.settings) { self.toast(format!("Couldn't save preferences: {e}")); }
             self.saved = self.settings.clone();
         }
-        if self.ask.is_none() && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
+        if self.keys && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
 
         if let Some(s) = &self.scan {
             match s.rx.try_recv() {
@@ -1761,16 +1825,20 @@ impl eframe::App for App {
                 self.rects = l.rects;
                 self.upload = Some(Arc::new(l.instances));
                 self.layout_version = v;
-                if refit { self.view = self.clamp_view(self.rects[self.focus]); self.anim = None; } // clamp: never a zero-size view
+                if refit {
+                    self.focus = climb(&self.tree, self.focus, |i| area(self.rects[i]) > 0.0);
+                    self.view = self.clamp_view(self.rects[self.focus]);
+                    self.anim = None;
+                }
                 // Deeper folders may only now have rectangles: let the current folder catch up with a hand-moved view.
                 else if self.anim.is_none() && self.pending_zoom.is_none() && self.rects.len() == self.tree.nodes.len() {
-                    self.focus = container(&self.tree, &self.rects, self.view);
+                    self.focus = container(&self.tree, &self.rects, self.view, self.focus);
                 }
             }
         }
         if let Some(p) = self.pending_zoom && self.layout_version == self.tree_version && self.layout_applied == self.layout_seq {
             self.pending_zoom = None;
-            if self.rects[p][2] * self.rects[p][3] > 0.0 { self.zoom_to(p); }
+            self.zoom_to(climb(&self.tree, p, |i| area(self.rects[i]) > 0.0)); // an empty folder has no place on the map
         }
         if self.layout_applied != self.layout_seq { ctx.request_repaint_after(Duration::from_millis(16)); }
         let ready = self.layout_version == self.tree_version && self.rects.len() == self.tree.nodes.len() && !self.rects.is_empty();
@@ -1820,9 +1888,7 @@ impl eframe::App for App {
         let unlocked = backups::unlocked();
         if self.is_root || unlocked.is_some() { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
         if unlocked.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(1)); } // countdown, and the lock coming back
-        // Shortcuts only when not typing: Esc/Backspace/Home in the Go to box belong to the box.
-        let typing = ui.ctx().egui_wants_keyboard_input();
-        let esc = !typing && !self.confirm_root && self.ask.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = self.keys && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let unselect = esc && !self.selection().is_empty();
         if unselect { self.selected.clear(); }
         let mut clear_filter = esc && !unselect && !self.filter.is_all();
@@ -2058,7 +2124,7 @@ impl eframe::App for App {
                 self.last_view_change = Instant::now();
                 // Scrolled or dragged by hand: the current folder is whatever now holds the whole view,
                 // so the path, Backspace and double-click match what's on screen.
-                if ready { self.focus = container(&self.tree, &self.rects, self.view); }
+                if ready { self.focus = container(&self.tree, &self.rects, self.view, self.focus); }
             }
             // Zoomed or panned away from what the current layout was detailed for: refine once the view settles.
             let lv = self.layout_view;
@@ -2149,7 +2215,8 @@ impl eframe::App for App {
 
             // From the click position: `hovered` is cleared while the press might still become a drag.
             if resp.clicked() && ui.input(|i| i.modifiers.command) && let Some(p) = resp.interact_pointer_pos() {
-                self.toggle_select(layout::hit(&self.tree, &self.rects, to_world(v, p)), None);
+                let h = layout::hit(&self.tree, &self.rects, to_world(v, p));
+                if !t.chain(self.focus).contains(&h) { self.toggle_select(h, None); } // that would pick everything on screen
             }
             if !menu_open && !self.panel_menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
             if resp.secondary_clicked() { self.menu_target = hovered.map(|h| (h, self.tree_version)); }
@@ -2159,11 +2226,15 @@ impl eframe::App for App {
                 });
             }
 
-            let typing = ui.ctx().egui_wants_keyboard_input();
-            let (back, home) = ui.input(|i| ((!typing && i.key_pressed(egui::Key::Backspace)) || i.pointer.button_pressed(egui::PointerButton::Extra1), !typing && i.key_pressed(egui::Key::Home)));
+            let (keys, asking) = (self.keys, self.asking());
+            let (back, home) = ui.input(|i| ((keys && i.key_pressed(egui::Key::Backspace)) || (!asking && i.pointer.button_pressed(egui::PointerButton::Extra1)), keys && i.key_pressed(egui::Key::Home)));
             if back && self.focus != 0 { self.zoom_to(t.nodes[self.focus].parent as usize); }
-            let under = hovered.zip(resp.hover_pos()).or(self.panel_hover.map(|(i, _)| i).zip(ui.input(|i| i.pointer.hover_pos())));
-            if !typing && self.ask.is_none() && let Some((h, pos)) = under { self.item_keys(ui, h, pos); }
+            // A right-click menu open: its shortcuts are for the item it's about, wherever the pointer went since.
+            let menu = if menu_open { menu_target } else { self.panel_menu.filter(|_| self.panel_menu_open).map(|m| m.0) };
+            let pos = ui.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            if let Some(m) = menu { if !asking && self.item_keys(ui, m, pos, Aim::Menu) { egui::Popup::close_all(&ctx); } }
+            else if keys && let Some(h) = hovered { self.item_keys(ui, h, pos, Aim::Map); }
+            else if keys && let Some((i, _)) = self.panel_hover { self.item_keys(ui, i, pos, Aim::Row); }
             if home { self.zoom_to(0); }
         });
     }
