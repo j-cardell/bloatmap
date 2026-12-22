@@ -124,7 +124,8 @@ pub struct App {
     screen: [f32; 2],
     rects: Vec<[f32; 4]>,
     world: [f32; 2],
-    upload: Option<Arc<Vec<Instance>>>,
+    drawn: Option<(u64, Arc<Vec<Instance>>)>, // the newest layout's number and blocks
+    part: [f32; 4], // the part of the current folder that was on screen, to go back to once the changed tree is laid out
     resize_since: Option<(f32, Instant)>,
     focus: usize,
     view: [f32; 4],
@@ -150,7 +151,10 @@ pub struct App {
     file_count: usize,
     fs_line: String,
     fs_network: bool, // the scanned folder is on a network drive
-    places: Option<(Instant, Vec<(String, PathBuf)>)>, // the Places menu, refreshed every few seconds
+    places: (Option<Instant>, Vec<(String, PathBuf)>), // the Places menu, looked up again every few seconds
+    places_rx: Option<Receiver<Vec<(String, PathBuf)>>>,
+    notes: (Sender<String>, Receiver<String>), // what went wrong opening things, from their threads
+    row_focus: Option<usize>, // the row in the Folders panel that Tab went to
     is_root: bool,
     confirm_root: bool,
     closing: bool, // you closed the window while something was running: ask
@@ -177,7 +181,60 @@ pub struct App {
 
 /// What stays put when the tree changes under it, as paths: node indices don't survive that.
 #[derive(Default)]
-struct Kept { focus: Option<PathBuf>, open: Vec<PathBuf>, selected: Vec<PathBuf> }
+struct Kept { focus: Option<PathBuf>, open: Vec<PathBuf>, selected: Vec<PathBuf>, part: [f32; 4] }
+
+impl Kept {
+    /// `from` is called `to` now.
+    fn renamed(&mut self, from: &Path, to: &Path) {
+        for p in self.focus.iter_mut().chain(&mut self.open).chain(&mut self.selected) {
+            if let Ok(rest) = p.strip_prefix(from) { *p = if rest.as_os_str().is_empty() { to.into() } else { to.join(rest) }; }
+        }
+    }
+}
+
+const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+/// View `v` as a part of rectangle `r`, and that part of another one.
+fn part_of(v: [f32; 4], r: [f32; 4]) -> [f32; 4] { [(v[0] - r[0]) / r[2], (v[1] - r[1]) / r[3], v[2] / r[2], v[3] / r[3]] }
+fn part_in(p: [f32; 4], r: [f32; 4]) -> [f32; 4] { [r[0] + p[0] * r[2], r[1] + p[1] * r[3], p[2] * r[2], p[3] * r[3]] }
+
+#[test]
+fn places_survive_changes() {
+    let mut k = Kept { focus: Some("/a/b/c".into()), open: vec!["/a/b".into(), "/a/bc".into()], selected: vec![], part: WHOLE };
+    k.renamed(Path::new("/a/b"), Path::new("/a/new"));
+    assert_eq!((k.focus, k.open), (Some("/a/new/c".into()), vec!["/a/new".into(), "/a/bc".into()]));
+    let (old, new) = ([100.0, 0.0, 200.0, 400.0], [0.0, 50.0, 100.0, 100.0]);
+    assert_eq!(part_in(part_of([150.0, 100.0, 100.0, 100.0], old), new), [25.0, 75.0, 50.0, 25.0]);
+    assert_eq!(part_in(part_of(old, old), new), new);
+}
+
+/// Pick `i`, or not (`None`: the other way round). A picked folder has everything in it: that can't be picked too.
+fn pick(t: &Tree, picked: &mut Vec<usize>, i: usize, on: Option<bool>) {
+    let has = picked.contains(&i);
+    if has && on != Some(true) { return picked.retain(|&p| p != i); }
+    if has || on == Some(false) || t.chain(i).iter().any(|a| picked.contains(a)) { return; }
+    picked.retain(|&p| !t.chain(p).contains(&i));
+    picked.push(i);
+}
+
+#[test]
+fn a_picked_folder_covers_what_is_in_it() {
+    let d = crate::test_dir("picks");
+    let _ = std::fs::remove_dir_all(&d);
+    for f in ["a/b/x", "a/y", "z"] { std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap(); std::fs::write(d.join(f), "1").unwrap(); }
+    let t = scan::scan(&d, &Default::default()).unwrap();
+    let [a, b, x, y, z] = ["a", "a/b", "a/b/x", "a/y", "z"].map(|p| t.find(&d.join(p)).unwrap());
+    let mut v = vec![];
+    for i in [x, y, z] { pick(&t, &mut v, i, None); }
+    pick(&t, &mut v, b, None);
+    assert_eq!(v, [y, z, b], "x is in b");
+    for on in [None, Some(true)] { pick(&t, &mut v, x, on); }
+    assert_eq!(v, [y, z, b]);
+    pick(&t, &mut v, a, Some(true));
+    assert_eq!(v, [z, a]);
+    pick(&t, &mut v, a, None);
+    assert_eq!(v, [z], "nothing in it turns up by itself");
+    std::fs::remove_dir_all(&d).unwrap();
+}
 
 /// A file operation running on a worker thread. Its result lists removed paths and scans of added ones.
 /// The last `Fail` is set when a batch stopped partway: what got done is applied, then the error is shown.
@@ -273,6 +330,21 @@ pub fn human(b: u64) -> String {
     if i == 0 { format!("{b} B") } else { format!("{:.1} {}", b as f64 / base.powi(i as i32), u[i]) }
 }
 
+const YELLOW: Color32 = Color32::from_rgb(242, 193, 78);
+const RED: Color32 = Color32::from_rgb(242, 120, 92);
+const GREEN: Color32 = Color32::from_rgb(79, 191, 138);
+
+/// One of those as text: on a light theme they're too pale to read.
+fn ink(ctx: &egui::Context, c: Color32) -> Color32 { if ctx.theme() == egui::Theme::Dark { c } else { darker(c) } }
+fn darker(c: Color32) -> Color32 { let d = |x: u8| (x as f32 * 0.55) as u8; Color32::from_rgb(d(c.r()), d(c.g()), d(c.b())) }
+
+#[test]
+fn warnings_are_readable_on_light_themes() {
+    let lum = |c: Color32| { let l = |x: u8| { let x = x as f32 / 255.0; if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } }; 0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b()) };
+    let panel = egui::Visuals::light().panel_fill;
+    for c in [YELLOW, RED, GREEN, Color32::from_rgb(150, 200, 120)] { assert!((lum(panel) + 0.05) / (lum(darker(c)) + 0.05) >= 4.5, "{c:?}"); }
+}
+
 fn color(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8) }
 
 /// Home, the desktop's standard folders (from user-dirs.dirs, so any language), the whole system,
@@ -286,7 +358,7 @@ fn places() -> Vec<(String, PathBuf)> {
         let Some(kind) = key.trim().strip_prefix("XDG_").and_then(|k| k.strip_suffix("_DIR")) else { continue };
         let p = PathBuf::from(val.trim().trim_matches('"').replace("$HOME", &home.to_string_lossy()));
         let dir = p.clone(); // on a share that isn't answering, list it anyway: opening it says what's wrong
-        if p != home && kind != "TEMPLATES" && kind != "PUBLICSHARE" && within(move || dir.is_dir()).unwrap_or(true) {
+        if p != home && kind != "TEMPLATES" && kind != "PUBLICSHARE" && is_dir_or_stuck(dir) {
             let label = p.file_name().map_or_else(|| kind.to_string(), |n| n.to_string_lossy().into_owned());
             out.push((label, p));
         }
@@ -304,6 +376,18 @@ fn places() -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+/// Whether it's a folder, or can't be told because its share isn't answering. One check per folder at a time: this
+/// is asked again and again.
+fn is_dir_or_stuck(dir: PathBuf) -> bool {
+    static ASKING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    let asking = || ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    if asking().contains(&dir) { return true; }
+    asking().push(dir.clone());
+    let (tx, rx) = channel();
+    std::thread::spawn(move || { let r = dir.is_dir(); asking().retain(|d| *d != dir); let _ = tx.send(r); });
+    rx.recv_timeout(Duration::from_millis(300)).unwrap_or(true)
 }
 
 /// The deepest folder whose rectangle holds all of `view`. Looks from `focus` down if that still does:
@@ -498,7 +582,29 @@ fn row_frame(selected: bool, col: u32) -> egui::Frame {
     if selected { f.fill(color(col).gamma_multiply(0.22)).stroke(egui::Stroke::new(1.0, color(col).gamma_multiply(0.8))) } else { f }
 }
 
+/// Whether a layout made for view `lv` is too coarse or too far away for view `v`.
+fn needs_layout(lv: [f32; 4], v: [f32; 4]) -> bool {
+    let zoom = (area(lv) / area(v)).sqrt(); // detail goes by area: a view can change in one direction only
+    zoom > 1.5 || zoom < 0.6 || v[0] < lv[0] - lv[2] || v[1] < lv[1] - lv[3] || v[0] + v[2] > lv[0] + 2.0 * lv[2] || v[1] + v[3] > lv[1] + 2.0 * lv[3]
+}
+
+/// Zooming by hand stops where positions get too coarse for a steady picture (`f32`, see layout.rs).
+fn zoom_step(v: [f32; 4], world: [f32; 2], f: f32) -> f32 { f.max((world[0] / v[2]).max(world[1] / v[3]) * 5e-5).min(f.max(1.0)) }
+
+#[test]
+fn zooming_is_exact_and_ends() {
+    let (a, b) = ([0.0, 0.0, 1600.0, 1000.0], [1599.5, 3.0, 4.8e-5, 1e-3]);
+    assert_eq!(ease(a, b, 1.0), b, "a tiny folder: not a view of no width");
+    assert!(needs_layout(a, [0.0, 0.0, 1600.0, 300.0]) && !needs_layout(a, [0.0, 0.0, 1600.0, 900.0]), "only the height changed");
+    let mut v = a;
+    for _ in 0..1000 { let f = zoom_step(v, [1600.0, 1000.0], 0.8); (v[2], v[3]) = (v[2] * f, v[3] * f); }
+    assert!((0.07..0.1).contains(&v[2]) && (0.04..0.06).contains(&v[3]), "{v:?}");
+    assert_eq!(zoom_step(v, [1600.0, 1000.0], 1.5), 1.5, "out again");
+    assert_eq!(zoom_step(b, [1600.0, 1000.0], 0.8), 1.0, "already closer than that, in a tiny folder: no jump");
+}
+
 fn ease(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    if t >= 1.0 { return b; } // the sum below can lose a small `b` altogether
     let e = 1.0 - (1.0 - t).powi(3);
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * e)
 }
@@ -510,18 +616,19 @@ impl App {
         fonts.font_data.insert("inter".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/InterVariable.ttf"))));
         fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "inter".into());
         cc.egui_ctx.set_fonts(fonts);
-        let theme = crate::theme::detect();
+        let theme = within(crate::theme::detect).unwrap_or_else(crate::theme::from_files); // `watch` asks the desktop again
         crate::theme::apply(&cc.egui_ctx, &theme);
         let theme_rx = crate::theme::watch(cc.egui_ctx.clone(), theme.clone()); // live: matugen, theme switches
         crate::render::init(cc.wgpu_render_state.as_ref().expect("wgpu backend"));
         let (layout_tx, layout_rx) = channel();
+        let settings = crate::settings::load();
         let mut app = App {
             root: root.clone(), scan: None, full: Arc::default(), tree: Arc::default(), collections: vec![], filter: Filter::default(), full_kinds: [0; KINDS.len()], view_kinds: [0; KINDS.len()], view_ages: [0; AGES.len()], tree_version: 0, scan_secs: 0.0,
             layout_tx, layout_rx, layout_version: 0, layout_seq: 0, layout_applied: 0,
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
-            upload: None, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
+            drawn: None, part: WHOLE, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
-            fs_line: String::new(), fs_network: false, places: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, settings: crate::settings::load(), saved: crate::settings::load(), windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -566,14 +673,14 @@ impl App {
         egui::Panel::bottom("updates").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| if let Some(u) = &self.update {
-                let (text, col) = if u.security { (format!("bloatmap {} is out, with a security fix", u.version), Color32::from_rgb(242, 193, 78)) }
+                let (text, col) = if u.security { (format!("bloatmap {} is out, with a security fix", u.version), ink(ui.ctx(), YELLOW)) }
                     else { (format!("bloatmap {} is out", u.version), ui.visuals().strong_text_color()) };
                 ui.colored_label(col, text);
                 let open = ui.button("See what's new").on_hover_text("Opens its download page on GitHub").clicked().then(|| u.page());
                 let skip = ui.button("Skip this version").on_hover_text("Don't mention it again. You'll still hear about the next one.").clicked();
                 if skip { self.settings.skipped = u.version.clone(); }
                 if skip || ui.button("Later").clicked() { self.update = None; }
-                if let Some(page) = open && let Err(e) = actions::open(Path::new(&page)) { self.toast(format!("Couldn't open the browser: {e}")); }
+                if let Some(page) = open { actions::open(Path::new(&page), self.note(ui.ctx())); }
             } else if !self.asked_all {
                 ui.strong("Check for new versions when bloatmap starts?");
                 ui.label("It asks GitHub for the list of releases, and sends nothing about you or your files.");
@@ -647,10 +754,18 @@ impl App {
         self.show_at(filter, self.kept());
     }
 
+    /// The part of the current folder that's on screen (or soon: it may be on its way there).
+    fn part_on_screen(&self) -> [f32; 4] {
+        match self.rects.get(self.focus) {
+            Some(&r) if self.layout_version == self.tree_version && area(r) > 0.0 => part_of(self.anim.map_or(self.view, |a| a.1), r),
+            _ => self.part,
+        }
+    }
+
     fn kept(&self) -> Kept {
         let t = &self.tree;
         let paths = |v: &mut dyn Iterator<Item = &usize>| v.filter(|&&i| i < t.nodes.len()).map(|&i| t.path(i)).collect();
-        Kept { focus: (self.focus < t.nodes.len()).then(|| t.path(self.focus)), open: paths(&mut self.expanded.iter()),
+        Kept { part: self.part_on_screen(), focus: (self.focus < t.nodes.len()).then(|| t.path(self.focus)), open: paths(&mut self.expanded.iter()),
             selected: if self.sel_version == self.tree_version { paths(&mut self.selected.iter()) } else { vec![] } }
     }
 
@@ -689,6 +804,7 @@ impl App {
         // Still in the same place: leave the Folders panel scrolled where it is, else let it find the new one.
         let same_place = same_view && kept.focus.is_some_and(|p| self.tree.path(self.focus) == p);
         self.panel_focus = if same_place { self.focus } else { usize::MAX };
+        self.part = if same_place { kept.part } else { WHOLE };
         self.anim = None;
         // Stats over reachable nodes only (a rescan leaves old nodes behind in the arena).
         self.kind_totals = [0; KINDS.len()];
@@ -784,7 +900,7 @@ impl App {
             ui.menu_button("Help", |ui| {
                 if ui.button("Keyboard shortcuts").clicked() { self.windows[1] = true; ui.close(); }
                 if ui.button("Report a problem…").clicked() {
-                    if let Err(e) = actions::open(Path::new("https://github.com/j-cardell/bloatmap/issues")) { self.toast(format!("Couldn't open the browser: {e}")); }
+                    actions::open(Path::new("https://github.com/j-cardell/bloatmap/issues"), self.note(ui.ctx()));
                     ui.close();
                 }
                 if !self.is_root && ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Check for updates")).clicked() { self.check_updates(true); ui.close(); }
@@ -916,7 +1032,8 @@ impl App {
     /// Patch `full` after an operation instead of rescanning, then rebuild the view where it was. Returns the
     /// folders to scan again (in `full`), because something went into one inside them that the map doesn't have.
     fn apply(&mut self, removed: &[PathBuf], added: Vec<(PathBuf, Tree)>) -> Vec<usize> {
-        let kept = self.kept();
+        let mut kept = self.kept();
+        if let ([from], [(to, _)]) = (removed, &added[..]) && from.parent() == to.parent() { kept.renamed(from, to); }
         self.tree = Arc::default(); // the view may share `full`: let go so make_mut doesn't copy millions of nodes
         let full = Arc::make_mut(&mut self.full);
         for p in removed { if let Some(i) = full.find(p).filter(|&i| i != 0) { full.remove(i); } }
@@ -931,7 +1048,6 @@ impl App {
         full.settle_links();
         self.reclassify();
         self.show_at(self.filter, kept);
-        if self.focus != 0 { self.pending_zoom = Some(self.focus); }
         missed.sort_unstable();
         missed.dedup();
         missed
@@ -1045,12 +1161,7 @@ impl App {
     fn toggle_select(&mut self, i: usize, on: Option<bool>) {
         if self.sel_version != self.tree_version { self.selected.clear(); self.sel_version = self.tree_version; }
         if !self.editable(i) { return; }
-        let at = self.selected.iter().position(|&s| s == i);
-        match (at, on) {
-            (Some(k), None | Some(false)) => { self.selected.remove(k); }
-            (None, None | Some(true)) => self.selected.push(i),
-            _ => {}
-        }
+        pick(&self.tree, &mut self.selected, i, on);
     }
 
     /// The actions that work on several items at once, for the selection.
@@ -1061,10 +1172,10 @@ impl App {
         if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(items, true); ui.close(); }
         if ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text("Del")).clicked() { self.trash_items(items, false); ui.close(); }
-        if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text("Shift+Del")).clicked() {
+        if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text("Shift+Del")).clicked() {
             self.ask_delete(items); ui.close();
         }
-        if ui.add(egui::Button::new("Clear selection").shortcut_text("Esc")).clicked() { self.selected.clear(); ui.close(); }
+        if ui.add(egui::Button::new("Clear selection").shortcut_text("Esc")).clicked() { self.unselect(); ui.close(); }
     }
 
     fn ask_rename(&mut self, i: usize) {
@@ -1141,7 +1252,7 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let stay = ui.button("Keep going").clicked();
-                if ui.button(egui::RichText::new("Quit anyway").color(Color32::from_rgb(242, 120, 92))).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                if ui.button(egui::RichText::new("Quit anyway").color(ink(ui.ctx(), RED))).clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                 stay
             }).inner
         });
@@ -1165,7 +1276,7 @@ impl App {
     fn ask_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut ask) = self.ask.take() else { return };
         let (mut keep, mut go, mut to_trash) = (true, false, false);
-        let red = Color32::from_rgb(242, 120, 92);
+        let red = ink(ctx, RED);
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
             ui.set_width(460.0);
             let mut enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1276,9 +1387,9 @@ impl App {
         let (col, head, body) = match (f.tier, &unlocked) {
             (Tier::Locked, _) => (Color32::from_rgb(91, 141, 239), format!("This is {}.", f.what),
                 "It's a backup: bloatmap shows what's in it but won't change anything. You can still copy things out. To restore or remove snapshots, use the tool that made them, so the rest stay consistent.".to_string()),
-            (_, None) => (Color32::from_rgb(242, 193, 78), format!("This looks like {}.", f.what),
+            (_, None) => (YELLOW, format!("This looks like {}.", f.what),
                 "bloatmap is keeping it read-only. Backups are what you reach for on your worst day.".into()),
-            (_, Some((_, left))) => (Color32::from_rgb(242, 120, 92), "Changes are unlocked here.".into(),
+            (_, Some((_, left))) => (RED, "Changes are unlocked here.".into(),
                 format!("For {}:{:02} more. Anything you change here can't be restored from this backup.", left.as_secs() / 60, left.as_secs() % 60)),
         };
         ui.add_space(4.0);
@@ -1326,9 +1437,9 @@ impl App {
                 use crate::frees::Sure;
                 let (head, sure) = r.headline();
                 let col = match sure {
-                    Sure::Exact => Color32::from_rgb(79, 191, 138),
-                    Sure::Partly => Color32::from_rgb(150, 200, 120),
-                    Sure::Little => Color32::from_rgb(242, 193, 78),
+                    Sure::Exact => ink(ui.ctx(), GREEN),
+                    Sure::Partly => ink(ui.ctx(), Color32::from_rgb(150, 200, 120)),
+                    Sure::Little => ink(ui.ctx(), YELLOW),
                     Sure::Unknown => ui.visuals().weak_text_color(),
                 };
                 ui.label(egui::RichText::new(head).color(col));
@@ -1394,7 +1505,7 @@ impl App {
             let freed: u64 = d.groups.iter().map(|g| g.0.freed).sum();
             let unread = d.job.unread.load(Relaxed);
             if d.groups.is_empty() { ui.label("No duplicates of 1 MB or more."); }
-            if unread > 0 { ui.colored_label(Color32::from_rgb(242, 193, 78), format!("{unread} file{} couldn't be read, so copies among them aren't listed", if unread == 1 { "" } else { "s" })); }
+            if unread > 0 { ui.colored_label(ink(ui.ctx(), YELLOW), format!("{unread} file{} couldn't be read, so copies among them aren't listed", if unread == 1 { "" } else { "s" })); }
             if d.groups.is_empty() { return; }
             ui.horizontal(|ui| {
                 let head = match pending.len() {
@@ -1404,7 +1515,7 @@ impl App {
                     n => format!("{n} groups · merging frees up to {}", human(waste)),
                 };
                 ui.label(egui::RichText::new(head).strong());
-                if freed > 0 { ui.label(egui::RichText::new(format!("· freed up to {}", human(freed))).color(Color32::from_rgb(79, 191, 138))); }
+                if freed > 0 { ui.label(egui::RichText::new(format!("· freed up to {}", human(freed))).color(ink(ui.ctx(), GREEN))); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if d.merging.is_some() {
                         if ui.add_enabled(!d.job.cancel.load(Relaxed), egui::Button::new("Cancel")).on_hover_text("What's merged stays merged").clicked() { d.job.cancel.store(true, Relaxed); }
@@ -1415,14 +1526,14 @@ impl App {
             ui.label(egui::RichText::new("Merging keeps every file where it is. The copies just share one set of blocks on disk. The kernel checks the bytes match first.").weak().size(11.5));
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let red = Color32::from_rgb(242, 120, 92);
+                let red = ink(ui.ctx(), RED);
                 for (k, (g, st)) in d.groups.iter().enumerate().take(500) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(if g.copies.len() == 1 { format!("1 copy · {}", human(g.size)) } else { format!("{} copies · {} each", g.copies.len(), human(g.size)) }).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match st {
                             MergeState::Pending => { if ui.add_enabled(d.merging.is_none(), egui::Button::new(format!("Merge · frees up to {}", human(g.wasted())))).on_hover_text(MERGE_HELP).clicked() { merge = vec![k]; } }
                             MergeState::Merging => { ui.spinner(); }
-                            MergeState::Merged => { ui.colored_label(Color32::from_rgb(79, 191, 138), format!("Merged · freed up to {}", human(g.freed))); }
+                            MergeState::Merged => { ui.colored_label(ink(ui.ctx(), GREEN), format!("Merged · freed up to {}", human(g.freed))); }
                             MergeState::Failed(_) => {
                                 if ui.add_enabled(d.merging.is_none(), egui::Button::new("Try again")).clicked() { merge = vec![k]; }
                                 ui.colored_label(red, if g.freed > 0 { format!("Partly merged · freed up to {}", human(g.freed)) } else { "Not merged".into() });
@@ -1466,26 +1577,32 @@ impl App {
             self.dupes = None;
         }
         if let Some(s) = stopped { self.toast(s); }
-        if let Some(p) = reveal && let Err(e) = actions::reveal(&p) { self.toast(format!("Couldn't run that: {e}")); }
+        if let Some(p) = reveal { actions::reveal(&p, self.note(ctx)); }
     }
 
     /// Places menu and the Go to folder box (Ctrl+L), with folder suggestions as you type.
     fn goto_bar(&mut self, ui: &mut egui::Ui) {
         let mut open = None;
         // Every few seconds at most, not every frame: a desktop folder can sit on a share that has gone away.
-        if self.places.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
-            self.places = Some((Instant::now(), places()));
+        // On a thread, and the next only once that's back.
+        if let Some(list) = self.places_rx.as_ref().and_then(|rx| rx.try_recv().ok()) { self.places.1 = list; self.places_rx = None; }
+        if self.places_rx.is_none() && self.places.0.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+            let (tx, rx) = channel();
+            (self.places.0, self.places_rx) = (Some(Instant::now()), Some(rx));
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || { let _ = tx.send(places()); ctx.request_repaint(); });
         }
-        let list = self.places.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        let list = self.places.1.clone();
         ui.menu_button("Places", |ui| {
             for (name, p) in list {
                 if ui.button(name).on_hover_text(p.display().to_string()).clicked() { open = Some(p); ui.close(); }
             }
         });
-        // lock_focus keeps Tab in the box instead of moving to the next widget.
-        let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0).lock_focus(true);
+        // lock_focus keeps Tab in the box, to complete what's typed, instead of moving to the next widget.
+        let typed = !self.goto.is_empty();
+        let edit = egui::TextEdit::singleline(&mut self.goto).hint_text("Go to folder…  Ctrl+L").desired_width(240.0).lock_focus(typed);
         let resp = ui.add(edit);
-        if resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+        if typed && resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
             && let Some(c) = complete(&self.goto) {
             self.goto = c;
             if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
@@ -1495,7 +1612,8 @@ impl App {
         }
         if (!self.asking() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))) || std::mem::take(&mut self.focus_goto) {
             resp.request_focus();
-            self.goto = dir_text(&self.tree.path(self.focus)); // not what was typed before Esc
+            let at = if self.tree.nodes.is_empty() { PathBuf::new() } else { self.tree.path(self.focus) };
+            self.goto = dir_text(if at.as_os_str().is_empty() { &self.root } else { &at }); // a collection has no path of its own. Not what was typed before Esc
             // Selected, like a browser's address bar: typing replaces it, an arrow key keeps it to edit.
             let mut st = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
             st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.goto.chars().count()))));
@@ -1528,7 +1646,7 @@ impl App {
             if n.flags & DIR != 0 { "Folder" } else { KINDS[n.kind as usize].0 },
             100.0 * n.size as f64 / t.nodes[dir].size.max(1) as f64, 100.0 * n.size as f64 / t.nodes[0].size.max(1) as f64);
         if n.flags & DIR == 0 { card += &format!("\nChanged {}", ago(n.days, crate::tree::today())); }
-        if n.flags & FOREIGN != 0 { card += "\nOwned by another user: changes may ask for your password"; }
+        if n.flags & FOREIGN != 0 && !self.is_root { card += "\nOwned by another user: changes may ask for your password"; }
         if n.flags & INCOMPLETE != 0 { card += "\nCouldn't be read completely: more may be in there"; }
         let path = t.path(leaf);
         if unfinished(&path) { card += "\nUnfinished copy left by bloatmap: safe to delete if no copy is running"; }
@@ -1635,7 +1753,7 @@ impl App {
                     let p = usize::MAX - i;
                     let hidden: u64 = t.children(p).skip(MAX_KIDS).map(|c| t.nodes[c].size).sum();
                     painter.text(egui::pos2(x + 14.0, rect.center().y), egui::Align2::LEFT_CENTER,
-                        format!("… {} more · {}", t.nodes[p].count as usize - MAX_KIDS, human(hidden)), font.clone(), weak);
+                        format!("… {} more · {}", t.children(p).filter(|&c| t.nodes[c].size > 0).count() - MAX_KIDS, human(hidden)), font.clone(), weak);
                     continue;
                 }
                 let n = &t.nodes[i];
@@ -1653,11 +1771,17 @@ impl App {
                 let pickable = self.editable(i) && !inside;
                 if picked || (pickable && (resp.hovered() || !sel.is_empty())) {
                     let b = Rect::from_center_size(egui::pos2(rect.left() + BOX / 2.0 + 1.0, rect.center().y), egui::vec2(12.0, 12.0));
-                    let yellow = Color32::from_rgb(242, 193, 78);
+                    let yellow = YELLOW;
                     if picked {
                         painter.rect_filled(b, 3.0, yellow);
                         painter.line(vec![b.min + egui::vec2(2.5, 6.0), b.min + egui::vec2(5.0, 8.5), b.min + egui::vec2(9.5, 3.5)], egui::Stroke::new(1.8, Color32::from_rgb(24, 26, 32)));
                     } else { painter.rect_stroke(b, 3.0, egui::Stroke::new(1.2, weak), egui::StrokeKind::Inside); }
+                }
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {}", if i == 0 { self.rel_path(0) } else { t.name(i).to_string() }, human(n.size))));
+                if resp.has_focus() {
+                    self.row_focus = Some(i);
+                    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, text), egui::StrokeKind::Inside);
+                    if resp.gained_focus() { resp.scroll_to_me(None); }
                 }
                 // Share of the parent, as a thin bar along the bottom.
                 let parent = if i == 0 { 0 } else { n.parent as usize };
@@ -1687,7 +1811,7 @@ impl App {
                     if openable && (on_arrow || i == self.focus) { toggle = Some(i); }
                     if !on_arrow { go = Some(if t.is_dir(i) { i } else { parent }); }
                 }
-                if resp.double_clicked() && !on_box && !t.is_dir(i) { let _ = actions::open(&t.path(i)); }
+                if resp.double_clicked() && !on_box && !t.is_dir(i) { actions::open(&t.path(i), self.note(ui.ctx())); }
             }
         });
         if let Some(i) = toggle && !self.expanded.remove(&i) { self.expanded.insert(i); }
@@ -1726,7 +1850,7 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.busy(), egui::Button::new("Trash")).on_hover_text(self.to_trash()).clicked() { self.trash_items(&sel, false); }
                 ui.menu_button("More", |ui| self.selection_actions(ui, &sel));
-                if ui.button("Clear").clicked() { self.selected.clear(); }
+                if ui.button("Clear").clicked() { self.unselect(); }
             });
             ui.add_space(3.0);
         });
@@ -1734,6 +1858,14 @@ impl App {
 
     /// For keys and buttons that can't do anything right now.
     fn wait(&mut self) { self.toast(if self.op.is_some() { "Wait for the current operation to finish" } else { "Wait for the scan to finish" }.into()); }
+    /// For what opens other programs: that happens off the window's thread, and may fail there.
+    fn note(&self, ctx: &egui::Context) -> actions::Report {
+        let (tx, ctx) = (self.notes.0.clone(), ctx.clone());
+        Box::new(move |msg| { let _ = tx.send(msg); ctx.request_repaint(); })
+    }
+
+    fn unselect(&mut self) { self.selected.clear(); self.sel_anchor = None; }
+
     fn toast(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), false)); }
     fn done(&mut self, msg: String) { self.toast = Some((msg, Instant::now(), true)); }
 
@@ -1755,7 +1887,8 @@ impl App {
             None => { self.toast(format!("{} isn't answering. If it's a network share, it may be down or unreachable.", path.display())); return; }
         };
         // Something may have been mounted there since the scan: that gets a map of its own.
-        if self.scan.is_none() && same_drive && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
+        // During a rescan of one folder the map stays usable. (During a full scan there's no box to type this in.)
+        if same_drive && let Some(i) = self.full.find(&path).filter(|&i| self.full.nodes[i].flags & SKIPPED == 0) {
             if !self.filter.is_all() { self.show(Filter::default()); } // the folder may be outside the filter
             self.focus = i;
             self.pending_zoom = Some(i);
@@ -1770,13 +1903,15 @@ impl App {
             self.root = path;
             self.filter = Filter::default();
             self.focus = 0;
+        } else {
+            self.wait();
         }
     }
 
     fn zoom_to(&mut self, idx: usize) {
         if self.layout_version != self.tree_version { return; }
         self.focus = idx;
-        self.anim = Some((self.view, self.rects[idx], Instant::now()));
+        self.anim = Some((self.view, self.clamp_view(self.rects[idx]), Instant::now()));
     }
 
     fn clamp_view(&self, mut v: [f32; 4]) -> [f32; 4] {
@@ -1819,11 +1954,13 @@ impl App {
         let path = self.tree.path(i);
         let is_dir = self.tree.is_dir(i);
         let dir = if is_dir { path.clone() } else { path.parent().unwrap_or(&path).to_path_buf() };
-        let mut result = Ok(());
-        if ui.button(if is_dir { "Open folder" } else { "Open" }).clicked() { result = actions::open(&path); ui.close(); }
-        if ui.button("Show in file manager").clicked() { result = actions::reveal(&path); ui.close(); }
-        if ui.button("Open terminal here").clicked() { result = actions::terminal(&dir); ui.close(); }
+        let has_path = !path.as_os_str().is_empty(); // a collection is things from several places
+        if has_path {
+        if ui.button(if is_dir { "Open folder" } else { "Open" }).clicked() { actions::open(&path, self.note(ui.ctx())); ui.close(); }
+        if ui.button("Show in file manager").clicked() { actions::reveal(&path, self.note(ui.ctx())); ui.close(); }
+        if ui.button("Open terminal here").clicked() { actions::terminal(&dir, self.note(ui.ctx())); ui.close(); }
         if ui.button("Copy path").clicked() { ui.ctx().copy_text(path.display().to_string()); ui.close(); }
+        }
         let backup = self.backup(&path);
         let unlocked = |f: &Found| backups::unlocked().is_some_and(|(r, _)| r == f.root);
         let locked = backup.as_ref().is_some_and(|f| f.tier == Tier::Locked || (f.tier == Tier::Guarded && !unlocked(f)));
@@ -1838,7 +1975,7 @@ impl App {
                         ui.close();
                     }
                 }
-                Tier::Guarded => { ui.colored_label(Color32::from_rgb(242, 120, 92), format!("Changes unlocked in {}", f.what)); }
+                Tier::Guarded => { ui.colored_label(ink(ui.ctx(), RED), format!("Changes unlocked in {}", f.what)); }
                 Tier::Hint => { ui.label(egui::RichText::new("Might be a backup, going by its name. Take care.").weak()); }
             }
         }
@@ -1856,7 +1993,7 @@ impl App {
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(&[i], true); ui.close(); }
             if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i], false); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
-            let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(Color32::from_rgb(242, 120, 92))).shortcut_text(if keys { "Shift+Del" } else { "" }))
+            let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text(if keys { "Shift+Del" } else { "" }))
                 .on_disabled_hover_text("Wait for the current operation to finish.");
             let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
             if del.clicked() { self.ask_delete(&[i]); ui.close(); }
@@ -1880,7 +2017,7 @@ impl App {
         if is_dir {
             ui.separator();
             // Not of a snapshot or another drive: that would add it to this one's total. "Go to folder" opens it by itself.
-            if self.tree.nodes[i].flags & (SNAPSHOT | OTHER_FS) == 0
+            if has_path && self.tree.nodes[i].flags & (SNAPSHOT | OTHER_FS) == 0
             // shortcut: rescan only from the full view; in a collection view indices don't map to `full`.
                 && ui.add_enabled(!self.busy() && self.filter.is_all(), egui::Button::new("Rescan folder")).clicked() {
                 if i == 0 { self.start_scan(self.root.clone(), None); } else { self.start_scan(path.clone(), Some(i)); }
@@ -1888,7 +2025,6 @@ impl App {
             }
             if ui.button("Zoom into folder").clicked() { self.go_to(i); ui.close(); }
         }
-        if let Err(e) = result { self.toast(format!("Couldn't run that: {e}")); }
     }
 
     /// The line at the bottom: what's running and what just happened. Always there and always one line high, so
@@ -1905,7 +2041,7 @@ impl App {
             let shown = self.toast.clone().filter(|(msg, t, good)| t.elapsed() < Duration::from_secs(if self.undoable(msg, *good) { 10 } else { 5 }));
             if let Some((msg, _, good)) = shown {
                 if self.undoable(&msg, good) && ui.add_enabled(!self.busy(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() { self.undo_last(); }
-                let col = if good { Color32::from_rgb(79, 191, 138) } else { Color32::from_rgb(242, 120, 92) };
+                let col = if good { ink(ui.ctx(), GREEN) } else { ink(ui.ctx(), RED) };
                 ui.add(egui::Label::new(egui::RichText::new(&msg).color(col)).truncate()).on_hover_text(msg);
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
             } else if !self.busy() {
@@ -1972,6 +2108,7 @@ impl eframe::App for App {
         let typing = ctx.egui_wants_keyboard_input();
         let was_typing = std::mem::replace(&mut self.typing, typing);
         self.keys = !typing && !was_typing && !self.asking() && !egui::Popup::is_any_open(&ctx);
+        while let Ok(m) = self.notes.1.try_recv() { self.toast(m); }
         self.dupes_window(&ctx);
         self.poll_op(&ctx);
         self.poll_updates(&ctx);
@@ -1989,7 +2126,7 @@ impl eframe::App for App {
         }
         if self.settings != self.saved {
             self.apply_settings(&ctx);
-            if let Err(e) = crate::settings::save(&self.settings) { self.toast(format!("Couldn't save preferences: {e}")); }
+            if let Err(e) = crate::settings::save(&self.settings, &self.saved) { self.toast(format!("Couldn't save preferences: {e}")); }
             self.saved = self.settings.clone();
         }
         if self.keys && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) { self.undo_last(); }
@@ -2013,13 +2150,15 @@ impl eframe::App for App {
             if seq == self.layout_seq && v == self.tree_version {
                 self.layout_applied = seq;
                 let refit = l.world != self.world || self.layout_version != v;
+                let part = self.part_on_screen();
                 self.world = l.world;
                 self.rects = l.rects;
-                self.upload = Some(Arc::new(l.instances));
+                self.drawn = Some((seq, Arc::new(l.instances)));
                 self.layout_version = v;
                 if refit {
+                    let was = self.focus;
                     self.focus = climb(&self.tree, self.focus, |i| area(self.rects[i]) > 0.0);
-                    self.view = self.clamp_view(self.rects[self.focus]);
+                    self.view = self.clamp_view(part_in(if self.focus == was { part } else { WHOLE }, self.rects[self.focus]));
                     self.anim = None;
                 }
                 // Deeper folders may only now have rectangles: let the current folder catch up with a hand-moved view.
@@ -2059,13 +2198,13 @@ impl eframe::App for App {
                 let hidden = match self.hidden { 0 => String::new(), 1 => "1 folder is hidden from you now. ".into(), n => format!("{n} folders are hidden from you now. ") };
                 ui.label(format!("{hidden}A root copy of bloatmap sees everything."));
                 ui.add_space(6.0);
-                ui.colored_label(Color32::from_rgb(242, 120, 92), "As root, every action works on every file with no password asked, including system files. One wrong click can break your system.");
+                ui.colored_label(ink(ui.ctx(), RED), "As root, every action works on every file with no password asked, including system files. One wrong click can break your system.");
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("It opens in a second window after your password. Apps it opens (file manager, terminal) still run as you.").weak());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() { self.confirm_root = false; }
-                    if ui.button(egui::RichText::new("Rescan as root").color(Color32::from_rgb(242, 120, 92))).clicked() {
+                    if ui.button(egui::RichText::new("Rescan as root").color(ink(ui.ctx(), RED))).clicked() {
                         self.confirm_root = false;
                         let (tx, rx) = channel();
                         let path = self.root.clone(); // not the map's: after a failed first scan that's empty
@@ -2084,9 +2223,16 @@ impl eframe::App for App {
         if unlocked.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(1)); } // countdown, and the lock coming back
         let esc = self.keys && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let unselect = esc && !self.selection().is_empty();
-        if unselect { self.selected.clear(); }
+        if unselect { self.unselect(); }
         let mut clear_filter = esc && !unselect && !self.filter.is_all();
         egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
+            if self.is_root || unlocked.is_some() { // light on red, whatever the theme
+                let v = ui.visuals_mut();
+                (v.override_text_color, v.weak_text_color) = (Some(Color32::WHITE), Some(Color32::from_white_alpha(190)));
+                v.widgets.active.fg_stroke.color = Color32::WHITE;
+                (v.extreme_bg_color, v.window_fill) = (Color32::from_rgb(90, 20, 20), Color32::from_rgb(70, 18, 18));
+                for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { w.weak_bg_fill = Color32::from_rgb(180, 60, 60); }
+            }
             ui.add_space(4.0);
             egui::MenuBar::new().ui(ui, |ui| { // the bar takes the whole row, so the path and Go to box live inside it
                 self.menus(ui);
@@ -2113,7 +2259,7 @@ impl eframe::App for App {
                         if ui.add(egui::Button::new(label).frame(false)).clicked() { self.zoom_to(i); }
                     }
                     let size = egui::RichText::new(human(self.tree.nodes[self.focus].size));
-                    ui.label(if self.is_root { size.color(Color32::from_white_alpha(190)) } else { size.weak() }); // grey on red is unreadable
+                    ui.label(size.weak());
                 }
                 if self.scan.is_some() { ui.add(egui::Spinner::new()); ui.label(egui::RichText::new("rescanning…").weak()); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.goto_bar(ui));
@@ -2131,7 +2277,7 @@ impl eframe::App for App {
                 for (k, msg) in self.failures.iter().enumerate() {
                     ui.horizontal_top(|ui| {
                         if ui.button("Dismiss").clicked() { dismiss = Some(k); }
-                        ui.add(egui::Label::new(egui::RichText::new(msg).color(Color32::from_rgb(242, 120, 92))).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(msg).color(ink(ui.ctx(), RED))).wrap());
                     });
                 }
                 if let Some(k) = dismiss { self.failures.remove(k); }
@@ -2148,13 +2294,13 @@ impl eframe::App for App {
             let files = self.file_count; // counted once per view change, never per frame
             ui.label(egui::RichText::new(format!("{} · {files} file{} · scanned in {:.2} s", human(self.tree.nodes.first().map_or(0, |n| n.size)), if files == 1 { "" } else { "s" }, self.scan_secs)).weak());
             let [snap, other, unread, part] = self.skipped;
-            if part > 0 { ui.colored_label(Color32::from_rgb(242, 193, 78), egui::RichText::new(format!("{part} folder{} couldn't be read completely: more may be in there", if part == 1 { "" } else { "s" })).size(11.5)); }
+            if part > 0 { ui.colored_label(ink(ui.ctx(), YELLOW), egui::RichText::new(format!("{part} folder{} couldn't be read completely: more may be in there", if part == 1 { "" } else { "s" })).size(11.5)); }
             if snap + other + unread > 0 {
                 ui.label(egui::RichText::new(format!("Not scanned: {snap} snapshots · {other} other filesystems · {unread} without access")).weak().size(11.5));
             }
             ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
             if self.fs_network {
-                ui.colored_label(Color32::from_rgb(242, 193, 78), egui::RichText::new("Network drive: scans and changes go over the network, so they can be slow. Sizes are what the server reports.").size(11.5));
+                ui.colored_label(ink(ui.ctx(), YELLOW), egui::RichText::new("Network drive: scans and changes go over the network, so they can be slow. Sizes are what the server reports.").size(11.5));
             }
             if !self.tree.nodes.is_empty() && let Some(f) = self.backup(&self.tree.path(self.focus)) && f.tier != Tier::Hint {
                 self.backup_banner(ui, &f);
@@ -2166,7 +2312,7 @@ impl eframe::App for App {
             }).weak().size(11.5))
                 .on_hover_text("Follows your desktop: the settings portal for dark/light, then KDE, GTK (Adwaita, matugen…) or Kvantum colors. Updates live.");
             if self.is_root {
-                ui.colored_label(Color32::from_rgb(242, 120, 92), egui::RichText::new("⚠ Running as root: every action works on every file").strong());
+                ui.colored_label(ink(ui.ctx(), RED), egui::RichText::new("⚠ Running as root: every action works on every file").strong());
             } else if ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() {
                 self.confirm_root = true;
             }
@@ -2248,7 +2394,7 @@ impl eframe::App for App {
             if let Some(k) = pick { self.focus = 0; self.show(k); }
         })); }
 
-        (self.panel_hover, self.panel_menu_open) = (None, false);
+        (self.panel_hover, self.panel_menu_open, self.row_focus) = (None, false, None);
         if self.settings.show_folders { egui::Panel::left("folders").default_size(300.0).min_size(220.0).resizable(true).show(ui, |ui| {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("FOLDERS").weak().size(11.0));
@@ -2280,7 +2426,7 @@ impl eframe::App for App {
             let to_world = |v: [f32; 4], p: Pos2| [v[0] + (p.x - rect.min.x) / rect.width() * v[2], v[1] + (p.y - rect.min.y) / rect.height() * v[3]];
             if let Some(p) = resp.hover_pos() {
                 let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-                let f = (-scroll * 0.003).exp() / pinch;
+                let f = zoom_step(v, self.world, (-scroll * 0.003).exp() / pinch);
                 if (f - 1.0).abs() > 1e-4 {
                     self.anim = None;
                     let w = to_world(v, p);
@@ -2305,9 +2451,7 @@ impl eframe::App for App {
             // Zoomed or panned away from what the current layout was detailed for: refine once the view settles.
             let lv = self.layout_view;
             let v = self.view;
-            let zoom = lv[2] / v[2];
-            let outside = v[0] < lv[0] - lv[2] || v[1] < lv[1] - lv[3] || v[0] + v[2] > lv[0] + 2.0 * lv[2] || v[1] + v[3] > lv[1] + 2.0 * lv[3];
-            if ready && self.layout_applied == self.layout_seq && self.anim.is_none() && (zoom > 1.5 || zoom < 0.6 || outside) {
+            if ready && self.layout_applied == self.layout_seq && self.anim.is_none() && needs_layout(lv, v) {
                 if self.last_view_change.elapsed() > Duration::from_millis(60) { self.request_layout(self.world, v); }
                 else { ctx.request_repaint_after(Duration::from_millis(30)); }
             }
@@ -2322,7 +2466,7 @@ impl eframe::App for App {
             let shown = if menu_open { menu_target } else if self.panel_menu_open { self.panel_menu.map(|m| m.0) } else { hovered.or(self.panel_hover.map(|h| h.0)) }.filter(|_| ready);
             let hover_dir = shown.map(|l| if l == 0 { 0 } else { self.tree.nodes[l].parent as usize });
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Draw {
-                view: v, hover: hover_dir.filter(|_| ready).map_or([0.0; 4], |d| self.rects[d]), upload: self.upload.take() }));
+                view: v, hover: hover_dir.filter(|_| ready).map_or([0.0; 4], |d| self.rects[d]), layout: self.drawn.clone() }));
             if !ready { return; }
 
             let painter = ui.painter_at(rect);
@@ -2370,7 +2514,7 @@ impl eframe::App for App {
                 let r = to_screen(self.rects[i]);
                 if r.area() > 0.0 && r.intersects(rect) {
                     painter.rect_filled(r, 1.0, Color32::from_rgba_unmultiplied(242, 193, 78, 50));
-                    painter.rect_stroke(r, 1.0, egui::Stroke::new(2.0, Color32::from_rgb(242, 193, 78)), egui::StrokeKind::Inside);
+                    painter.rect_stroke(r, 1.0, egui::Stroke::new(2.0, YELLOW), egui::StrokeKind::Inside);
                 }
             }
             if let (Some(leaf), Some(dir)) = (shown, hover_dir) {
@@ -2392,7 +2536,7 @@ impl eframe::App for App {
             // From the click position: `hovered` is cleared while the press might still become a drag.
             if resp.clicked() && ui.input(|i| i.modifiers.command) && let Some(p) = resp.interact_pointer_pos() {
                 let h = layout::hit(&self.tree, &self.rects, to_world(v, p));
-                if !t.chain(self.focus).contains(&h) { self.toggle_select(h, None); } // that would pick everything on screen
+                if !t.chain(self.focus).contains(&h) { self.toggle_select(h, None); self.sel_anchor = Some(h); } // that would pick everything on screen
             }
             if !menu_open && !self.panel_menu_open && !self.frees.is_empty() { for f in self.frees.drain(..) { f.job.cancel.store(true, Relaxed); } }
             if resp.secondary_clicked() { self.menu_target = hovered.map(|h| (h, self.tree_version)); }
@@ -2411,6 +2555,9 @@ impl eframe::App for App {
             if let Some(m) = menu { if !asking && self.item_keys(ui, m, pos, Aim::Menu) { egui::Popup::close_all(&ctx); } }
             else if keys && let Some(h) = hovered { self.item_keys(ui, h, pos, Aim::Map); }
             else if keys && let Some((i, _)) = self.panel_hover { self.item_keys(ui, i, pos, Aim::Row); }
+            // A row Tab went to, unless the pointer is on something else.
+            else if !asking && !egui::Popup::is_any_open(&ctx) && hovered.is_none()
+                && let Some(i) = self.row_focus.filter(|&i| self.panel_hover.is_none_or(|h| h.0 == i)) { self.item_keys(ui, i, pos, Aim::Menu); }
             if home { self.zoom_to(0); }
         });
     }

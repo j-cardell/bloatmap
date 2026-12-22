@@ -47,31 +47,48 @@ fn with_old_limit(mut cmd: Command) -> Command {
     cmd
 }
 
-/// When bloatmap runs as root (started by "Rescan as root"), open apps as the real user, never as root.
-fn as_user(cmd: Command) -> Command {
-    match std::env::var("BLOATMAP_REAL_USER") {
-        Ok(user) if rustix::process::geteuid().is_root() => {
-            let mut c = Command::new("runuser");
-            c.args(["-u", &user, "--"]).arg(cmd.get_program()).args(cmd.get_args());
-            if let Some(d) = cmd.get_current_dir() { c.current_dir(d); }
-            with_old_limit(c)
-        }
-        _ => with_old_limit(cmd),
-    }
+/// Whose desktop this is, when bloatmap runs as root: programs are opened as that user, never as root.
+/// `relaunched`: as "Rescan as root" passed it on; `sudo`: as sudo did.
+fn real_user(relaunched: Option<String>, sudo: Option<String>) -> Result<String, String> {
+    relaunched.into_iter().chain(sudo).find(|u| !u.is_empty() && u != "root")
+        .ok_or_else(|| "bloatmap runs as root here and doesn't know who you are, and it opens nothing as root".into())
 }
 
-/// Run in the background and reap the child so it never lingers as a zombie.
-fn spawn(cmd: Command) -> std::io::Result<()> {
-    let mut cmd = as_user(cmd);
-    let mut child = cmd.spawn()?;
-    std::thread::spawn(move || { let _ = child.wait(); });
-    Ok(())
+fn as_user(cmd: Command) -> Result<Command, String> {
+    if !rustix::process::geteuid().is_root() { return Ok(with_old_limit(cmd)); }
+    let user = real_user(std::env::var("BLOATMAP_REAL_USER").ok(), std::env::var("SUDO_USER").ok())?;
+    let mut c = Command::new("runuser");
+    c.args(["-u", &user, "--"]).arg(cmd.get_program()).args(cmd.get_args());
+    if let Some(d) = cmd.get_current_dir() { c.current_dir(d); }
+    Ok(with_old_limit(c))
 }
 
-pub fn open(path: &Path) -> std::io::Result<()> {
+/// Where to say that opening something failed.
+pub type Report = Box<dyn FnOnce(String) + Send>;
+
+/// Run a program to its end (some stay for as long as what they opened).
+fn run(cmd: Command) -> Result<(), String> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let began = std::time::Instant::now();
+    let st = as_user(cmd)?.status().map_err(|e| format!("{name}: {e}"))?;
+    // Later than that, it's how the program it opened ended, and nobody is waiting for this any more.
+    if st.success() || began.elapsed() > std::time::Duration::from_secs(5) { Ok(()) } else { Err(format!("{name} failed ({st})")) }
+}
+
+/// Off the window's thread: starting a program in a folder on a dead share waits for the share.
+fn in_background(what: String, report: Report, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    std::thread::spawn(move || if let Err(e) = f() { report(format!("Couldn't open {what}: {e}")); });
+}
+
+fn xdg_open(path: &Path) -> Result<(), String> {
     let mut c = Command::new("xdg-open");
     c.arg(path);
-    spawn(c)
+    run(c)
+}
+
+pub fn open(path: &Path, report: Report) {
+    let path = path.to_path_buf();
+    in_background(path.display().to_string(), report, move || xdg_open(&path));
 }
 
 pub fn file_uri(path: &Path) -> String {
@@ -84,17 +101,15 @@ pub fn file_uri(path: &Path) -> String {
 
 /// Ask the file manager (org.freedesktop.FileManager1) to open the folder with the item selected;
 /// if that service isn't there, open the containing folder instead.
-pub fn reveal(path: &Path) -> std::io::Result<()> {
+pub fn reveal(path: &Path, report: Report) {
     let uri = file_uri(path);
     let parent = path.parent().unwrap_or(path).to_path_buf();
-    std::thread::spawn(move || {
+    in_background(parent.display().to_string(), report, move || {
         let mut busctl = Command::new("busctl");
         busctl.args(["--user", "call", "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
                      "org.freedesktop.FileManager1", "ShowItems", "ass", "1", &uri, ""]);
-        let ok = as_user(busctl).status().is_ok_and(|s| s.success());
-        if !ok { let mut c = Command::new("xdg-open"); c.arg(&parent); let _ = as_user(c).status(); }
+        run(busctl).or_else(|_| xdg_open(&parent))
     });
-    Ok(())
 }
 
 /// Terminals we know how to point at a folder, in fallback order. The flag is used as `{flag}{dir}`;
@@ -113,39 +128,52 @@ fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
 }
 
-pub fn terminal(dir: &Path) -> std::io::Result<()> {
-    // $TERMINAL first, then the first known terminal that is installed.
-    let term = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty() && on_path(t))
-        .or_else(|| TERMINALS.iter().map(|t| t.0).find(|t| on_path(t)).map(String::from))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no terminal found; set $TERMINAL"))?;
-    let name = Path::new(&term).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let flag = TERMINALS.iter().find(|t| t.0 == name).map_or("", |t| t.1);
-    let args = |c: &mut Command| {
-        c.current_dir(dir); // the folder for terminals with no flag (xterm, xdg-terminal-exec, unknown ones)
-        if let Some((words, last)) = flag.rsplit_once(' ') {
-            c.args(words.split_whitespace()).arg(if last.is_empty() { dir.as_os_str().to_owned() } else { format!("{last}{}", dir.display()).into() });
-        } else if !flag.is_empty() {
-            c.arg(format!("{flag}{}", dir.display()));
-        }
-    };
-    if name == "ghostty" {
+pub fn terminal(dir: &Path, report: Report) {
+    let dir = dir.to_path_buf();
+    in_background("a terminal".into(), report, move || {
+        // $TERMINAL first, then the first known terminal that is installed.
+        let term = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty() && on_path(t))
+            .or_else(|| TERMINALS.iter().map(|t| t.0).find(|t| on_path(t)).map(String::from))
+            .ok_or("no terminal found; set $TERMINAL")?;
+        let name = Path::new(&term).file_name().and_then(|n| n.to_str()).unwrap_or("");
         // A running single-instance ghostty ignores --working-directory on a plain launch and opens where
         // the focused terminal is; `+new-window` is the supported way. With no instance running, launch one.
-        let (term, dir) = (term.clone(), dir.to_path_buf());
-        std::thread::spawn(move || {
-            let mut nw = Command::new(&term);
-            nw.arg("+new-window").arg(format!("--working-directory={}", dir.display())).current_dir(&dir);
-            if !as_user(nw).status().is_ok_and(|s| s.success()) {
-                let mut c = Command::new(&term);
-                c.arg(format!("--working-directory={}", dir.display())).current_dir(&dir);
-                let _ = spawn(c);
-            }
-        });
-        return Ok(());
-    }
-    let mut c = Command::new(&term);
-    args(&mut c);
-    spawn(c)
+        if name == "ghostty" {
+            let mut c = Command::new(&term);
+            c.arg("+new-window").args(terminal_args(name, &dir)).current_dir(&dir);
+            if run(c).is_ok() { return Ok(()); }
+        }
+        let mut c = Command::new(&term);
+        c.args(terminal_args(name, &dir)).current_dir(&dir); // the folder for terminals with no flag (xterm, xdg-terminal-exec, unknown ones)
+        run(c)
+    });
+}
+
+fn terminal_args(name: &str, dir: &Path) -> Vec<std::ffi::OsString> {
+    let flag = TERMINALS.iter().find(|t| t.0 == name).map_or("", |t| t.1);
+    let (words, last) = flag.rsplit_once(' ').unwrap_or(("", flag));
+    let mut out: Vec<std::ffi::OsString> = words.split_whitespace().map(Into::into).collect();
+    if !flag.is_empty() { let mut a = std::ffi::OsString::from(last); a.push(dir); out.push(a); }
+    out
+}
+
+#[test]
+fn terminals_get_any_folder_name() {
+    let dir = Path::new(<std::ffi::OsStr as OsStrExt>::from_bytes(b"/a b/\xff"));
+    let args = |n| terminal_args(n, dir).iter().map(|a| a.as_bytes().to_vec()).collect::<Vec<_>>();
+    assert_eq!(args("foot"), [b"--working-directory=/a b/\xff".to_vec()]);
+    assert_eq!(args("kitty"), [b"--directory".to_vec(), b"/a b/\xff".to_vec()]);
+    assert_eq!(args("ptyxis"), [b"--new-window".to_vec(), b"--working-directory=/a b/\xff".to_vec()]);
+    assert!(args("xterm").is_empty() && args("something").is_empty());
+}
+
+#[test]
+fn programs_are_never_opened_as_root() {
+    let u = |a: &str, b: &str| real_user(Some(a.into()), Some(b.into()));
+    assert_eq!(u("ann", ""), Ok("ann".into()));
+    assert_eq!(real_user(None, Some("ann".into())), Ok("ann".into()));
+    assert_eq!(u("", "ann"), Ok("ann".into()));
+    assert!(u("root", "root").is_err() && real_user(None, None).is_err());
 }
 
 #[test]

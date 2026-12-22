@@ -79,7 +79,7 @@ pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
     Ok(dest)
 }
 
-fn percent_decode(s: &[u8]) -> Vec<u8> {
+pub fn percent_decode(s: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
