@@ -130,6 +130,12 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             grep -E 'assert|panicked' <<<"$out" | sed 's/^ */            /' || true
             umount /everyone
         fi
+        if [[ $fs =~ ^(nfs|nfs3|smb)$ ]]; then
+            d=edits-$fs; mkdir -p $m/$d /var/tmp/$d
+            if out=$(cd / && BM_DIR=$m/$d BM_SERVER=/srv/${fs%3}/$d BM_OTHER=/var/tmp/$d /t --ignored --exact ops::attack::edits_by_another_computer_are_noticed --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      edits by another computer are noticed"; else echo "  BROKEN  edits by another computer are noticed"; fails=$((fails+1)); fi
+            grep -E 'assert|panicked|notice$' <<<"$out" | sed 's/^ */            /' || true
+        fi
         for u in root alice; do
             d=$m/$u-area-$fs; runuser -u $u -- mkdir -p $d
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_DIR=$d BM_OTHER=/tmp/other-$u-$fs HOME=$(eval echo ~$u) \

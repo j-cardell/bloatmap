@@ -161,6 +161,26 @@ fn copy_to_a_drive_where_nothing_is_yours() {
     assert!(!from.join("d/f").exists() && to.join("f").exists());
 }
 
+/// Another computer saves a file on a network share while it's being moved off it, and after it was moved there.
+/// `BM_SERVER` is `BM_DIR` as the server sees it; what's written there is news to this computer.
+#[test] #[ignore]
+fn edits_by_another_computer_are_noticed() {
+    throwaway_only();
+    let [share, server, other] = ["BM_DIR", "BM_SERVER", "BM_OTHER"].map(|v| PathBuf::from(std::env::var(v).unwrap()));
+    std::fs::write(share.join("moved"), "old").unwrap();
+    let copied = copy_new(&share.join("moved"), &other.join("moved"), true).map_err(|e| e.msg).unwrap();
+    std::fs::write(server.join("moved"), "a newer version").unwrap();
+    let r = finish_move(&share.join("moved"), &other.join("moved"), &copied);
+    assert!(r.is_err_and(|e| e.msg.contains("changed meanwhile")), "the move didn't notice");
+    assert_eq!(std::fs::read_to_string(server.join("moved")).unwrap(), "a newer version");
+
+    std::fs::write(other.join("undone"), "old").unwrap();
+    let (_, u) = move_into(&other.join("undone"), &share).map_err(|e| e.msg).unwrap();
+    std::fs::write(server.join("undone"), "a newer version").unwrap();
+    assert!(undo(u).is_err_and(|e| e.msg.contains("changed since")), "undo didn't notice");
+    assert_eq!(std::fs::read_to_string(server.join("undone")).unwrap(), "a newer version");
+}
+
 #[test] #[ignore]
 fn root_move_to_another_drive_keeps_the_owner() {
     throwaway_only();
