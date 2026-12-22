@@ -51,7 +51,7 @@ if [ "${1:-}" = inside ]; then
     echo ok > /data/race/src/f; lay ln -s /data/secret /data/race/src/subbait; lay ln -s /data/secret/s1 /data/race/src/fbait
     fails=0
     run() { # user test
-        if [ -n "${NO_SYMLINKS:-}" ] && [[ $2 == copy_while_* || $2 == *_while_a_parent_is_swapped || $2 == root_copy_of_a_users_setuid_program ]]; then
+        if [ -n "${NO_SYMLINKS:-}" ] && [[ $2 == copy_while_* || $2 == *_while_a_parent_is_swapped || $2 == copy_a_folder_into_itself_through_a_symlink || $2 == root_copy_of_a_users_setuid_program ]]; then
             echo "SKIPPED ($1) $2: this filesystem can't hold the symlink or setuid bit it needs"; return; fi
         if out=$(cd / && timeout 300 runuser -u "$1" -- /t --ignored --exact "ops::attack::$2" --nocapture --test-threads=1 2>&1) && grep -q '1 passed' <<<"$out"; then
             echo "SAFE    ($1) $2"; else echo "BROKEN  ($1) $2"; fails=$((fails+1)); fi
@@ -70,6 +70,6 @@ if [ "${1:-}" = inside ]; then
     exit $((fails > 0))
 fi
 cd "$(dirname "$0")/.."
-bin=$(cargo test --release --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
+bin=$(cargo test --release --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*bloatmap-[^"]*\)".*/\1/p' | tail -1)
 podman run --rm --privileged --tmpfs /bloatmap-throwaway -v "$bin":/t:ro -v "$PWD/packaging/attack.sh":/attack.sh:ro \
-    docker.io/library/fedora:latest bash /attack.sh inside
+    docker.io/library/fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c bash /attack.sh inside

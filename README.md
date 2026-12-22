@@ -14,9 +14,9 @@ I wanted something that felt instant on a big drive, so speed was the main goal.
 - **Collections.** It picks out games (Steam, Heroic, Lutris and so on), AI models, build output, caches, containers and VMs, and the trash. Click one to see only that.
 - **File type filters.** Images, video, audio, archives, code, documents and more. You can stack them with collections, so "images inside games" is two clicks.
 - **What hasn't changed in ages.** Pick "not changed in" 6 months, 1 year, 2 years or 5 years to see only files that old, with how much space each covers. It stacks with collections and file types, so "video not changed in 2 years" is two clicks. Hovering a file shows when it last changed. It goes by when a file was last modified, since many systems never record when a file was opened.
-- **Folder tree and go-to box.** A folder list on the left with the same right-click menu and keys as the map; pointing at a row outlines it on the map. A path box (Ctrl+L) with suggestions, and a Places menu for your home folders and mounted drives.
+- **Folder tree and go-to box.** A folder list on the left with the same right-click menu and keys as the map; pointing at a row outlines it on the map. A path box (Ctrl+L) with suggestions, and a Places menu for your home folders and the drives mounted under `/run/media`, `/media` and `/mnt`.
 - **What deleting would really free.** Right-click anything and it checks whether the space is shared with snapshots, reflinked copies or hardlinks elsewhere. On btrfs that number can be very different from the file size, and for compressed files it says "up to".
-- **Duplicate finder.** Finds identical files and, on btrfs, XFS or bcachefs, can merge them so they share the same blocks on disk. Nothing gets deleted and every file stays where it is. The kernel checks the contents match before it merges anything.
+- **Duplicate finder.** Finds identical files of 1 MB or more and, on btrfs, XFS or bcachefs, can merge them so they share the same blocks on disk. Nothing gets deleted and every file stays where it is. The kernel checks the contents match before it merges anything.
 - **File actions.** Rename, move, copy, move to trash or delete permanently, right from the map. Trash, rename and move can be undone (Ctrl+Z). Copies on btrfs or XFS are reflinks, so they're instant and take no extra space. Moving to another drive copies first and only removes the original once the copy is safely on the drive. If something was added or changed there in the meantime, that stays where it was and the message names it. Copies keep the original's dates, and a copy that won't fit is refused before it starts. The map updates in place, no rescan.
 - **Pick several at once.** Tick the boxes in the folder list, or Ctrl+click items there or on the map, or Shift+click a range in the list, then move, copy, trash or delete them together. One question covers all of them, one password covers any that need it, and one Ctrl+Z puts a batch back. If anything in the selection is inside a backup, nothing is changed.
 - **Restore from trash.** Items in the trash can be put back where they came from.
@@ -109,12 +109,12 @@ Tests run with `cargo test`. The reflink and merge checks only run when the repo
 | F2 | Rename |
 | Ctrl+Z | Undo |
 | Ctrl+L | Go to a folder |
-| Esc | Clear the selection, then the filter. During a scan, cancel it |
+| Esc | Clear the selection, then the filter. On the scanning screen, cancel the scan (rescanning one folder has a Cancel button) |
 | F5 | Rescan |
 | Ctrl+, | Preferences |
 | Ctrl+Q | Quit |
 
-Right-click and the Del and F2 keys work the same on the map and in the folder list.
+Right-click and the Del and F2 keys work the same on the map and in the folder list. Tab reaches the rows of the list too, and Del and F2 then work on that row.
 
 ## Safety
 
@@ -128,18 +128,18 @@ Backups get extra care, since they're what you reach for on your worst day. bloa
 
 A system booted from a btrfs snapshot after a rollback is still your running system, so it stays editable. Duplicate merging skips anything inside a backup.
 
-The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs the tests, everyday file actions and attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, as root and as a normal user. It also fills a btrfs drive past 95% and runs everything again, and can make the network shares slow and lossy, drop out mid-copy, or stop answering for 45 seconds the way a busy NAS does. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
+The duplicate merge only shares blocks between files that the kernel confirms are byte for byte identical, and it never deletes anything. `packaging/attack.sh` tries to break all of this in a throwaway container, and runs on every pull request. `packaging/fs-matrix.sh` boots a throwaway Fedora VM and runs everyday file actions, as root and as a normal user, and the attacks on ext4, XFS, btrfs, F2FS, FAT, exFAT, NTFS, NFS and SMB, plus the normal tests on the ones that are drives of their own and hold links (not FAT, exFAT or the network shares). It also fills a btrfs drive past 95% and runs everything again, and can make the network shares slow and lossy, drop out mid-copy, or stop answering for 45 seconds the way a busy NAS does. [vm/README.md](vm/README.md) covers what you need to run it yourself. If you run it as root you can see and open everything on the system, so be careful what you do with it in that mode.
 
 ## Files it keeps, and removing it
 
-bloatmap keeps one file of its own: your preferences, in `~/.config/bloatmap/settings.conf` (or `$XDG_CONFIG_HOME/bloatmap/` if you've set that). There's no cache, database, log or scan history.
+bloatmap keeps one file of its own: your preferences, in `~/.config/bloatmap/settings.conf` (or `$XDG_CONFIG_HOME/bloatmap/` if you've set that). There's no database, log or scan history. If your system has no private folder for running programs (`$XDG_RUNTIME_DIR`), it makes an empty `~/.cache/bloatmap` for the AppImage to unpack into while it runs as root.
 
 If you ever used "Rescan as root", the root window keeps its own copy in `/root/.config/bloatmap/`.
 
 To remove it completely:
 
 ```sh
-rm -rf ~/.config/bloatmap
+rm -rf ~/.config/bloatmap ~/.cache/bloatmap
 sudo rm -rf /root/.config/bloatmap   # only if you used root mode
 ```
 
