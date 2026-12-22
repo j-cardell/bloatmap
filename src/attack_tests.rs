@@ -161,6 +161,60 @@ fn copy_to_a_drive_where_nothing_is_yours() {
     assert!(!from.join("d/f").exists() && to.join("f").exists());
 }
 
+/// A NAS shows a drive of its own inside a share as a plain folder, until something looks into it.
+#[test] #[ignore]
+fn a_drive_inside_a_share_stays() {
+    throwaway_only();
+    let [share, server, other] = ["BM_DIR", "BM_SERVER", "BM_OTHER"].map(|v| PathBuf::from(std::env::var(v).unwrap()));
+    let (p, inner) = (share.join("media"), share.join("media/inner"));
+    let ops: [(&str, &dyn Fn() -> Result<()>); 5] = [("delete", &|| delete(&p).map(|_| ())), ("trash", &|| trash(&p).map(|_| ())), ("rename", &|| rename(&p, "x").map(|_| ())),
+        ("move", &|| move_into(&p, &other).map(|_| ())), ("second half of a move", &|| nothing_protected_inside(&p, true))];
+    for (how, op) in ops {
+        assert!(!mount_points().map_err(|e| e.msg).unwrap().contains(&inner), "{how}: it's mounted already, so this shows nothing");
+        let r = op(); show(&r);
+        assert_eq!(std::fs::read_to_string(server.join("media/inner/f")).unwrap_or_default(), "precious", "{how} went through to the drive inside");
+        assert!(r.is_err_and(|e| e.msg.contains("media/inner") && !e.partial), "{how}");
+        assert!(std::process::Command::new("umount").arg(&inner).status().unwrap().success());
+    }
+}
+
+/// While root copies a folder of mallory's, mallory keeps swapping a file of theirs with one of root's, and a
+/// link likewise. Whatever comes out, contents and owner belong together.
+#[test] #[ignore]
+fn a_swapped_file_keeps_its_own_owner() {
+    throwaway_only();
+    use std::os::unix::fs::{chown, symlink, PermissionsExt};
+    let d = PathBuf::from("/data/owners");
+    std::fs::create_dir_all(&d).unwrap();
+    for (n, uid, mode) in [("root", 0, 0o600), ("mallory", 1001, 0o4755)] {
+        std::fs::write(d.join(n), n).unwrap();
+        chown(d.join(n), Some(uid), Some(uid)).unwrap();
+        std::fs::set_permissions(d.join(n), std::fs::Permissions::from_mode(mode)).unwrap();
+        symlink(n, d.join(format!("{n}-link"))).unwrap();
+        std::os::unix::fs::lchown(d.join(format!("{n}-link")), Some(uid), Some(uid)).unwrap();
+    }
+    let (a, b) = (d.clone(), d.clone());
+    let files = swap_forever(move || Some((a.join("root"), a.join("mallory"))));
+    let links = swap_forever(move || Some((b.join("root-link"), b.join("mallory-link"))));
+    let mut wrong = None;
+    for i in 0..3000 {
+        let out = PathBuf::from("/mnt/shared/owners");
+        std::fs::create_dir_all(&out).unwrap();
+        let _ = copy_into(&d, &out);
+        for e in std::fs::read_dir(out.join("owners")).into_iter().flatten().flatten() {
+            let (p, m) = (e.path(), e.metadata().unwrap());
+            let whose = if m.is_symlink() { std::fs::read_link(&p).unwrap().display().to_string() } else { read(p.to_str().unwrap()) };
+            if m.uid() != if whose == "root" { 0 } else { 1001 } { wrong.get_or_insert(format!("copy {i}: {whose}'s {} belongs to {}", if m.is_symlink() { "link" } else { "contents" }, m.uid())); }
+        }
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    let swaps = (files.stop(), links.stop());
+    println!("    swaps: {swaps:?}");
+    assert!(swaps.0 > 0 && swaps.1 > 0, "the race never happened");
+    assert_eq!(wrong, None);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// Another computer saves a file on a network share while it's being moved off it, and after it was moved there.
 /// `BM_SERVER` is `BM_DIR` as the server sees it; what's written there is news to this computer.
 #[test] #[ignore]
@@ -173,6 +227,14 @@ fn edits_by_another_computer_are_noticed() {
     let r = finish_move(&share.join("moved"), &other.join("moved"), &copied);
     assert!(r.is_err_and(|e| e.msg.contains("changed meanwhile")), "the move didn't notice");
     assert_eq!(std::fs::read_to_string(server.join("moved")).unwrap(), "a newer version");
+
+    // One that appears there after we saw that the name was free isn't overwritten.
+    assert!(!is_there(&share.join("theirs")).unwrap());
+    std::fs::write(share.join("ours"), "ours").unwrap();
+    std::fs::write(server.join("theirs"), "theirs").unwrap();
+    let r = rename_noreplace(&share.join("ours"), &share.join("theirs"));
+    assert_eq!(std::fs::read_to_string(server.join("theirs")).unwrap(), "theirs", "overwrote another computer's file");
+    assert!(r.is_err_and(|e| e.kind() == ErrorKind::AlreadyExists));
 
     std::fs::write(other.join("undone"), "old").unwrap();
     let (_, u) = move_into(&other.join("undone"), &share).map_err(|e| e.msg).unwrap();

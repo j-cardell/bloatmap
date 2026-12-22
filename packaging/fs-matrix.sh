@@ -136,6 +136,14 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             then echo "  ok      edits by another computer are noticed"; else echo "  BROKEN  edits by another computer are noticed"; fails=$((fails+1)); fi
             grep -E 'assert|panicked|notice$' <<<"$out" | sed 's/^ */            /' || true
         fi
+        if [[ $fs =~ ^nfs ]]; then # a second drive in the server, inside the shared folder
+            d=nested-$fs; s=/srv/nfs/$d; mkdir -p $s/media/inner /var/tmp/$d; mount -t tmpfs tmpfs $s/media/inner; printf precious > $s/media/inner/f
+            chmod -R 777 $s; exportfs -o rw,no_root_squash,no_subtree_check,nohide,fsid=9 127.0.0.1:$s/media/inner
+            if out=$(cd / && BM_DIR=$m/$d BM_SERVER=$s BM_OTHER=/var/tmp/$d /t --ignored --exact ops::attack::a_drive_inside_a_share_stays --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      a drive inside a share stays"; else echo "  BROKEN  a drive inside a share stays"; fails=$((fails+1)); fi
+            grep -E 'assert|panicked|op result| went |mounted already' <<<"$out" | sed 's/^ */            /' || true
+            umount $m/$d/media/inner 2>/dev/null || true; exportfs -u 127.0.0.1:$s/media/inner; umount $s/media/inner
+        fi
         for u in root alice; do
             d=$m/$u-area-$fs; runuser -u $u -- mkdir -p $d
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_DIR=$d BM_OTHER=/tmp/other-$u-$fs HOME=$(eval echo ~$u) \
