@@ -89,11 +89,14 @@ struct Dupes {
     groups: Vec<(crate::dupes::Group, MergeState)>,
     done: bool,
     open: bool,
-    merging: Option<Receiver<(usize, crate::dupes::Merged)>>,
+    closed_merging: bool, // the window was closed during a merge
+    merging: Option<Receiver<(usize, crate::dupes::Group, Option<String>)>>, // the group afterwards, and what went wrong
 }
 
+impl Dupes { fn busy(&self) -> bool { !self.done || self.merging.is_some() } }
+
 #[derive(Clone, PartialEq)]
-enum MergeState { Pending, Merging, Merged(u64), Failed(u64, String) } // bytes freed at most
+enum MergeState { Pending, Merging, Merged, Failed(String) }
 
 // `prev_root`: where to go back to if the scan is given up. `cancelled`: when Cancel was pressed.
 struct Scan { progress: Arc<Progress>, rx: Receiver<std::io::Result<Tree>>, started: Instant, target: Option<usize>, prev_root: PathBuf, cancelled: Option<Instant> }
@@ -262,7 +265,7 @@ fn dir_text(p: &Path) -> String { let s = tilde(p); if s.ends_with('/') { s } el
 /// Preferences ▸ sizes in GiB (1024) instead of GB (1000). Global because sizes are printed everywhere.
 static BINARY_UNITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn human(b: u64) -> String {
+pub fn human(b: u64) -> String {
     let binary = BINARY_UNITS.load(Relaxed);
     let (base, u) = if binary { (1024f64, ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]) } else { (1000f64, ["B", "KB", "MB", "GB", "TB", "PB"]) };
     let i = ((b.max(1) as f64).ln() / base.ln()) as usize;
@@ -769,7 +772,7 @@ impl App {
                 ui.checkbox(&mut self.settings.labels, "Folder names on the map");
             });
             ui.menu_button("Tools", |ui| {
-                let searching = self.dupes.as_ref().is_some_and(|d| !d.done);
+                let searching = self.dupes.as_ref().is_some_and(Dupes::busy);
                 if ui.add_enabled(!searching && !self.tree.nodes.is_empty(), egui::Button::new("Find duplicates")).clicked() { self.find_dupes(); ui.close(); }
                 let trash = self.collections.iter().position(|c| c.name == "Trash" && c.size > 0);
                 if ui.add_enabled(trash.is_some(), egui::Button::new("Show the trash")).on_disabled_hover_text("Nothing in the trash here").clicked() {
@@ -1320,20 +1323,23 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
             Some(r) => {
-                // Unchecked bytes are unknown, not shared, so they never make it "almost nothing".
-                let known = r.shared + r.linked;
-                let almost = known > 0 && r.frees * 100 < r.frees + known;
-                let upto = if r.compressed { "up to " } else { "" };
-                let (head, col) = if known + r.unchecked == 0 { (format!("Deleting frees {upto}{}", human(r.frees)), Color32::from_rgb(79, 191, 138)) }
-                    else if r.frees + known == 0 { ("Couldn't check what deleting frees".into(), ui.visuals().weak_text_color()) }
-                    else if almost { ("Deleting frees almost nothing".into(), Color32::from_rgb(242, 193, 78)) }
-                    else { (format!("Deleting frees {} {}", if r.compressed { "around" } else { "at least" }, human(r.frees)), Color32::from_rgb(150, 200, 120)) };
+                use crate::frees::Sure;
+                let (head, sure) = r.headline();
+                let col = match sure {
+                    Sure::Exact => Color32::from_rgb(79, 191, 138),
+                    Sure::Partly => Color32::from_rgb(150, 200, 120),
+                    Sure::Little => Color32::from_rgb(242, 193, 78),
+                    Sure::Unknown => ui.visuals().weak_text_color(),
+                };
                 ui.label(egui::RichText::new(head).color(col));
                 let mut detail = |s: String, why: &str| { ui.label(egui::RichText::new(s).weak().size(12.0)).on_hover_text(why); };
                 if r.compressed { detail("compressed on disk".into(), "This drive stores these files compressed, so they take up less than their size, and deleting them gives back less."); }
                 if r.shared > 0 { detail(format!("{} shared (snapshot or copy)", human(r.shared)), "Reflink copies and btrfs snapshots point at the same data. It's freed only when nothing else uses it."); }
+                if r.inside > 0 { detail(format!("{} of it between files in here", human(r.inside)), "The files that share it are deleted together, so it's freed too, unless a snapshot or a copy elsewhere also uses it."); }
+                if r.inline > 0 && r.inline * 100 >= r.frees { detail(format!("{} in tiny files", human(r.inline)), "btrfs keeps these among its own records, and can't say whether a snapshot still holds them."); }
                 if r.linked > 0 { detail(format!("{} hardlinked elsewhere", human(r.linked)), "Those files also exist under another name outside this folder, so deleting here frees nothing."); }
                 if r.unchecked > 0 { detail(format!("{} couldn't be checked", human(r.unchecked)), "No permission to open these files, or the filesystem can't report sharing."); }
+                if r.hidden { detail("some folders in it couldn't be read".into(), "What's in them isn't counted here. Rescan as root to see it."); }
             }
         }
     }
@@ -1343,7 +1349,7 @@ impl App {
         let (tx, rx) = channel();
         let (t, j) = (self.tree.clone(), job.clone());
         std::thread::spawn(move || { let _ = tx.send(crate::dupes::find(&t, 0, &j)); });
-        self.dupes = Some(Dupes { title: format!("Duplicates in {}", self.rel_path(0)), job, rx, groups: vec![], done: false, open: true, merging: None });
+        self.dupes = Some(Dupes { title: format!("Duplicates in {}", self.rel_path(0)), job, rx, groups: vec![], done: false, open: true, merging: None, closed_merging: false });
     }
 
     /// The duplicates window: progress while searching, then groups with Merge buttons.
@@ -1357,11 +1363,18 @@ impl App {
         } }
         if let Some(rx) = &d.merging {
             let ended = loop { match rx.try_recv() {
-                Ok((k, r)) => d.groups[k].1 = match r { (b, None) => MergeState::Merged(b), (b, Some(e)) => MergeState::Failed(b, e.to_string()) },
+                Ok((k, g, problem)) => d.groups[k] = (g, match problem {
+                    None => MergeState::Merged,
+                    Some(_) if d.job.cancel.load(Relaxed) => MergeState::Pending,
+                    Some(e) => MergeState::Failed(e),
+                }),
                 Err(e) => break e == std::sync::mpsc::TryRecvError::Disconnected,
             } };
-            if ended { for g in &mut d.groups { if g.1 == MergeState::Merging { g.1 = MergeState::Failed(0, "it stopped unexpectedly".into()); } } }
-            if !d.groups.iter().any(|g| g.1 == MergeState::Merging) { d.merging = None; }
+            if ended {
+                d.merging = None;
+                let left = if d.job.cancel.load(Relaxed) { MergeState::Pending } else { MergeState::Failed("it stopped unexpectedly".into()) };
+                for g in &mut d.groups { if g.1 == MergeState::Merging { g.1 = left.clone(); } }
+            }
         }
         let mut open = d.open;
         let mut merge: Vec<usize> = vec![];
@@ -1378,8 +1391,11 @@ impl App {
             }
             let pending: Vec<usize> = (0..d.groups.len()).filter(|&k| d.groups[k].1 == MergeState::Pending).collect();
             let waste: u64 = pending.iter().map(|&k| d.groups[k].0.wasted()).sum();
-            let freed: u64 = d.groups.iter().map(|g| if let MergeState::Merged(b) | MergeState::Failed(b, _) = g.1 { b } else { 0 }).sum();
-            if d.groups.is_empty() { ui.label("No duplicates of 1 MB or more."); return; }
+            let freed: u64 = d.groups.iter().map(|g| g.0.freed).sum();
+            let unread = d.job.unread.load(Relaxed);
+            if d.groups.is_empty() { ui.label("No duplicates of 1 MB or more."); }
+            if unread > 0 { ui.colored_label(Color32::from_rgb(242, 193, 78), format!("{unread} file{} couldn't be read, so copies among them aren't listed", if unread == 1 { "" } else { "s" })); }
+            if d.groups.is_empty() { return; }
             ui.horizontal(|ui| {
                 let head = match pending.len() {
                     0 if d.merging.is_some() => "Merging…".to_string(),
@@ -1390,7 +1406,9 @@ impl App {
                 ui.label(egui::RichText::new(head).strong());
                 if freed > 0 { ui.label(egui::RichText::new(format!("· freed up to {}", human(freed))).color(Color32::from_rgb(79, 191, 138))); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!pending.is_empty() && d.merging.is_none(), egui::Button::new("Merge all"))
+                    if d.merging.is_some() {
+                        if ui.add_enabled(!d.job.cancel.load(Relaxed), egui::Button::new("Cancel")).on_hover_text("What's merged stays merged").clicked() { d.job.cancel.store(true, Relaxed); }
+                    } else if ui.add_enabled(!pending.is_empty(), egui::Button::new("Merge all"))
                         .on_hover_text(MERGE_HELP).clicked() { merge = pending.clone(); }
                 });
             });
@@ -1400,17 +1418,20 @@ impl App {
                 let red = Color32::from_rgb(242, 120, 92);
                 for (k, (g, st)) in d.groups.iter().enumerate().take(500) {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{} copies · {} each", g.copies.len(), human(g.size))).strong());
+                        ui.label(egui::RichText::new(if g.copies.len() == 1 { format!("1 copy · {}", human(g.size)) } else { format!("{} copies · {} each", g.copies.len(), human(g.size)) }).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match st {
                             MergeState::Pending => { if ui.add_enabled(d.merging.is_none(), egui::Button::new(format!("Merge · frees up to {}", human(g.wasted())))).on_hover_text(MERGE_HELP).clicked() { merge = vec![k]; } }
                             MergeState::Merging => { ui.spinner(); }
-                            MergeState::Merged(b) => { ui.colored_label(Color32::from_rgb(79, 191, 138), format!("Merged · freed up to {}", human(*b))); }
-                            MergeState::Failed(b, _) => { ui.colored_label(red, if *b > 0 { format!("Partly merged · freed up to {}", human(*b)) } else { "Not merged".into() }); }
+                            MergeState::Merged => { ui.colored_label(Color32::from_rgb(79, 191, 138), format!("Merged · freed up to {}", human(g.freed))); }
+                            MergeState::Failed(_) => {
+                                if ui.add_enabled(d.merging.is_none(), egui::Button::new("Try again")).clicked() { merge = vec![k]; }
+                                ui.colored_label(red, if g.freed > 0 { format!("Partly merged · freed up to {}", human(g.freed)) } else { "Not merged".into() });
+                            }
                         });
                     });
-                    if let MergeState::Failed(_, e) = st { ui.colored_label(red, e); } // its own line: it can be long
+                    if let MergeState::Failed(e) = st { ui.colored_label(red, e); } // its own line: it can be long
                     for copy in &g.copies {
-                        for (n, p) in copy.iter().enumerate() {
+                        for (n, p) in copy.paths.iter().enumerate() {
                             let shown = tilde(p);
                             let text = if n == 0 { shown } else { format!("    ↳ {shown}  (already shares blocks)") };
                             if ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).truncate().sense(egui::Sense::click()))
@@ -1422,15 +1443,29 @@ impl App {
                 if d.groups.len() > 500 { ui.label(format!("…and {} more groups", d.groups.len() - 500)); }
             });
         });
+        if d.open && !open { d.closed_merging = d.merging.is_some(); }
         d.open = open;
         if !merge.is_empty() {
             let (tx, rx) = channel();
             let work: Vec<(usize, crate::dupes::Group)> = merge.iter().map(|&k| { d.groups[k].1 = MergeState::Merging; (k, d.groups[k].0.clone()) }).collect();
-            std::thread::spawn(move || for (k, g) in work { if tx.send((k, crate::dupes::merge(&g))).is_err() { break; } });
+            d.job.cancel.store(false, Relaxed);
+            let job = d.job.clone();
+            std::thread::spawn(move || for (k, mut g) in work {
+                if job.cancel.load(Relaxed) { break; }
+                let problem = crate::dupes::merge(&mut g, &job.cancel);
+                let _ = tx.send((k, g, problem));
+            });
             d.merging = Some(rx);
         }
         if d.merging.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
-        if !open && d.done && d.merging.is_none() { self.dupes = None; } else if !open { d.job.cancel.store(true, Relaxed); }
+        // Closing the window stops what it was doing; that takes a moment.
+        let mut stopped = None;
+        if !open && d.busy() { d.job.cancel.store(true, Relaxed); } else if !open {
+            let freed: u64 = d.groups.iter().map(|g| g.0.freed).sum();
+            if d.closed_merging { stopped = Some(format!("Stopped merging duplicates · freed up to {}", human(freed))); }
+            self.dupes = None;
+        }
+        if let Some(s) = stopped { self.toast(s); }
         if let Some(p) = reveal && let Err(e) = actions::reveal(&p) { self.toast(format!("Couldn't run that: {e}")); }
     }
 
@@ -2135,7 +2170,7 @@ impl eframe::App for App {
             } else if ui.add_enabled(self.relaunch.is_none(), egui::Button::new("Rescan as root…")).clicked() {
                 self.confirm_root = true;
             }
-            let searching = self.dupes.as_ref().is_some_and(|d| !d.done);
+            let searching = self.dupes.as_ref().is_some_and(Dupes::busy);
             if ui.add_enabled(!searching && !self.tree.nodes.is_empty(), egui::Button::new("Find duplicates"))
                 .on_hover_text("Look for identical files (1 MB or more) in what's on screen now").clicked() {
                 self.find_dupes();

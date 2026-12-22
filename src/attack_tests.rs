@@ -485,8 +485,9 @@ fn nearly_full_drive() {
     rename(&a, "a2").and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("rename and undo");
     trash(&a).and_then(|(_, u)| undo(u)).map_err(|e| e.msg).expect("trash and restore");
     std::fs::copy(&a, &b).unwrap();
-    let g = crate::dupes::Group { size: 1 << 20, copies: vec![vec![a.clone()], vec![b.clone()]] };
-    println!("    merge: {}", match crate::dupes::merge(&g) { (n, None) => format!("merged, {n} bytes back"), (_, Some(e)) => format!("refused: {e}") });
+    let copy = |p: &Path| crate::dupes::Stored { paths: vec![p.into()], on_disk: 1 << 20, shared: 0 };
+    let mut g = crate::dupes::Group { size: 1 << 20, copies: vec![copy(&a), copy(&b)], freed: 0 };
+    println!("    merge: {}", crate::dupes::merge(&mut g, &Default::default()).map_or_else(|| format!("merged, {} bytes back", g.freed), |e| format!("refused: {e}")));
     for p in [&a, &b] { assert_eq!(std::fs::read(p).unwrap(), vec![5u8; 1 << 20], "{} changed", p.display()); }
     delete(&b).map_err(|e| e.msg).expect("delete");
     delete(&a).map_err(|e| e.msg).expect("delete");
@@ -533,10 +534,10 @@ fn features_degrade_honestly() {
     for n in ["one", "two"] { std::fs::write(t.join(n), &data).unwrap(); std::fs::File::open(t.join(n)).unwrap().sync_all().unwrap(); }
     let tree = crate::scan::scan(&t, &Default::default()).unwrap();
     println!("    scanned size: {} (files hold {})", tree.nodes[0].size, 2 * data.len());
-    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    let mut g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "two identical files are one group: {g:?}");
-    let m = crate::dupes::merge(&g[0]);
-    println!("    merge: {}", m.1.as_ref().map_or_else(|| format!("merged, {} bytes back", m.0), |e| format!("refused: {e}")));
+    let m = crate::dupes::merge(&mut g[0], &Default::default());
+    println!("    merge: {}", m.map_or_else(|| format!("merged, {} bytes back", g[0].freed), |e| format!("refused: {e}")));
     for n in ["one", "two"] { assert_eq!(std::fs::read(t.join(n)).unwrap(), data, "{n} changed"); }
     let f = crate::frees::compute(&tree, 0, &Default::default()).unwrap();
     println!("    frees: {f:?}");
@@ -599,10 +600,10 @@ fn backups_are_never_changed() {
     refused("copy into a repository through a symlink", copy_into(p("/data/plain"), p("/data/bk/sneaky")).map(|_| ()));
     refused("delete through a symlinked folder", delete(p("/data/bk/sneaky/0")).map(|_| ()));
     let tree = crate::scan::scan(p("/data/bk"), &Default::default()).unwrap();
-    let g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
+    let mut g = crate::dupes::find(&tree, 0, &Default::default()).unwrap();
     assert_eq!(g.len(), 1, "{g:?}");
-    let m = crate::dupes::merge(&g[0]); println!("    merge with a copy inside a backup: {m:?}");
-    assert!(m.0 == 0 && m.1.is_some(), "merged a file inside a backup");
+    let m = crate::dupes::merge(&mut g[0], &Default::default()); println!("    merge with a copy inside a backup: {m:?}");
+    assert!(g[0].freed == 0 && m.is_some(), "merged a file inside a backup");
     // Copying out is how people restore: allowed.
     copy_into(&ts.join("etc"), p("/data/restored")).map_err(|e| e.msg).unwrap();
     assert_eq!(read("/data/restored/etc/passwd"), "root\n");
