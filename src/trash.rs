@@ -64,8 +64,9 @@ pub fn original(info: &Path) -> Result<PathBuf> {
 /// Move a trashed item back to where it was deleted from. Never overwrites: if something is already
 /// there, nothing moves. Returns the restored path.
 pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
-    use crate::ops::{fits_on, make_parents, move_path, not_backup, pinned};
+    use crate::ops::{fits_on, make_parents, may_leave, move_path, not_backup, pinned};
     let dest = original(info)?;
+    may_leave(item)?;
     not_backup(&dest)?;
     make_parents(&dest)?; // its folder may be gone too
     // Some file managers put things from other drives in the home trash: then it's a move to another drive.

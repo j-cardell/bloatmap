@@ -105,6 +105,23 @@ fn where_(p: &Path) -> std::io::Result<(u32, u32, u64)> {
 /// Snapshots and backups are never changed (see backups.rs); copying out of them is fine.
 pub(crate) fn not_backup(p: &Path) -> Result<()> { Ok(crate::backups::check(p)?) }
 
+/// "Allow deleting and moving on network drives" in Preferences. Tests on network drives have it on.
+pub static NETWORK_CHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+/// Comes first in the root helper's arguments when that's on.
+pub const NETWORK_FLAG: &str = "--network-changes";
+pub const ONLY_COPIES: &str = "this is on a network drive, where other people may be using it. bloatmap only copies there unless you allow more in Preferences";
+
+/// Whether `p` may go from where it is: not from a network drive, unless that's allowed. Others may be using
+/// it there, and can't be locked out. Putting something new there is fine.
+pub(crate) fn may_leave(p: &Path) -> Result<()> {
+    if NETWORK_CHANGES.load(std::sync::atomic::Ordering::Relaxed) { return Ok(()); }
+    match crate::scan::fs_info(&p.parent().unwrap_or(p).join(".")) {
+        Some((fs, ..)) if !crate::scan::is_network(&fs) => Ok(()),
+        Some(_) => Err(fail(ONLY_COPIES)),
+        None => { std::fs::symlink_metadata(p)?; Err(fail("can't tell if this is on a network drive, so nothing is changed")) }
+    }
+}
+
 /// Run `f` on `paths` with each one's parent folder opened first: `f` gets `/proc/self/fd/N/name`, which
 /// always leads into that open folder. So the checks and the change are certain to be about the same
 /// item, even if someone swaps a folder above it for a symlink in between.
@@ -266,6 +283,7 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
 /// `p`, and everything in it, may be moved or renamed.
 fn unprotected(p: &Path) -> Result<()> {
     not_vital(p)?;
+    may_leave(p)?;
     not_backup(p)?;
     // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
     if let Some(m) = mounted_in(&real(p))? {
@@ -284,7 +302,7 @@ fn mount_points() -> Result<Vec<PathBuf>> {
 fn mounted_in(real: &Path) -> Result<Option<PathBuf>> { Ok(mount_points()?.into_iter().find(|m| m.starts_with(real) && m != real)) }
 
 /// A path as the kernel writes it in its lists: space, tab, newline and backslash as `\040` and so on.
-fn unescape_mount(s: &[u8]) -> PathBuf {
+pub(crate) fn unescape_mount(s: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -305,6 +323,7 @@ pub(crate) fn may_delete(path: &Path) -> Result<()> { pinned([path], |[p]| delet
 
 fn deletable(p: &Path) -> Result<()> {
     not_vital(p)?;
+    may_leave(p)?;
     not_backup(p)?;
     guard(p)?;
     nothing_protected_inside(p, true)?;
@@ -915,6 +934,7 @@ pub fn undo_some(u: Undo) -> (Change, Option<Fail>, Option<Undo>) {
             Ok(Change { removed: vec![item.clone()], added: vec![dest] })
         })(),
         Undo::MoveBack { now, was, .. } => (|| {
+            may_leave(now)?; // before making folders
             if was.parent().is_some_and(|d| is_there(d).is_ok_and(|x| !x)) { not_backup(was)?; make_parents(was)?; }
             pinned([now, was], |[now, was]| {
                 unprotected(now)?;

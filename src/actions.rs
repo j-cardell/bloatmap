@@ -248,6 +248,7 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>) 
             Some(a) => { c.arg(ENV).args(appimage_args(a)?); }
             None => { c.arg(std::env::current_exe()?); }
         }
+        if crate::ops::NETWORK_CHANGES.load(std::sync::atomic::Ordering::Relaxed) { c.arg(crate::ops::NETWORK_FLAG); }
         unlock_too(&mut c);
         c.args(ops.iter().flat_map(|o| o.args())).stdin(Stdio::null()).output()
             .map_err(|e| if e.raw_os_error() == Some(libc::E2BIG) { std::io::Error::other("too many items to do as root in one go. Pick fewer, or the folder they're in") }

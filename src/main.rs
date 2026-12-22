@@ -63,7 +63,9 @@ fn main() -> eframe::Result {
     }
     let _ = rayon::ThreadPoolBuilder::new().stack_size(DEEP_STACK).build_global(); // they scan sibling folders in parallel
     // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let network = args.first().is_some_and(|a| a == ops::NETWORK_FLAG);
+    if network { args.remove(0); ops::NETWORK_CHANGES.store(true, std::sync::atomic::Ordering::Relaxed); }
     if let Some(list) = ops::AsRoot::parse_all(&args) {
         let r = std::thread::Builder::new().stack_size(DEEP_STACK).spawn(move || {
             actions::tell(actions::STARTED);
@@ -74,7 +76,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // Never on to the window: it would open as root, on a folder called --as-root.
-    if args.first().is_some_and(|a| a == "--as-root") { eprintln!("--as-root: not a list of operations"); std::process::exit(2); }
+    if network || args.first().is_some_and(|a| a == "--as-root") { eprintln!("--as-root: not a list of operations"); std::process::exit(2); }
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     let last = settings::load();
     let last = last.last_folder.filter(|p| {

@@ -377,14 +377,24 @@ mod tests {
 
 /// The filesystem `path` lives on, from /proc/self/mountinfo: (type, device, notable options).
 pub fn fs_info(path: &Path) -> Option<(String, String, String)> {
-    let mnt = rustix::fs::statx(rustix::fs::CWD, path, AtFlags::empty(), StatxFlags::MNT_ID).ok()?.stx_mnt_id;
-    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let line = info.lines().find(|l| l.split(' ').next() == Some(&mnt.to_string()))?;
+    let st = rustix::fs::statx(rustix::fs::CWD, path, AtFlags::empty(), StatxFlags::MNT_ID).ok()?;
+    let info = std::fs::read("/proc/self/mountinfo").ok()?;
+    let info = String::from_utf8_lossy(&info); // one odd mount name mustn't hide all the others
+    let line = if st.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
+        let id = st.stx_mnt_id.to_string();
+        info.lines().find(|l| l.split(' ').next() == Some(&id))?
+    } else { mount_above(&info, &std::fs::canonicalize(path).ok()?)? };
     let (_, after) = line.split_once(" - ")?;
     let mut f = after.split(' ');
     let (fstype, source, opts) = (f.next()?, f.next()?, f.next().unwrap_or(""));
     let notable: Vec<&str> = opts.split(',').filter(|o| o.starts_with("compress") || *o == "ro" || o.starts_with("subvol=")).collect();
     Some((fstype.into(), source.into(), notable.join(", ")))
+}
+
+/// The line of the mount `real` is on, by its path: before 5.8 the kernel gives no mount ids. The last one on a folder is on top.
+fn mount_above<'a>(info: &'a str, real: &Path) -> Option<&'a str> {
+    let at = |l: &str| l.split(' ').nth(4).map(|m| crate::ops::unescape_mount(m.as_bytes()));
+    info.lines().filter_map(|l| at(l).filter(|m| real.starts_with(m)).map(|m| (m.components().count(), l))).max_by_key(|(n, _)| *n).map(|(_, l)| l)
 }
 
 /// Filesystems that live on another machine: every file read is a network round trip.
@@ -398,4 +408,6 @@ fn fs_info_reads_root_mount() {
     assert!(is_network("nfs4") && is_network("fuse.sshfs") && !is_network("btrfs") && !is_network("fuse.ntfs-3g"));
     let (fstype, _, _) = fs_info(Path::new("/")).unwrap();
     assert!(!fstype.is_empty());
+    let info = "1 0 0:1 / / rw - ext4 a rw\n2 1 0:2 / /my\\040nas rw - autofs b rw\n3 2 0:3 / /my\\040nas rw - nfs4 c rw";
+    for (p, id) in [("/home/x", "1"), ("/my nas/x", "3"), ("/my nasty", "1")] { assert!(mount_above(info, Path::new(p)).unwrap().starts_with(id), "{p}"); }
 }
