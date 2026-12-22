@@ -258,7 +258,8 @@ type OwnWork = Vec<(PathBuf, ops::Seen, ops::Seen)>; // see `ops::own_work`
 enum Aim { Map, Row, Menu }
 
 /// A dialog waiting for the user before an operation.
-enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 } }
+enum Ask { Unlock { root: PathBuf, what: String, step: u8, typed: String }, Trash { paths: Vec<PathBuf> }, Rename { path: PathBuf, name: String }, Move { paths: Vec<PathBuf>, dest: String, copy: bool }, Delete { paths: Vec<PathBuf>, size: u64 }, /// Turn on `network_changes`.
+    Network }
 
 /// "Copied 2 items to ~/x" while it's still going: "Copying 2 items to ~/x…".
 fn running(done: &str) -> String {
@@ -1034,6 +1035,7 @@ impl App {
         crate::theme::apply(ctx, &t);
         ctx.set_zoom_factor(self.settings.scale);
         BINARY_UNITS.store(self.settings.binary_units, Relaxed);
+        ops::NETWORK_CHANGES.store(self.settings.network_changes, Relaxed);
     }
 
     /// The File/Edit/View/Tools/Help menus; called inside the top bar's `MenuBar` row.
@@ -1089,7 +1091,7 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
-        let mut open = self.windows[0];
+        let (mut open, mut ask_network) = (self.windows[0], false);
         egui::Window::new("Preferences").open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).collapsible(false).resizable(false).show(ctx, |ui| {
             let s = &mut self.settings;
             egui::Grid::new("prefs").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
@@ -1125,6 +1127,12 @@ impl App {
                 ui.label("Trash");
                 ui.checkbox(&mut s.confirm_trash, "Ask before moving things to the trash");
                 ui.end_row();
+                ui.label("Network drives");
+                let mut on = s.network_changes;
+                if ui.checkbox(&mut on, "Allow deleting and moving on network drives").changed() {
+                    if on { ask_network = true; } else { s.network_changes = false; } // on: only after a yes to the warning
+                }
+                ui.end_row();
                 ui.label("Updates");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut s.updates, Check::All, "Tell me at startup");
@@ -1137,6 +1145,7 @@ impl App {
             ui.label(egui::RichText::new(format!("Saved in {}", tilde(&crate::settings::path()))).weak().size(11.5));
         });
         self.windows[0] = open;
+        if ask_network { self.ask = Some(Ask::Network); }
 
         let mut open = self.windows[1];
         egui::Window::new("Keyboard shortcuts").open(&mut open).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).collapsible(false).resizable(false).show(ctx, |ui| {
@@ -1302,16 +1311,25 @@ impl App {
         self.backups.get(p).flatten()
     }
 
-    /// Keys act on what's under the pointer: if that's in a locked backup, say so instead.
+    /// Things here are only copied, not moved, renamed or deleted: it's a network drive and that isn't allowed there.
+    fn only_copies(&self) -> bool { self.fs_network && !self.settings.network_changes }
+
+    /// Why an action in the menu is greyed out.
+    fn why_not(&self) -> String {
+        if self.only_copies() { let s = ops::ONLY_COPIES; format!("{}{}.", s[..1].to_uppercase(), &s[1..]) } else { "Wait for the current operation to finish.".into() }
+    }
+
+    /// Keys act on what's under the pointer: if that's on a network drive or in a locked backup, say so instead.
     /// Not known yet: go ahead, the operation checks again before changing anything.
-    fn backup_blocks(&mut self, p: &Path) -> bool {
+    fn change_blocked(&mut self, p: &Path) -> bool {
+        if self.only_copies() { self.toast(format!("Not changed: {}", ops::ONLY_COPIES)); return true; }
         match self.backup(p).and_then(|f| backups::refusal(&f)) { None => false, Some(e) => { self.toast(format!("Not changed: {e}")); true } }
     }
 
     /// Paths of these items, or None if any is in a backup that can't be changed (that one says why).
     fn paths_of(&mut self, items: &[usize]) -> Option<Vec<PathBuf>> {
         let paths: Vec<PathBuf> = items.iter().filter(|&&i| self.editable(i)).map(|&i| self.tree.path(i)).collect();
-        for p in &paths { if self.backup_blocks(p) { return None; } }
+        for p in &paths { if self.change_blocked(p) { return None; } }
         (!paths.is_empty()).then_some(paths)
     }
 
@@ -1346,12 +1364,13 @@ impl App {
     /// The actions that work on several items at once, for the selection.
     fn selection_actions(&mut self, ui: &mut egui::Ui, items: &[usize]) {
         let en = !self.busy();
+        let (change, why) = (en && !self.only_copies(), self.why_not());
         let size: u64 = items.iter().map(|&i| self.tree.nodes[i].size).sum();
         ui.label(egui::RichText::new(format!("{} selected  ·  {}", items.len(), human(size))).strong());
-        if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(items, false); ui.close(); }
+        if ui.add_enabled(change, egui::Button::new("Move to…")).on_disabled_hover_text(&why).clicked() { self.ask_move(items, false); ui.close(); }
         if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(items, true); ui.close(); }
-        if ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text("Del")).clicked() { self.trash_items(items, false); ui.close(); }
-        if ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text("Shift+Del")).clicked() {
+        if ui.add_enabled(change, egui::Button::new(self.to_trash()).shortcut_text("Del")).on_disabled_hover_text(&why).clicked() { self.trash_items(items, false); ui.close(); }
+        if ui.add_enabled(change, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text("Shift+Del")).on_disabled_hover_text(&why).clicked() {
             self.ask_delete(items); ui.close();
         }
         if ui.add(egui::Button::new("Clear selection").shortcut_text("Esc")).clicked() { self.unselect(); ui.close(); }
@@ -1361,7 +1380,7 @@ impl App {
         if !self.editable(i) { return; }
         if self.busy() { return self.wait(); }
         let path = self.tree.path(i);
-        if self.backup_blocks(&path) { return; }
+        if self.change_blocked(&path) { return; }
         self.ask = Some(Ask::Rename { name: disp(&path), path });
     }
 
@@ -1379,6 +1398,7 @@ impl App {
                 self.backups.clear();
                 self.toast(format!("Changes unlocked in {what} for 10 minutes. The lock comes back on its own."));
             }
+            Ask::Network => self.settings.network_changes = true,
             Ask::Trash { paths } => self.trash_paths(paths),
             Ask::Rename { path, name } => {
                 let n = disp(&path);
@@ -1495,7 +1515,7 @@ impl App {
         // The text box gets the keyboard once, when its dialog appears: after that Tab must be able to leave it.
         let which = (std::mem::discriminant(&ask), matches!(ask, Ask::Unlock { step: 2.., .. }));
         let first = was != Some(which);
-        let ready = armed(ctx, &mut self.settled, first, Duration::from_millis(500));
+        let ready = armed(ctx, &mut self.settled, first, Duration::from_millis(if matches!(ask, Ask::Network) { 1000 } else { 500 }));
         let (mut keep, mut go, mut to_trash) = (true, false, false);
         let red = ink(ctx, RED);
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
@@ -1530,6 +1550,26 @@ impl App {
                         } else if ui.add_enabled(typed.trim() == name, egui::Button::new(egui::RichText::new("Unlock for 10 minutes").color(red))).clicked() {
                             go = true;
                         }
+                    });
+                }
+                Ask::Network => {
+                    ui.heading("Allow deleting and moving on network drives?");
+                    ui.add_space(6.0);
+                    ui.label("Other people or computers may be using these files. bloatmap can't see them or lock them out.");
+                    ui.add_space(6.0);
+                    for t in ["If someone saves a file in a folder while you're deleting it, their file can be deleted too, and neither of you is told.",
+                        "If you move, rename or trash something, it disappears for everyone. Anyone who has a deleted file open may get errors, or lose what they save after that.",
+                        "Permanently deleted files can't be brought back."] {
+                        ui.horizontal(|ui| { ui.label("•"); ui.add(egui::Label::new(t).wrap()); });
+                    }
+                    ui.add_space(6.0);
+                    ui.label("Turn this on if you're the only one using the drive, or you're sure nobody is using it when you make changes.");
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Applies to every network drive (NFS, SMB, sshfs and similar).").weak());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep it off").clicked() { keep = false; }
+                        if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("I understand, allow it").color(red))).clicked() { go = true; }
                     });
                 }
                 Ask::Trash { paths } => {
@@ -1593,6 +1633,7 @@ impl App {
                     ui.add_space(6.0);
                     if let ([p], false) = (&paths[..], self.is_root) { ui.label(format!("{}  ·  {}", human(*size), tilde(p))); } else { ui.label(human(*size)); name_list(ui, paths, self.is_root); }
                     ui.colored_label(red, "This can't be undone.");
+                    if self.fs_network { ui.label("This is on a network drive: anything saved in it by others while it's being deleted goes too."); }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
@@ -2227,13 +2268,14 @@ impl App {
         if self.editable(i) && !locked {
             ui.separator();
             let en = !self.busy();
-            if ui.add_enabled(en, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).clicked() { self.ask_rename(i); ui.close(); }
-            if ui.add_enabled(en, egui::Button::new("Move to…")).clicked() { self.ask_move(&[i], false); ui.close(); }
+            let (change, why) = (en && !self.only_copies(), self.why_not());
+            if ui.add_enabled(change, egui::Button::new("Rename…").shortcut_text(if keys { "F2" } else { "" })).on_disabled_hover_text(&why).clicked() { self.ask_rename(i); ui.close(); }
+            if ui.add_enabled(change, egui::Button::new("Move to…")).on_disabled_hover_text(&why).clicked() { self.ask_move(&[i], false); ui.close(); }
             if ui.add_enabled(en, egui::Button::new("Copy to…")).clicked() { self.ask_move(&[i], true); ui.close(); }
-            if crate::trash::item(&path).is_none() && ui.add_enabled(en, egui::Button::new(self.to_trash()).shortcut_text(if keys { "Del" } else { "" })).clicked() { self.trash_items(&[i], false); ui.close(); }
+            if crate::trash::item(&path).is_none() && ui.add_enabled(change, egui::Button::new(self.to_trash()).shortcut_text(if keys { "Del" } else { "" })).on_disabled_hover_text(&why).clicked() { self.trash_items(&[i], false); ui.close(); }
             let foreign = !self.is_root && self.tree.nodes[i].flags & FOREIGN != 0;
-            let del = ui.add_enabled(en, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text(if keys { "Shift+Del" } else { "" }))
-                .on_disabled_hover_text("Wait for the current operation to finish.");
+            let del = ui.add_enabled(change, egui::Button::new(egui::RichText::new("Delete permanently…").color(ink(ui.ctx(), RED))).shortcut_text(if keys { "Shift+Del" } else { "" }))
+                .on_disabled_hover_text(&why);
             let del = if foreign { del.on_hover_text("Something in here belongs to another user, so this will ask for your password") } else { del };
             if del.clicked() { self.ask_delete(&[i]); ui.close(); }
         }
@@ -2246,7 +2288,7 @@ impl App {
             let label = if item == path { "Restore to original location".to_string() }
                 else { format!("Restore “{}” to original location", item.file_name().unwrap_or_default().to_string_lossy()) };
             let to = crate::trash::original(&info).map_or_else(|e| format!("Unknown: {e}"), |p| p.display().to_string());
-            if ui.add_enabled(!self.busy(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).clicked() {
+            if ui.add_enabled(!self.busy() && !self.only_copies(), egui::Button::new(label)).on_hover_text(format!("Back to {to}")).on_disabled_hover_text(self.why_not()).clicked() {
                 ui.close();
                 let n = disp(&item);
                 self.run_op(format!("Restored “{n}” to {to}"), format!("Couldn't restore “{n}”"), std::iter::once(item.clone()).chain(crate::trash::original(&info).ok()).collect(),
@@ -2564,6 +2606,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new(&self.fs_line).weak().size(11.5));
             if self.fs_network {
                 ui.colored_label(ink(ui.ctx(), YELLOW), egui::RichText::new("Network drive: scans and changes go over the network, so they can be slow. Sizes are what the server reports.").size(11.5));
+                if self.only_copies() { ui.label(egui::RichText::new("Others may be using it, so bloatmap only copies here. You can allow more in Preferences.").weak().size(11.5)); }
             }
             if !self.tree.nodes.is_empty() && let Some(f) = self.backup(&self.tree.path(self.focus)) && f.tier != Tier::Hint {
                 self.backup_banner(ui, &f);

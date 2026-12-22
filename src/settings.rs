@@ -16,6 +16,7 @@ pub struct Settings {
     pub reopen_last: bool,     // start in the last folder instead of home
     pub last_folder: Option<PathBuf>,
     pub confirm_trash: bool,
+    pub network_changes: bool, // delete, move and rename on network drives too
     pub show_folders: bool,    // left panel
     pub show_details: bool,    // right panel
     pub updates: Check,        // what to look for at startup
@@ -25,7 +26,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings { theme: ThemeMode::System, scale: 1.0, labels: true, animate: true, binary_units: false, reopen_last: false,
-            last_folder: None, confirm_trash: false, show_folders: true, show_details: true, updates: Check::Ask, skipped: String::new() }
+            last_folder: None, confirm_trash: false, network_changes: false, show_folders: true, show_details: true, updates: Check::Ask, skipped: String::new() }
     }
 }
 
@@ -60,6 +61,7 @@ fn parse(text: &str) -> Settings {
             "reopen_last" => s.reopen_last = b(s.reopen_last),
             "last_folder" => s.last_folder = (!v.is_empty()).then(|| std::os::unix::ffi::OsStringExt::from_vec(crate::trash::percent_decode(v.as_bytes()))).map(|s: std::ffi::OsString| s.into()),
             "confirm_trash" => s.confirm_trash = b(s.confirm_trash),
+            "network_changes" => s.network_changes = b(s.network_changes),
             "show_folders" => s.show_folders = b(s.show_folders),
             "show_details" => s.show_details = b(s.show_details),
             "updates" => s.updates = match v { "all" => Check::All, "security" => Check::Security, "never" => Check::Never, _ => Check::Ask },
@@ -74,8 +76,8 @@ fn render(s: &Settings) -> String {
     let theme = match s.theme { ThemeMode::System => "system", ThemeMode::Dark => "dark", ThemeMode::Light => "light" };
     let updates = match s.updates { Check::Ask => "ask", Check::All => "all", Check::Security => "security", Check::Never => "never" };
     let last = s.last_folder.as_deref().map_or(String::new(), |p| crate::actions::file_uri(p)["file://".len()..].to_string()); // any name fits on the line that way
-    format!("theme = {theme}\nscale = {}\nlabels = {}\nanimate = {}\nbinary_units = {}\nreopen_last = {}\nlast_folder = {last}\nconfirm_trash = {}\nshow_folders = {}\nshow_details = {}\nupdates = {updates}\nskipped = {}\n",
-        s.scale, s.labels, s.animate, s.binary_units, s.reopen_last, s.confirm_trash, s.show_folders, s.show_details, s.skipped)
+    format!("theme = {theme}\nscale = {}\nlabels = {}\nanimate = {}\nbinary_units = {}\nreopen_last = {}\nlast_folder = {last}\nconfirm_trash = {}\nnetwork_changes = {}\nshow_folders = {}\nshow_details = {}\nupdates = {updates}\nskipped = {}\n",
+        s.scale, s.labels, s.animate, s.binary_units, s.reopen_last, s.confirm_trash, s.network_changes, s.show_folders, s.show_details, s.skipped)
 }
 
 /// Save what changed in `s` since it was `before`, and leave the rest as it is in the file: another window may
@@ -95,7 +97,7 @@ fn save_to(p: &Path, s: &Settings, before: &Settings) -> std::io::Result<()> {
 #[test]
 fn settings_round_trip_and_ignore_junk() {
     let s = Settings { theme: ThemeMode::Light, scale: 1.25, labels: false, binary_units: true, reopen_last: true,
-        last_folder: Some("/data/my files".into()), confirm_trash: true, show_details: false, updates: Check::Security, skipped: "0.1.0".into(), ..Default::default() };
+        last_folder: Some("/data/my files".into()), confirm_trash: true, network_changes: true, show_details: false, updates: Check::Security, skipped: "0.1.0".into(), ..Default::default() };
     let p = std::env::temp_dir().join(format!("bloatmap-settings-{}/bloatmap/settings.conf", std::process::id()));
     save_to(&p, &s, &Settings::default()).unwrap();
     assert_eq!(parse(&std::fs::read_to_string(&p).unwrap()), s);

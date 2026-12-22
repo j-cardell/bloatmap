@@ -135,6 +135,12 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             if out=$(cd / && BM_DIR=$m/$d BM_SERVER=/srv/${fs%3}/$d BM_OTHER=/var/tmp/$d /t --ignored --exact ops::attack::edits_by_another_computer_are_noticed --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
             then echo "  ok      edits by another computer are noticed"; else echo "  BROKEN  edits by another computer are noticed"; fails=$((fails+1)); fi
             grep -E 'assert|panicked|notice$' <<<"$out" | sed 's/^ */            /' || true
+            for u in root alice; do
+                d=add-$fs-$u; runuser -u $u -- mkdir -p $m/$d /var/tmp/$d
+                if out=$(cd / && runuser -u $u -- env BM_DIR=$m/$d BM_OTHER=/var/tmp/$d HOME=$(eval echo ~$u) /t --ignored --exact ops::attack::network_drives_are_only_added_to --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+                then echo "  ok      nothing is removed from it unless allowed, as $u"; else echo "  BROKEN  nothing is removed from it unless allowed, as $u"; fails=$((fails+1)); fi
+                grep -E 'assert|panicked|let through|refused' <<<"$out" | sed 's/^ */            /' || true
+            done
         fi
         if [[ $fs =~ ^nfs ]]; then # a second drive in the server, inside the shared folder
             d=nested-$fs; s=/srv/nfs/$d; mkdir -p $s/media/inner /var/tmp/$d; mount -t tmpfs tmpfs $s/media/inner; printf precious > $s/media/inner/f

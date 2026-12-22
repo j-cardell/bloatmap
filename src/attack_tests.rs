@@ -243,6 +243,57 @@ fn edits_by_another_computer_are_noticed() {
     assert_eq!(std::fs::read_to_string(server.join("undone")).unwrap(), "a newer version");
 }
 
+/// Without "Allow deleting and moving on network drives", things are only added to a network drive.
+#[test] #[ignore]
+fn network_drives_are_only_added_to() {
+    throwaway_only();
+    let [share, other] = ["BM_DIR", "BM_OTHER"].map(|v| PathBuf::from(std::env::var(v).unwrap()));
+    let allow = |on| NETWORK_CHANGES.store(on, std::sync::atomic::Ordering::Relaxed);
+    let (dir, sub) = (share.join("dir"), share.join("sub"));
+    for d in [&dir, &sub] { std::fs::create_dir_all(d).unwrap(); }
+    for f in [dir.join("f"), share.join("file"), share.join("moved"), other.join("mine"), other.join("trashed")] { std::fs::write(f, "x").unwrap(); }
+    let (_, moved_on_it) = move_into(&share.join("moved"), &sub).map_err(|e| e.msg).unwrap(); // while it was allowed
+    // Laid out by hand: a server that squashes root gives it no trash of its own.
+    let (item, info) = (share.join(".Trash-0/files/t"), share.join(".Trash-0/info/t.trashinfo"));
+    for f in [&item, &info] { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); }
+    std::fs::write(&item, "x").unwrap();
+    std::fs::write(&info, "[Trash Info]\nPath=back\n").unwrap();
+
+    allow(false);
+    let no = |what: &str, r: Result<()>| match r { Err(e) => assert!(e.msg == ONLY_COPIES && !e.denied && !e.partial, "{what}: {}", e.msg), Ok(()) => panic!("{what} was let through") };
+    for p in [&dir, &share.join("file")] {
+        no("delete", delete(p).map(|_| ()));
+        no("trash", trash(p).map(|_| ()));
+        no("rename", rename(p, "new name").map(|_| ()));
+        no("move off it", move_into(p, &other).map(|_| ()));
+        no("move within it", move_into(p, &sub).map(|_| ()));
+        no("as root", AsRoot::run_all(&[AsRoot::Delete(p.clone())], || ()));
+        assert!(p.exists());
+    }
+    std::os::unix::fs::symlink(&share, other.join("link")).unwrap();
+    no("through a link", delete(&other.join("link/dir")).map(|_| ()));
+    no("undo a move on it", undo(moved_on_it).map(|_| ()));
+    no("restore from its trash", undo(Undo::restore(item.clone(), info.clone())).map(|_| ()));
+    assert!(item.exists() && dir.join("f").exists());
+
+    copy_into(&dir, &other).map_err(|e| e.msg).unwrap();
+    copy_into(&other.join("mine"), &sub).map_err(|e| e.msg).unwrap();
+    assert!(copy_into(&other.join("mine"), &sub).is_err(), "copied over something");
+    std::fs::create_dir(other.join("from")).unwrap();
+    std::fs::rename(other.join("mine"), other.join("from/mine2")).unwrap();
+    let (_, u) = move_into(&other.join("from/mine2"), &share).map_err(|e| e.msg).unwrap();
+    std::fs::remove_dir(other.join("from")).unwrap();
+    no("undo a move onto it", undo(u).map(|_| ()));
+    assert!(share.join("mine2").exists() && !other.join("from").exists(), "it stays, and no folder is made for it");
+    delete(&other.join("trashed")).map_err(|e| e.msg).unwrap(); // not on the network
+
+    allow(true);
+    undo(Undo::restore(item, info)).map_err(|e| e.msg).unwrap();
+    assert!(share.join("back").exists());
+    delete(&dir).map_err(|e| e.msg).unwrap();
+    assert!(!dir.exists());
+}
+
 #[test] #[ignore]
 fn root_move_to_another_drive_keeps_the_owner() {
     throwaway_only();
