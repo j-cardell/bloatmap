@@ -65,11 +65,12 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
         if n.flags & DIR != 0 { stack.extend(t.children(i)); } else { files.push(i); }
     }
     let compressed = AtomicBool::new(false);
-    let per: Vec<_> = files.par_iter().map(|&i| {
+    // On threads of its own: checks stuck on a dead share must not hold up the next ones.
+    let per: Vec<_> = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("threads").install(|| files.par_iter().map(|&i| {
         if job.cancel.load(Relaxed) { return None; }
         job.files.fetch_add(1, Relaxed);
-        Some(check(&t.path(i), &compressed))
-    }).collect::<Option<_>>()?;
+        Some(check(&t.path(i), t.nodes[i].size, &compressed))
+    }).collect::<Option<_>>())?;
 
     let mut out = Frees { compressed: compressed.into_inner(), hidden, ..Default::default() };
     let mut ranges: HashMap<u64, (u32, u64)> = HashMap::new(); // where on the drive: used how often here, length
@@ -92,10 +93,12 @@ pub fn compute(t: &Tree, root: usize, job: &Job) -> Option<Frees> {
     Some(out)
 }
 
-/// One file. Sets `compressed` if it is.
-fn check(path: &std::path::Path, compressed: &AtomicBool) -> Checked {
-    let Ok(st) = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::INO | StatxFlags::BLOCKS) else {
-        return Checked { unchecked: true, ..Default::default() };
+/// One file, of `size` when it was scanned. Sets `compressed` if it is.
+fn check(path: &std::path::Path, size: u64, compressed: &AtomicBool) -> Checked {
+    let st = match rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::INO | StatxFlags::BLOCKS) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Checked::default(), // gone since: nothing left to free
+        Err(_) => return Checked { bytes: size.max(1), unchecked: true, ..Default::default() }, // a share that dropped, say
     };
     let bytes = st.stx_blocks * 512;
     let link = (st.stx_nlink > 1).then_some(((st.stx_dev_major, st.stx_dev_minor, st.stx_ino), st.stx_nlink));
@@ -260,4 +263,21 @@ fn tmpfs_files_are_fully_freed() {
     let r = compute(&tree, 0, &Job::default()).unwrap();
     std::fs::remove_dir_all(&t).unwrap();
     assert_eq!((r.unchecked, r.frees), (0, 1 << 20), "{r:?}");
+}
+
+#[test]
+fn what_cannot_be_reached_is_not_nothing() {
+    if rustix::process::geteuid().is_root() { return; } // root reaches it
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::test_dir("frees-unreachable");
+    let _ = std::fs::remove_dir_all(&t);
+    std::fs::create_dir_all(t.join("d")).unwrap();
+    std::fs::write(t.join("d/f"), vec![1u8; 1 << 20]).unwrap();
+    let tree = crate::scan::scan(&t, &Default::default()).unwrap();
+    let mode = |m| std::fs::set_permissions(t.join("d"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0);
+    let r = compute(&tree, 0, &Job::default()).unwrap();
+    mode(0o700);
+    assert_eq!(r.headline().1, Sure::Unknown, "{r:?}");
+    std::fs::remove_dir_all(&t).unwrap();
 }

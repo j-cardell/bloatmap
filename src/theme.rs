@@ -187,13 +187,13 @@ fn gtk_colors(conf: &Path) -> Option<Theme> {
         let get = |names: &[&str]| names.iter().find_map(|n| {
             let mut v = defs.get(*n)?.clone();
             for _ in 0..4 { match v.strip_prefix('@') { Some(r) => v = defs.get(r)?.clone(), None => break } } // @references
-            parse_color(&v)
+            parse_color(if v.starts_with('#') && v.len() == 9 { v.get(..7)? } else { &v }) // CSS has the transparency last
         });
         let bg = get(&["window_bg_color", "theme_bg_color"]);
         if bg.is_some() {
             return Some(Theme {
                 bg, fg: get(&["window_fg_color", "theme_fg_color"]), view: get(&["view_bg_color", "theme_base_color"]),
-                card: get(&["popover_bg_color", "card_bg_color"]), accent: get(&["accent_bg_color", "accent_color", "theme_selected_bg_color"]),
+                card: get(&["popover_bg_color"]), accent: get(&["accent_bg_color", "accent_color", "theme_selected_bg_color"]),
                 ..Default::default()
             });
         }
@@ -292,6 +292,8 @@ fn reads_gtk_kde_and_kvantum_colors() {
     let _ = std::fs::remove_dir_all(&c);
     // Matugen-style GTK colors file, with an @reference.
     std::fs::create_dir_all(c.join("gtk-4.0")).unwrap();
+    std::fs::write(c.join("gtk-4.0/dank-colors.css"), "@define-color accent_bg_color #bcc3ff;\n@define-color window_bg_color #1f1f25;\n@define-color window_fg_color #e4e1e9;\n@define-color card_bg_color rgba(255, 255, 255, 0.08);\n@define-color view_bg_color #11121380;\n").unwrap();
+    assert_eq!(gtk_colors(&c).map(|t| (t.card, t.view)), Some((None, Some(Color32::from_rgb(0x11, 0x12, 0x13)))), "a see-through color isn't a solid one");
     std::fs::write(c.join("gtk-4.0/dank-colors.css"), "@define-color accent_bg_color #bcc3ff;\n@define-color window_bg_color #1f1f25;\n@define-color window_fg_color #e4e1e9;\n@define-color popover_bg_color @window_bg_color;\n").unwrap();
     // Kvantum (light) and KDE (light) too: GTK wins off KDE, KDE wins on KDE.
     std::fs::create_dir_all(c.join("Kvantum/Light")).unwrap();

@@ -201,7 +201,7 @@ fn scan_here(root: &Path, progress: &Progress) -> std::io::Result<Tree> {
     if out.denied { return Err(std::io::ErrorKind::PermissionDenied.into()); }
     if let Some(e) = out.failed { return Err(e.into()); } // half of it, shown as if it were all, would be worse
     let root_flags = DIR | out.flags | if st.stx_uid != euid { FOREIGN | OWN_FOREIGN } else { 0 };
-    Ok(flatten(root, out, root_flags))
+    flatten(root, out, root_flags)
 }
 
 /// One file or folder as a tree rooted at itself (for patching the tree after a move or copy).
@@ -218,7 +218,7 @@ pub fn scan_item(path: &Path) -> std::io::Result<Tree> {
 }
 
 /// Nested per-folder results -> one arena, children contiguous and sorted largest first.
-fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
+fn flatten(root: &Path, out: DirOut, root_flags: u8) -> std::io::Result<Tree> {
     let mut t = Tree { root_path: root.to_path_buf(), nodes: Vec::with_capacity(out.nodes + 1), names: Vec::new(), links: vec![] };
     let mut done = Vec::new(); // free the per-folder buffers on another thread, not here
     t.nodes.push(Node { parent: 0, first: 0, count: 0, size: out.size, name: 0, name_len: 0, kind: KIND_DIR, flags: root_flags, days: 0 });
@@ -237,10 +237,12 @@ fn flatten(root: &Path, out: DirOut, root_flags: u8) -> Tree {
             if let Some(sub) = e.sub.take() { queue.push_back((at, *sub)); }
         }
         done.push(d);
+        // Names are found by a 32-bit position: past that, items would get other items' names.
+        if t.names.len() > u32::MAX as usize { return Err(std::io::Error::other("more files than bloatmap can show at once, scan a smaller folder")); }
     }
     std::thread::spawn(move || drop(done));
     t.color_folders();
-    t
+    Ok(t)
 }
 
 #[cfg(test)]

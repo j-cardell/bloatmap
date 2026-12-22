@@ -64,14 +64,10 @@ pub fn original(info: &Path) -> Result<PathBuf> {
 /// Move a trashed item back to where it was deleted from. Never overwrites: if something is already
 /// there, nothing moves. Returns the restored path.
 pub fn restore(item: &Path, info: &Path) -> crate::ops::Result<PathBuf> {
-    use crate::ops::{fits_on, move_path, not_backup, open_dir, pinned, proc_path};
+    use crate::ops::{fits_on, make_parents, move_path, not_backup, pinned};
     let dest = original(info)?;
     not_backup(&dest)?;
-    // Its folder may be gone too: make what's missing, starting inside the nearest one that's there.
-    if let Some(parent) = dest.parent() && let Some(near) = parent.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()) && near != parent {
-        let fd = open_dir(near)?;
-        std::fs::create_dir_all(proc_path(&fd).join(parent.strip_prefix(near).expect("an ancestor")))?;
-    }
+    make_parents(&dest)?; // its folder may be gone too
     // Some file managers put things from other drives in the home trash: then it's a move to another drive.
     pinned([item, &dest], |[item, dest]| { not_backup(dest)?; fits_on(item, dest.parent().unwrap(), true)?; move_path(item, dest) })?;
     // The item is back, so this worked even if its .trashinfo can't be removed: that only leaves a ghost entry.

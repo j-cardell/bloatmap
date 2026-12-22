@@ -294,9 +294,12 @@ impl Tree {
 
     /// Add `sub` (a scan of a new file or folder) as a child of folder `p`, named `name`.
     pub fn add_child(&mut self, p: usize, name: &[u8], sub: Tree) {
-        // Children must sit next to each other, so p's current children move to the end of the arena first.
-        let new_first = self.nodes.len();
-        for k in self.children(p) {
+        // Children must sit next to each other, so p's current children move to the end of the arena first. After
+        // adding a file they're there already: a second one doesn't copy a huge folder again.
+        let there = self.children(p);
+        let at_end = !there.is_empty() && there.end == self.nodes.len();
+        let new_first = if at_end { there.start } else { self.nodes.len() };
+        for k in if at_end { 0..0 } else { there } {
             let n = self.nodes[k].clone();
             let at = self.nodes.len() as u32;
             self.adopt(&n, at);
