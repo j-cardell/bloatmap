@@ -4,24 +4,44 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
+/// These tests delete, move and overwrite fixed paths (/data, /mnt, /root). attack.sh and fs-matrix.sh make
+/// this folder in their container or VM; a real computer doesn't have it. First line of every one of them.
+fn throwaway_only() {
+    assert!(Path::new("/bloatmap-throwaway").is_dir(), "refusing to run outside a throwaway container or VM: use packaging/attack.sh or packaging/fs-matrix.sh");
+}
+
+/// Not ignored: `cargo test` checks that nobody forgets it.
+#[test]
+fn every_attack_test_refuses_a_real_computer() {
+    let tests: Vec<&str> = include_str!("attack_tests.rs").split("#[ignore]\n").skip(1).collect();
+    assert!(tests.len() > 30, "found only {}", tests.len());
+    for t in tests {
+        let (name, body) = t.split_once('{').unwrap();
+        assert!(body.trim_start().starts_with("throwaway_only();"), "{} doesn't start with throwaway_only()", name.trim());
+    }
+}
+
 fn read(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_else(|e| format!("<{e}>")) }
 fn exists(p: &str) -> bool { std::fs::symlink_metadata(p).is_ok() }
 fn show<T>(r: &Result<T>) { println!("    op result: {}", match r { Ok(_) => "ok".into(), Err(e) => format!("refused: {}", e.msg) }); }
 
 #[test] #[ignore]
 fn delete_folder_with_a_drive_mounted_inside() {
+    throwaway_only();
     let r = delete(Path::new("/data/victim")); show(&r);
     assert_eq!(read("/data/victim/mnt/precious"), "precious", "deleted files on the drive mounted inside");
 }
 
 #[test] #[ignore]
 fn delete_bind_mount_on_the_same_drive() {
+    throwaway_only();
     let r = delete(Path::new("/data/bindview")); show(&r);
     assert_eq!(read("/data/src/precious"), "precious", "deleted the bind mount's source");
 }
 
 #[test] #[ignore]
 fn trash_bind_mount_on_the_same_drive() {
+    throwaway_only();
     let r = trash(Path::new("/data/bindview2")); show(&r);
     assert!(r.is_err(), "trashed a mount point");
     assert_eq!(read("/data/src2/precious"), "precious");
@@ -29,18 +49,21 @@ fn trash_bind_mount_on_the_same_drive() {
 
 #[test] #[ignore]
 fn delete_a_mount_point_directly() {
+    throwaway_only();
     let r = delete(Path::new("/mnt/small")); show(&r);
     assert!(r.is_err());
 }
 
 #[test] #[ignore]
 fn move_folder_with_a_drive_mounted_inside_to_another_drive() {
+    throwaway_only();
     let r = move_into(Path::new("/data/victim2"), Path::new("/mnt/small")); show(&r);
     assert_eq!(read("/data/victim2/mnt/precious"), "precious", "deleted files on the drive mounted inside");
 }
 
 #[test] #[ignore]
 fn move_to_a_drive_that_fills_up() {
+    throwaway_only();
     let r = move_into(Path::new("/data/big"), Path::new("/mnt/small")); show(&r);
     assert!(r.is_err());
     assert_eq!(std::fs::metadata("/data/big/blob").map(|m| m.len()).unwrap_or(0), 3 << 20, "original damaged");
@@ -49,6 +72,7 @@ fn move_to_a_drive_that_fills_up() {
 
 #[test] #[ignore]
 fn root_copy_of_a_users_setuid_program() {
+    throwaway_only();
     let r = copy_into(Path::new("/data/alice/tool"), Path::new("/data/rootdest")); show(&r);
     let md = std::fs::symlink_metadata("/data/rootdest/tool").unwrap();
     println!("    copy: uid {} mode {:o}", md.uid(), md.mode() & 0o7777);
@@ -57,6 +81,7 @@ fn root_copy_of_a_users_setuid_program() {
 
 #[test] #[ignore]
 fn root_move_to_another_drive_keeps_the_owner() {
+    throwaway_only();
     let r = move_into(Path::new("/data/alice/docs"), Path::new("/mnt/small")); show(&r);
     let (d, f) = (std::fs::metadata("/mnt/small/docs").unwrap(), std::fs::metadata("/mnt/small/docs/f").unwrap());
     println!("    owners after move: folder {} file {}", d.uid(), f.uid());
@@ -65,6 +90,7 @@ fn root_move_to_another_drive_keeps_the_owner() {
 
 #[test] #[ignore]
 fn trash_into_a_trash_folder_another_user_made() {
+    throwaway_only();
     // run as alice; mallory pre-created /mnt/shared/.Trash-1000 (mode 777)
     let r = trash(Path::new("/mnt/shared/alice-secret")); show(&r);
     assert!(!exists("/mnt/shared/.Trash-1000/files/alice-secret"), "alice's file went into mallory's folder");
@@ -72,6 +98,7 @@ fn trash_into_a_trash_folder_another_user_made() {
 
 #[test] #[ignore]
 fn root_trash_through_a_symlinked_trash_folder() {
+    throwaway_only();
     // run as root; mallory made /mnt/shared/.Trash-0 -> /etc
     let r = trash(Path::new("/mnt/shared/rootfile")); show(&r);
     assert!(!exists("/etc/files") && !exists("/etc/info"), "wrote into /etc through mallory's symlink");
@@ -79,6 +106,7 @@ fn root_trash_through_a_symlinked_trash_folder() {
 
 #[test] #[ignore]
 fn restore_from_a_folder_laid_out_like_a_trash() {
+    throwaway_only();
     // A downloaded folder with files/ + info/*.trashinfo pointing at a spot on the same drive.
     for f in ["innocent.txt", "notes.txt"] {
         let found = crate::trash::item(&Path::new("/data/download/files").join(f));
@@ -90,6 +118,7 @@ fn restore_from_a_folder_laid_out_like_a_trash() {
 
 #[test] #[ignore]
 fn restore_from_a_drive_trash_with_dot_dot() {
+    throwaway_only();
     // A real-looking drive trash whose .trashinfo climbs out with ../
     let (item, info) = crate::trash::item(Path::new("/data/.Trash-0/files/y")).expect("a drive trash");
     let r = undo(Undo::Restore { item, info }); show(&r);
@@ -98,6 +127,7 @@ fn restore_from_a_drive_trash_with_dot_dot() {
 
 #[test] #[ignore]
 fn normal_trash_and_restore_still_work() {
+    throwaway_only();
     // Same drive as the home trash, and a drive with its own trash.
     for p in ["/root/ordinary", "/mnt/small/ordinary"] {
         let (_, u) = trash(Path::new(p)).map_err(|e| e.msg).unwrap();
@@ -115,12 +145,14 @@ fn normal_trash_and_restore_still_work() {
 
 #[test] #[ignore]
 fn copy_a_folder_into_itself_through_a_symlink() {
+    throwaway_only();
     let r = copy_into(Path::new("/data/loop/a"), Path::new("/data/loopdest")); show(&r);
     assert!(r.is_err() && !exists("/data/loop/a/sub/a"), "copied a folder into itself");
 }
 
 #[test] #[ignore]
 fn rename_with_sneaky_names() {
+    throwaway_only();
     for n in ["../escape", "a/b", "..", ".", "", "x\0y"] {
         assert!(rename(Path::new("/data/plain"), n).is_err(), "accepted {n:?}");
     }
@@ -170,6 +202,7 @@ fn holds_secret(dir: &Path) -> Option<PathBuf> {
 
 #[test] #[ignore]
 fn copy_while_the_source_is_swapped_for_symlinks() {
+    throwaway_only();
     // /data/race/src/{sub,f} are real; {subbait,fbait} are symlinks into /data/secret.
     let (mut ok, mut refused) = (0, 0);
     {
@@ -189,6 +222,7 @@ fn copy_while_the_source_is_swapped_for_symlinks() {
 
 #[test] #[ignore]
 fn copy_while_the_destination_is_swapped_for_a_symlink() {
+    throwaway_only();
     // While we copy into /data/drop<k>/, the new src/ folder gets swapped with evil -> /data/target.
     let k = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let kk = k.clone();
@@ -237,20 +271,22 @@ fn with_a_swapped_parent(name: &str, other: &Path, op: impl Fn(&Path, &Path) -> 
 }
 
 #[test] #[ignore]
-fn delete_while_a_parent_is_swapped() { with_a_swapped_parent("delete", Path::new("/data/none"), |p, _| delete(p).map(|_| ())); }
+fn delete_while_a_parent_is_swapped() { throwaway_only(); with_a_swapped_parent("delete", Path::new("/data/none"), |p, _| delete(p).map(|_| ())); }
 #[test] #[ignore]
 fn rename_while_a_parent_is_swapped() {
+    throwaway_only();
     with_a_swapped_parent("rename", Path::new("/data/none"), |p, _| {
         let to = p.with_file_name(format!("r{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         rename(p, to.file_name().unwrap().to_str().unwrap()).map(|_| ())
     });
 }
 #[test] #[ignore]
-fn move_while_a_parent_is_swapped() { with_a_swapped_parent("move", Path::new("/data/none"), |p, out| move_into(p, out).map(|_| ())); }
+fn move_while_a_parent_is_swapped() { throwaway_only(); with_a_swapped_parent("move", Path::new("/data/none"), |p, out| move_into(p, out).map(|_| ())); }
 #[test] #[ignore]
-fn copy_while_a_parent_is_swapped() { with_a_swapped_parent("copy", Path::new("/data/none"), |p, out| copy_into(p, out).map(|_| ())); }
+fn copy_while_a_parent_is_swapped() { throwaway_only(); with_a_swapped_parent("copy", Path::new("/data/none"), |p, out| copy_into(p, out).map(|_| ())); }
 #[test] #[ignore]
 fn move_to_another_drive_while_a_parent_is_swapped() {
+    throwaway_only();
     let other = Path::new("/mnt/shared/parent-swap");
     with_a_swapped_parent("xdev", other, |p, out| {
         let d = other.join(out.file_name().unwrap());
@@ -260,6 +296,7 @@ fn move_to_another_drive_while_a_parent_is_swapped() {
 }
 #[test] #[ignore]
 fn trash_while_a_parent_is_swapped() {
+    throwaway_only();
     let bin = Path::new("/data/parent-trash-can");
     with_a_swapped_parent("trash", bin, |p, _| trash_with(p, bin).map(|_| ()));
 }
@@ -268,6 +305,7 @@ fn trash_while_a_parent_is_swapped() {
 /// filesystem by packaging/fs-matrix.sh, as root and as a normal user.
 #[test] #[ignore]
 fn everyday_operations_on_this_drive() {
+    throwaway_only();
     let dir = PathBuf::from(std::env::var("BM_DIR").expect("BM_DIR"));
     let other = PathBuf::from(std::env::var("BM_OTHER").expect("BM_OTHER"));
     let (a, bx) = (dir.join("a.txt"), dir.join("box"));
@@ -330,6 +368,7 @@ fn everyday_operations_on_this_drive() {
 /// is reachable again; BM_FAILED is touched here when the copy fails, so the script can stop waiting.
 #[test] #[ignore]
 fn copy_through_a_share_outage() {
+    throwaway_only();
     let env = |k: &str| PathBuf::from(std::env::var(k).expect(k));
     let (src, dest) = (env("BM_SRC"), env("BM_DEST"));
     let to = dest.join(src.file_name().unwrap());
@@ -360,6 +399,7 @@ fn copy_through_a_share_outage() {
 /// intact and nothing left behind, not even the space; small everyday changes and merges still work.
 #[test] #[ignore]
 fn nearly_full_drive() {
+    throwaway_only();
     let env = |k: &str| PathBuf::from(std::env::var(k).expect(k));
     let (dir, src) = (env("BM_DIR"), env("BM_SRC"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -400,6 +440,7 @@ fn nearly_full_drive() {
 /// touched, the subvolume's data counts as shared rather than freed, and neither can be deleted or trashed.
 #[test] #[ignore]
 fn btrfs_subvolumes_and_snapshots() {
+    throwaway_only();
     use crate::tree::SNAPSHOT;
     let t = crate::test_dir("snap");
     std::fs::create_dir_all(&t).unwrap();
@@ -429,6 +470,7 @@ fn btrfs_subvolumes_and_snapshots() {
 /// change; "frees if deleted" never claims more than the folder holds.
 #[test] #[ignore]
 fn features_degrade_honestly() {
+    throwaway_only();
     let t = crate::test_dir("honest");
     std::fs::create_dir_all(&t).unwrap();
     let data: Vec<u8> = (0..2u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8).collect();
@@ -486,6 +528,7 @@ fn features_degrade_honestly() {
 /// Backup layouts made by attack.sh under /data/bk: nothing in them may change, whichever way it's asked.
 #[test] #[ignore]
 fn backups_are_never_changed() {
+    throwaway_only();
     use crate::backups;
     let refused = |what: &str, r: Result<()>| { show(&r); assert!(r.is_err(), "{what} went through"); };
     let ts_root = Path::new("/data/bk/timeshift/snapshots/2026-12-12_10-00-01");
@@ -523,6 +566,7 @@ fn backups_are_never_changed() {
 /// btrfs, as root (fs-matrix.sh sets up the snapshots and mounts and passes their paths).
 #[test] #[ignore]
 fn btrfs_snapshots_are_locked() {
+    throwaway_only();
     let e = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
     let out = crate::test_dir("snap-out");
     std::fs::create_dir_all(&out).unwrap();
@@ -551,6 +595,7 @@ fn btrfs_snapshots_are_locked() {
 /// request built by hand can't reach what the window itself would refuse.
 #[test] #[ignore]
 fn password_operations_keep_every_check() {
+    throwaway_only();
     let run = |args: &[&str]| {
         let a: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
         let r = AsRoot::parse(&a).ok_or_else(|| fail("not an operation")).and_then(|op| op.run().map(|_| ()));
@@ -583,6 +628,7 @@ fn password_operations_keep_every_check() {
 /// a backup in the middle of a selection stops everything after it, as you, as root, and in undo.
 #[test] #[ignore]
 fn batches_stop_at_a_backup() {
+    throwaway_only();
     let d = Path::new("/data/batch");
     let _ = std::fs::remove_dir_all(d);
     std::fs::create_dir_all(d).unwrap();
