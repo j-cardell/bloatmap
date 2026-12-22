@@ -1777,7 +1777,6 @@ impl App {
                         painter.line(vec![b.min + egui::vec2(2.5, 6.0), b.min + egui::vec2(5.0, 8.5), b.min + egui::vec2(9.5, 3.5)], egui::Stroke::new(1.8, Color32::from_rgb(24, 26, 32)));
                     } else { painter.rect_stroke(b, 3.0, egui::Stroke::new(1.2, weak), egui::StrokeKind::Inside); }
                 }
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {}", if i == 0 { self.rel_path(0) } else { t.name(i).to_string() }, human(n.size))));
                 if resp.has_focus() {
                     self.row_focus = Some(i);
                     painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, text), egui::StrokeKind::Inside);
