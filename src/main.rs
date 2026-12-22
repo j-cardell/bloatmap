@@ -53,8 +53,10 @@ fn main() -> eframe::Result {
     let _ = actions::OPEN_FILES.set(raise_open_files());
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.
-    if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
-    let extracted = own_extraction();
+    // Only if it's ours: a program started from some other AppImage inherits that one's, and root would run it.
+    let unpacked = std::env::current_exe().ok().and_then(|exe| unpacked_in(std::env::var_os("APPDIR")?.into(), &exe));
+    if unpacked.is_some() && let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
+    let extracted = unpacked.filter(|d| own_extraction(d));
     for k in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "APPIMAGE_EXTRACT_AND_RUN"] {
         // SAFETY: first thing in main, before any other thread exists.
         unsafe { std::env::remove_var(k) }
@@ -112,8 +114,10 @@ fn main() -> eframe::Result {
     let root = app::within(move || std::fs::canonicalize(r)).and_then(Result::ok)
         .unwrap_or_else(|| std::path::absolute(&root).unwrap_or(root));
 
+    // In the taskbar and Alt+Tab too, the root window mustn't look like yours.
+    let title = if rustix::process::geteuid().is_root() { "bloatmap (ROOT)" } else { "bloatmap" };
     let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title("bloatmap").with_app_id("bloatmap")
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title(title).with_app_id("bloatmap")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/bloatmap.png")).expect("icon")),
         ..Default::default()
     };
@@ -124,9 +128,24 @@ fn main() -> eframe::Result {
 
 /// The AppImage runtime's extract-and-run mode (used for root, and where FUSE is missing) unpacks to
 /// $TMPDIR/appimage_extracted_<hash> and never removes it; as root that leaves a root-owned copy in /tmp.
-/// It's ours to delete only if we're running from inside it.
-fn own_extraction() -> Option<PathBuf> {
-    let d = std::fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
-    let named = d.file_name()?.to_str()?.starts_with("appimage_extracted_");
-    (named && std::env::current_exe().ok()?.starts_with(&d)).then_some(d)
+/// `dir` is the AppImage folder we're running from, so it's ours to delete.
+fn own_extraction(dir: &std::path::Path) -> bool {
+    dir.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"appimage_extracted_"))
+}
+
+/// The folder an AppImage runtime says it unpacked or mounted itself in (`$APPDIR`), if `exe` is in there.
+fn unpacked_in(appdir: PathBuf, exe: &std::path::Path) -> Option<PathBuf> {
+    std::fs::canonicalize(appdir).ok().filter(|d| d.parent().is_some() && exe.starts_with(d))
+}
+
+#[test]
+fn another_programs_appimage_is_not_ours() {
+    let t = test_dir("appdir");
+    std::fs::create_dir_all(t.join("other")).unwrap();
+    let t = std::fs::canonicalize(t).unwrap();
+    assert_eq!(unpacked_in(t.join("other/.."), &t.join("usr/bin/bloatmap")), Some(t.clone()));
+    assert_eq!(unpacked_in(t.join("other"), &t.join("usr/bin/bloatmap")), None, "inherited from another AppImage");
+    assert_eq!(unpacked_in(t.join("gone"), &t.join("gone/bloatmap")), None);
+    assert_eq!(unpacked_in("/".into(), &t.join("bloatmap")), None);
+    std::fs::remove_dir_all(&t).unwrap();
 }

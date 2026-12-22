@@ -131,6 +131,46 @@ fn open_dir_trusting(dir: &Path, trusted: &[Option<u32>]) -> Result<OwnedFd> {
     Ok(at)
 }
 
+/// Folders and files that a Linux system can't run or start without, or that everyone's programs expect. Not
+/// complete, and it can't be: it's for the slip that ends everything, like Del on `/usr` in a root window.
+const SYSTEM: [&str; 41] = ["/bin", "/boot", "/dev", "/efi", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/media", "/mnt", "/nix/store", "/opt",
+    "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr/bin", "/usr/include", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/lib/modules",
+    "/usr/lib/systemd", "/usr/local", "/usr/sbin", "/usr/share", "/var/cache", "/var/lib", "/var/log", "/var/spool", "/var/tmp",
+    "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/fstab", "/etc/sudoers"];
+
+/// Why `p` (its real path) stays where it is, whoever asks: it's one of those, a home folder, or it holds one.
+fn vital(p: &Path, homes: &[PathBuf]) -> Option<&'static str> {
+    if SYSTEM.iter().any(|s| Path::new(s).starts_with(p)) { return Some("is part of the system"); }
+    homes.iter().any(|h| h.starts_with(p)).then_some("is someone's home folder, or has one in it")
+}
+
+/// Never moved, renamed or deleted, also not as root. What's inside them is another matter.
+fn not_vital(p: &Path) -> Result<()> {
+    static HOMES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let p = real(p);
+    match vital(&p, HOMES.get_or_init(crate::collections::homes)) {
+        Some(why) => Err(fail(format!("{} {why}. bloatmap never moves, renames or deletes it, not even as root. You can still change what's inside", p.display()))),
+        None => Ok(()),
+    }
+}
+
+#[test]
+fn system_and_home_folders_stay() {
+    let homes = ["/root", "/home/ann", "/var/home/bob", "/data/people/cy"].map(PathBuf::from);
+    for p in ["/usr", "/usr/bin", "/etc", "/etc/passwd", "/lib64", "/home", "/home/ann", "/var", "/var/home", "/var/home/bob", "/data", "/data/people", "/nix", "/boot", "/root"] {
+        assert!(vital(Path::new(p), &homes).is_some(), "{p}");
+    }
+    for p in ["/usr/share/doc", "/usr/bin/vim", "/opt/game", "/home/ann/x", "/home/old", "/var/cache/pacman", "/etc/passwd-", "/data/x", "/usrlocal", "/swapfile", "/root/x"] {
+        assert!(vital(Path::new(p), &homes).is_none(), "{p}");
+    }
+    // The same for every way to do it. Only asked, not tried.
+    let home = crate::home().unwrap();
+    for p in [Path::new("/usr"), Path::new("/usr/../etc"), Path::new("/bin"), home] {
+        let e = may_change(p).unwrap_err();
+        assert!(e.msg.contains("not even as root") && !e.denied && !e.partial, "{}: {}", p.display(), e.msg);
+    }
+}
+
 /// Mount points and btrfs subvolumes/snapshots are never moved or deleted.
 fn guard(path: &Path) -> Result<()> {
     let md = std::fs::symlink_metadata(path)?;
@@ -173,6 +213,7 @@ fn nothing_protected_inside(top: &Path, emptying: bool) -> Result<()> {
 
 /// `p`, and everything in it, may be moved or renamed.
 fn unprotected(p: &Path) -> Result<()> {
+    not_vital(p)?;
     not_backup(p)?;
     // The kernel lets a folder take the drive mounted in it along: into the trash, where emptying it would empty the drive.
     let p_real = real(p);
@@ -554,16 +595,16 @@ fn times(st: &rustix::fs::Stat) -> rustix::fs::Timestamps {
     rustix::fs::Timestamps { last_access: ts(st.st_atime as _, st.st_atime_nsec as _), last_modification: ts(st.st_mtime as _, st.st_mtime_nsec as _) }
 }
 
-/// Tags, access lists (ACLs) and, if the copy kept its owner, a program's capabilities. Best effort, like
+/// Tags, access lists (ACLs) and, if the copy kept its owner and stays `privileged`, a program's capabilities. Best effort, like
 /// times: FAT, exFAT and most shares can't hold them. Call before setting the mode: a read-only file
 /// doesn't take tags. Security labels (SELinux) are left out: they depend on where a file is.
-fn copy_xattrs(from: BorrowedFd, to: BorrowedFd, owned: bool) {
+fn copy_xattrs(from: BorrowedFd, to: BorrowedFd, owned: bool, privileged: bool) {
     use rustix::fs::{fgetxattr, flistxattr, fsetxattr, XattrFlags};
     let mut names = vec![0u8; 64 << 10]; // the most the kernel gives, for the list and for one value
     let mut value = names.clone();
     let Ok(n) = flistxattr(from, &mut names[..]) else { return };
     let mut names: Vec<&[u8]> = names[..n].split(|&b| b == 0).filter(|n| {
-        n.starts_with(b"user.") || n.starts_with(b"system.posix_acl_") || (owned && (n.starts_with(b"trusted.") || *n == b"security.capability"))
+        n.starts_with(b"user.") || n.starts_with(b"system.posix_acl_") || (owned && (n.starts_with(b"trusted.") || (privileged && *n == b"security.capability")))
     }).collect();
     names.sort_by_key(|n| n.starts_with(b"system.")); // last: an access list can take away your own right to write
     for name in names {
@@ -608,6 +649,11 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
     // setuid copy, and a user's files moved across drives would end up belonging to root. Where the
     // owner can't be set (FAT, or root on NFS), the copy keeps the mode minus setuid/setgid.
     let mut mode = Mode::from_raw_mode(st.st_mode & 0o7777);
+    // A program that runs as its owner or with extra rights keeps that only where it goes (a move, not one more
+    // copy of it), and not from a drive where the system ignores it, like a USB stick: anyone can have put it there.
+    let privileged = kind == FileType::Directory
+        || (moving && !rustix::fs::fstatvfs(&fd).is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID)));
+    if !privileged { mode = Mode::from_raw_mode(st.st_mode & 0o1777); }
     let mut own = |fd: BorrowedFd| {
         let drop = |mode: &mut Mode, bits: u32| *mode = Mode::from_raw_mode(mode.as_raw_mode() & !bits);
         if root {
@@ -624,9 +670,19 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
         Ok(false)
     };
     // FAT and exFAT refuse setuid, setgid and sticky (a shared folder's mode) instead of ignoring them.
-    let chmod = |fd: BorrowedFd, mode: Mode| match fchmod(fd, mode) {
-        Err(rustix::io::Errno::PERM) if mode.as_raw_mode() & 0o7000 != 0 => fchmod(fd, Mode::from_raw_mode(mode.as_raw_mode() & 0o777)),
-        r => r,
+    let chmod = |fd: BorrowedFd, mode: Mode| {
+        use rustix::io::Errno;
+        let r = match fchmod(fd, mode) {
+            Err(Errno::PERM) if mode.as_raw_mode() & 0o7000 != 0 => fchmod(fd, Mode::from_raw_mode(mode.as_raw_mode() & 0o777)),
+            r => r,
+        };
+        match r {
+            // The drive decides who owns what's made on it and who may use it (a FAT stick mounted for everyone), or it
+            // has no modes at all. The copy is made for you alone, so it's never more open than meant.
+            Err(Errno::PERM) if fstat(fd)?.st_uid != rustix::process::geteuid().as_raw() => Ok(()),
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
+            r => r,
+        }
     };
     if kind == FileType::Directory {
         mkdirat(dst, dname, Mode::RWXU)?; // opened up to the original's mode once filled
@@ -643,7 +699,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
             if moving { items.insert(n.to_os_string(), c); }
         }
         let owned = own(out.as_fd())?; // before the mode: chown clears setuid/setgid
-        copy_xattrs(fd.as_fd(), out.as_fd(), owned);
+        copy_xattrs(fd.as_fd(), out.as_fd(), owned, privileged);
         chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st)); // last: filling the folder changed its time
         Ok(Copied::Folder(items))
@@ -652,7 +708,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
         let owned = own(out.as_fd())?;
         let (mut src, mut out) = (std::fs::File::from(fd), std::fs::File::from(out));
         if !clone(&src, &out) { std::io::copy(&mut src, &mut out)?; }
-        copy_xattrs(src.as_fd(), out.as_fd(), owned); // after the contents: writing clears capabilities
+        copy_xattrs(src.as_fd(), out.as_fd(), owned, privileged); // after the contents: writing clears capabilities
         chmod(out.as_fd(), mode)?;
         let _ = rustix::fs::futimens(&out, &times(&st));
         // As it was before the first byte was read: a change since then shows, also one while copying.
@@ -663,6 +719,7 @@ fn copy_at(src: BorrowedFd, sname: &OsStr, dst: BorrowedFd, dname: &OsStr, movin
 pub fn delete(path: &Path) -> Result<Change> {
     let in_trash = trash::item(path).filter(|(item, _)| item == path);
     pinned([path], |[p]| {
+        not_vital(p)?;
         not_backup(p)?;
         guard(p)?;
         nothing_protected_inside(p, true)?;
@@ -969,7 +1026,7 @@ fn trash_rename_move_copy_and_undo() {
     std::fs::remove_dir_all(&other).unwrap();
 
     // Mount points are refused before anything happens.
-    assert!(delete(Path::new("/proc")).unwrap_err().msg.contains("mount"));
+    assert!(delete(Path::new("/dev/shm")).unwrap_err().msg.contains("mount"));
     delete(&t).unwrap();
     assert!(!t.exists());
 }
@@ -1027,7 +1084,7 @@ impl AsRoot {
     pub fn run_all(list: &[AsRoot], mut done: impl FnMut()) -> Result<()> {
         let mut changed = false;
         let (unlocks, list): (Vec<_>, Vec<_>) = list.iter().partition(|op| matches!(op, AsRoot::Unlock(..)));
-        for op in unlocks { op.run()?; }
+        for op in unlocks { let _ = op.run(); } // expired: what's in that backup is refused below, the rest isn't its business
         if list.len() > 1 {
             for op in &list { if let AsRoot::Delete(p) | AsRoot::Rename(p, _) | AsRoot::Move(p, _) = op { may_change(p).map_err(|e| op.named(e))?; } }
         }
@@ -1037,6 +1094,17 @@ impl AsRoot {
             done();
             Ok(())
         })
+    }
+
+    /// What it does, for the question before it. The first word is the verb.
+    pub fn say(&self) -> String {
+        match self {
+            AsRoot::Unlock(p, _) => format!("Unlock {}", p.display()),
+            AsRoot::Delete(p) => format!("Delete {}", p.display()),
+            AsRoot::Rename(p, n) => format!("Rename {} to “{n}”", p.display()),
+            AsRoot::Move(p, d) => format!("Move {} to {}", p.display(), d.display()),
+            AsRoot::Copy(p, d) => format!("Copy {} to {}", p.display(), d.display()),
+        }
     }
 
     /// `e`, saying which item it's about.
@@ -1087,6 +1155,24 @@ fn as_root_args_round_trip() {
     // An unlock is over when it's over, also if the password took that long; and never longer than the window gives.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     for t in [now - 1, now + 700] { assert!(AsRoot::Unlock("/bk".into(), t).run().is_err(), "{t}"); }
+    let gone = AsRoot::run_all(&[AsRoot::Unlock("/bk".into(), now - 1), AsRoot::Delete("/bloatmap-nothing/here".into())], || ()).unwrap_err();
+    assert!(!gone.msg.contains("10 minutes"), "an unlock that's over is no reason to refuse the rest: {}", gone.msg);
+}
+
+/// Backups have a file called `config`. A link of that name to something private is no reason to ask for a password.
+#[test]
+fn a_private_config_link_is_no_backup() {
+    let t = crate::test_dir("config-link");
+    let _ = std::fs::remove_dir_all(&t);
+    for d in ["closed/in", "x"] { std::fs::create_dir_all(t.join(d)).unwrap(); }
+    std::fs::write(t.join("x/file"), "1").unwrap();
+    std::os::unix::fs::symlink(std::fs::canonicalize(&t).unwrap().join("closed/in"), t.join("x/config")).unwrap();
+    let mode = |m| std::fs::set_permissions(t.join("closed"), std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0);
+    let r = delete(&t.join("x/file"));
+    mode(0o700);
+    r.map_err(|e| e.msg).unwrap();
+    std::fs::remove_dir_all(&t).unwrap();
 }
 
 #[test]
@@ -1435,8 +1521,10 @@ fn copies_and_moves_keep_tags_and_access_lists() {
     let all = [("", "user.note", &b"folder"[..]), ("", "system.posix_acl_default", &acl), ("tagged", "user.note", b"hello"), ("listed", "system.posix_acl_access", &acl), ("tool", "security.capability", &cap)];
     let kept: Vec<_> = all.into_iter().filter(|(f, n, v)| set(&dir.join(f), n, v)).collect();
     std::fs::set_permissions(dir.join("tagged"), std::fs::Permissions::from_mode(0o444)).unwrap(); // read-only files too
-    let check = |d: &Path| {
+    let check = |d: &Path, moved: bool| {
         for (f, n, v) in &kept {
+            // One more copy of a program doesn't get what the first was given.
+            if *n == "security.capability" && !moved { assert_eq!(get(&d.join(f), n), None, "{}", d.display()); continue; }
             // What this drive can hold, tried on a new file or folder of its own.
             let probe = d.with_file_name("probe");
             if f.is_empty() { std::fs::create_dir(&probe).unwrap() } else { std::fs::write(&probe, "x").unwrap() }
@@ -1448,9 +1536,9 @@ fn copies_and_moves_keep_tags_and_access_lists() {
     };
     std::fs::create_dir(t.join("copy")).unwrap();
     copy_into(&dir, &t.join("copy")).unwrap();
-    check(&t.join("copy/dir"));
+    check(&t.join("copy/dir"), false);
     let (_, u) = move_into(&dir, &other).unwrap();
-    check(&other.join("dir"));
+    check(&other.join("dir"), true);
     undo(u).unwrap();
     // A shared folder's mode (setgid, sticky) must not stop a copy to a drive that can't hold it.
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o3775)); // FAT refuses: nothing to test from there

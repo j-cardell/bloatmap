@@ -102,7 +102,11 @@ fn check_one(a: &Path, rsnapshot: &[PathBuf]) -> Result<Option<Found>> {
     if above(1) == ".snapshots" && !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) && (is_file(&a.join("info.xml"))? || is_dir(&a.join("snapshot"))?) {
         return found(Tier::Locked, "a Snapper snapshot");
     }
-    let config = is_file(&a.join("config"))?;
+    let config = match is_file(&a.join("config")) {
+        // A link to something private. Backup tools make a file, so this one isn't theirs.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && a.join("config").is_symlink() => false,
+        r => r?,
+    };
     match starts_with(&a.join("README"), b"This is a Borg Backup repository") {
         Ok(true) => return found(Tier::Locked, "a Borg backup repository"),
         Ok(false) => {}

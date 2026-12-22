@@ -123,6 +123,13 @@ if [ "${1:-}" = inside ]; then # in the VM, as root
             grep -E '^    |assert|panicked' <<<"$out" | sed 's/^ */            /' || true
             umount /live /rofstab /bind; sed -i '\#^'"$dev"' /\(live\|rofstab\) #d' /etc/fstab
         fi
+        if [ $fs = vfat ]; then # mounted for everyone, so that every file is root's
+            truncate -s 64M /var/tmp/everyone.img; mkfs vfat /var/tmp/everyone.img; mkdir -p /everyone; mount -t vfat -o loop,uid=0,gid=0,umask=000 /var/tmp/everyone.img /everyone
+            if out=$(cd / && runuser -u alice -- env BM_DIR=/tmp/everyone-src BM_DEST=/everyone HOME=~alice /t --ignored --exact ops::attack::copy_to_a_drive_where_nothing_is_yours --nocapture 2>&1) && grep -q '1 passed' <<<"$out"
+            then echo "  ok      copies to a drive where every file is root's"; else echo "  BROKEN  copies to a drive where every file is root's"; fails=$((fails+1)); fi
+            grep -E 'assert|panicked' <<<"$out" | sed 's/^ */            /' || true
+            umount /everyone
+        fi
         for u in root alice; do
             d=$m/$u-area-$fs; runuser -u $u -- mkdir -p $d
             if out=$(cd / && timeout 300 runuser -u $u -- env BM_DIR=$d BM_OTHER=/tmp/other-$u-$fs HOME=$(eval echo ~$u) \
