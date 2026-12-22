@@ -24,11 +24,23 @@ pub fn test_dir(name: &str) -> PathBuf {
         .join(format!("{name}-{}", std::process::id()))
 }
 
+/// Scanning and copying recurse once per folder level, so a very deep tree needs a deep stack. 64 MiB
+/// (reserved, only touched as it's used) covers ~40k levels of scanning; shortcut: deeper than that still
+/// overflows, but no real filesystem is.
+pub const DEEP_STACK: usize = 64 << 20;
+
+/// They also keep a folder or three open per level, and the usual limit is 1024 open files. Returns the limit
+/// there was, which the programs we start get back: some can't deal with a higher one.
+pub fn raise_open_files() -> rustix::process::Rlimit {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let was = getrlimit(Resource::Nofile);
+    let _ = setrlimit(Resource::Nofile, Rlimit { current: was.maximum, ..was });
+    was
+}
+
 fn main() -> eframe::Result {
-    // The scanner recurses once per folder level, so a very deep tree needs a deep stack. 64 MiB (reserved,
-    // only touched as it's used) covers ~40k levels; shortcut: deeper than that still overflows, but no real
-    // filesystem is. The worker threads that scan sibling folders in parallel need it too.
-    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).build_global();
+    let _ = actions::OPEN_FILES.set(raise_open_files());
+    let _ = rayon::ThreadPoolBuilder::new().stack_size(DEEP_STACK).build_global(); // they scan sibling folders in parallel
     // An AppImage runtime sets these. Keep the file's path for root mode, and don't pass
     // them on to the file manager, terminal and other programs we start.
     if let Some(a) = std::env::var_os("APPIMAGE") { let _ = actions::APPIMAGE.set(a); }
@@ -40,7 +52,7 @@ fn main() -> eframe::Result {
     // `bloatmap --as-root delete PATH` and friends: one operation, run by pkexec after a password (actions::as_root).
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(list) = ops::AsRoot::parse_all(&args) {
-        let r = ops::AsRoot::run_all(&list);
+        let r = std::thread::Builder::new().stack_size(DEEP_STACK).spawn(move || ops::AsRoot::run_all(&list)).unwrap().join().unwrap();
         if let Some(d) = &extracted { let _ = std::fs::remove_dir_all(d); }
         if let Err(e) = r { eprintln!("{}", e.msg); std::process::exit(if e.partial { 3 } else { 2 }); }
         return Ok(());
@@ -52,14 +64,11 @@ fn main() -> eframe::Result {
         last.reopen_last && app::within(move || p.is_dir()) != Some(false) // not answering: open the window, where the scan can be cancelled
     });
     let root = arg.or(last).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
-    let r = root.clone();
-    let root = app::within(move || std::fs::canonicalize(r)).and_then(Result::ok).unwrap_or(root);
-
     // Headless timing: `bloatmap --bench PATH` scans and prints, no window.
     if root.as_os_str() == "--bench" {
         let path = std::env::args_os().nth(2).map(PathBuf::from).expect("--bench PATH");
         let t = std::time::Instant::now();
-        let tree = std::thread::Builder::new().stack_size(64 << 20).spawn(move || scan::scan(&path, &scan::Progress::default()))
+        let tree = std::thread::Builder::new().stack_size(DEEP_STACK).spawn(move || scan::scan(&path, &scan::Progress::default()))
             .unwrap().join().unwrap().expect("scan");
         println!("{} nodes, {} bytes in {:.3}s", tree.nodes.len(), tree.nodes[0].size, t.elapsed().as_secs_f64());
         let t = std::time::Instant::now();
@@ -81,6 +90,11 @@ fn main() -> eframe::Result {
         println!("layout {:.3}s, {} instances ({} MB)", t.elapsed().as_secs_f64(), l.instances.len(), (l.instances.len() * std::mem::size_of::<render::Instance>()) >> 20);
         return Ok(());
     }
+
+    // Not answering, or not there: still a full path, because root starts in another folder.
+    let r = root.clone();
+    let root = app::within(move || std::fs::canonicalize(r)).and_then(Result::ok)
+        .unwrap_or_else(|| std::path::absolute(&root).unwrap_or(root));
 
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1600.0, 1000.0]).with_title("bloatmap").with_app_id("bloatmap")

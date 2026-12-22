@@ -407,10 +407,11 @@ fn tilde(p: &Path) -> String {
 }
 
 fn untilde(s: &str) -> PathBuf {
-    match (s.strip_prefix('~'), std::env::var_os("HOME")) {
+    let p = match (s.strip_prefix('~'), std::env::var_os("HOME")) {
         (Some(rest), Some(h)) => PathBuf::from(h).join(rest.trim_start_matches('/')),
         _ => PathBuf::from(s),
-    }
+    };
+    std::path::absolute(&p).unwrap_or(p) // as root, a relative path would start from another folder
 }
 
 /// Run a filesystem check off the window's thread and wait at most 300 ms. A network share that has
@@ -562,7 +563,7 @@ impl App {
         let (tx, rx) = channel();
         let p = progress.clone();
         // A deep folder tree recurses deep; the default 2 MiB stack would overflow (see main).
-        let _ = std::thread::Builder::new().stack_size(64 << 20).spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
+        let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || { let _ = tx.send(scan::scan(&path, &p)); });
         self.scan = Some(Scan { progress, rx, started: Instant::now(), target, prev_root: self.root.clone(), cancelled: None });
     }
 
@@ -844,7 +845,8 @@ impl App {
         if self.busy() { return self.toast("Not done: something else is still running".into()); } // a scan began while a dialog was open
         let (tx, rx) = channel();
         let root = self.full.root_path.clone();
-        std::thread::spawn(move || {
+        // Copying and scanning go one call deeper per folder.
+        let _ = std::thread::Builder::new().stack_size(crate::DEEP_STACK).spawn(move || {
             let r = f().map(|(c, u, warn)| {
                 // Scan what appeared inside the scanned folder now, off the UI thread.
                 let added = c.added.into_iter().filter(|p| p.starts_with(&root) && *p != root)
@@ -2330,6 +2332,7 @@ fn goto_suggests_matching_subfolders() {
     assert_eq!(complete(&format!("{base}Dow")), Some(format!("{base}Downloads/")));
     assert_eq!(complete(&format!("{base}zz")), None);
     let home = std::env::var("HOME").unwrap();
+    assert_eq!(untilde("backup"), std::env::current_dir().unwrap().join("backup"));
     assert_eq!(untilde("~/Downloads"), PathBuf::from(&home).join("Downloads"));
     assert_eq!(tilde(&PathBuf::from(&home).join("a b")), "~/a b");
     std::fs::remove_dir_all(&t).unwrap();

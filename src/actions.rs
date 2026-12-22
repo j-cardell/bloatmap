@@ -33,6 +33,20 @@ fn tmpdir_arg() -> std::io::Result<std::ffi::OsString> {
     Ok(a)
 }
 
+/// The limit on open files bloatmap was started with (set once in main, which raises it).
+pub static OPEN_FILES: OnceLock<rustix::process::Rlimit> = OnceLock::new();
+
+/// Start `cmd` with the limit on open files we were started with.
+fn with_old_limit(mut cmd: Command) -> Command {
+    use std::os::unix::process::CommandExt;
+    if let Some(l) = OPEN_FILES.get() {
+        let l = *l;
+        // SAFETY: runs after fork, where only simple system calls are allowed; this is one.
+        unsafe { cmd.pre_exec(move || Ok(rustix::process::setrlimit(rustix::process::Resource::Nofile, l)?)); }
+    }
+    cmd
+}
+
 /// When bloatmap runs as root (started by "Rescan as root"), open apps as the real user, never as root.
 fn as_user(cmd: Command) -> Command {
     match std::env::var("BLOATMAP_REAL_USER") {
@@ -40,9 +54,9 @@ fn as_user(cmd: Command) -> Command {
             let mut c = Command::new("runuser");
             c.args(["-u", &user, "--"]).arg(cmd.get_program()).args(cmd.get_args());
             if let Some(d) = cmd.get_current_dir() { c.current_dir(d); }
-            c
+            with_old_limit(c)
         }
-        _ => cmd,
+        _ => with_old_limit(cmd),
     }
 }
 

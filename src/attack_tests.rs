@@ -68,6 +68,14 @@ fn move_to_a_drive_that_fills_up() {
     assert!(r.is_err());
     assert_eq!(std::fs::metadata("/data/big/blob").map(|m| m.len()).unwrap_or(0), 3 << 20, "original damaged");
     assert!(!exists("/mnt/small/big"), "partial copy left behind");
+    // Past the check that refused that (another program can fill the drive while we copy).
+    let e = copy_new(Path::new("/data/big"), Path::new("/mnt/small/big"), true).unwrap_err();
+    println!("    op result: {}", e.msg);
+    assert!(e.msg.contains("No space left") && !e.partial, "{}", e.msg);
+    let left: Vec<_> = std::fs::read_dir("/mnt/small").unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().contains("big") || n.to_string_lossy().contains("bloatmap")).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    assert!(copy_into(Path::new("/mnt/small/ordinary"), Path::new("/mnt/small/sub")).is_ok(), "the space is back");
+    std::fs::remove_file("/mnt/small/sub/ordinary").unwrap();
 }
 
 #[test] #[ignore]
@@ -148,6 +156,18 @@ fn copy_a_folder_into_itself_through_a_symlink() {
     throwaway_only();
     let r = copy_into(Path::new("/data/loop/a"), Path::new("/data/loopdest")); show(&r);
     assert!(r.is_err() && !exists("/data/loop/a/sub/a"), "copied a folder into itself");
+}
+
+/// /data/bindview2 is /data/src2 again, mounted there: by their paths, one isn't inside the other.
+#[test] #[ignore]
+fn copy_a_folder_into_itself_through_a_second_mount() {
+    throwaway_only();
+    for (how, r) in [("copy", copy_into(Path::new("/data/src2"), Path::new("/data/bindview2")).map(|_| ())), ("move", move_into(Path::new("/data/src2"), Path::new("/data/bindview2")).map(|_| ()))] {
+        show(&r);
+        assert!(r.is_err_and(|e| e.msg.contains("into itself") && !e.partial), "{how}");
+        assert_eq!(std::fs::read_dir("/data/src2").unwrap().count(), 1, "{how} left something behind");
+        assert_eq!(read("/data/src2/precious"), "precious");
+    }
 }
 
 #[test] #[ignore]
@@ -323,6 +343,16 @@ fn everyday_operations_on_this_drive() {
     };
     let undo2 = |u| undo(u).map(|_| ());
     step("rename, then undo", rename(&a, "b ü.txt").and_then(|(_, u)| undo2(u)));
+    // Some drives take "Case" and "cASE" for one name: the new one must still show, for files and folders.
+    let shown = |n: &str| if std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name() == n) { Ok(()) } else { Err(fail(format!("it isn't called {n}"))) };
+    std::fs::write(dir.join("Case.txt"), "c").unwrap();
+    std::fs::create_dir(dir.join("Cases")).unwrap();
+    for (was, now) in [("Case.txt", "cASE.txt"), ("Cases", "cases")] {
+        step(&format!("change only the case of {was}, then undo"), rename(&dir.join(was), now).and_then(|(_, u)| { shown(now)?; undo2(u)?; shown(was) }));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("Case.txt")).unwrap(), "c");
+    std::fs::remove_file(dir.join("Case.txt")).unwrap();
+    std::fs::remove_dir(dir.join("Cases")).unwrap();
     step("move into a folder on the same drive, then undo", move_into(&a, &bx).and_then(|(_, u)| undo2(u)));
     step("copy a folder on the same drive", copy_into(&bx, &dir.join("copies")).map(|_| ()));
     step("copy a folder to another drive", copy_into(&bx, &other).map(|_| ()));
