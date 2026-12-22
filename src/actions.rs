@@ -188,13 +188,55 @@ pub fn tell(line: &str) { use std::io::Write; let mut o = std::io::stdout(); let
 
 /// Why an operation as root didn't happen when the password dialog was closed.
 pub const DISMISSED: &str = "not authenticated";
+/// And when you said no before that.
+pub const DECLINED: &str = "you chose not to do it as root";
+
+/// In full: pkexec would look up a plain `env` in the user's $PATH, and run whatever is found there as root.
+const ENV: &str = "/usr/bin/env";
+
+/// `program`, as `env` can start it.
+fn for_env(program: &std::ffi::OsStr) -> std::io::Result<std::ffi::OsString> {
+    if program.as_bytes().contains(&b'=') { // env would take it for a setting, and run the next argument instead
+        return Err(std::io::Error::other("bloatmap can't be started as root from a path with \"=\" in it. Rename or move it"));
+    }
+    Ok(program.into())
+}
 
 /// This program, as `env` starts it from an AppImage.
 fn appimage_args(a: &std::ffi::OsStr) -> std::io::Result<[std::ffi::OsString; 3]> {
-    if a.as_bytes().contains(&b'=') { // env would take it for a setting, and run the next argument instead
-        return Err(std::io::Error::other("the AppImage can't be started as root from a path with \"=\" in it. Rename or move it"));
+    let a = for_env(a)?;
+    Ok([tmpdir_arg()?, "APPIMAGE_EXTRACT_AND_RUN=1".into(), a])
+}
+
+/// `run` (that's `as_root`), but only after a yes. `ask` gets the operations and where to send the answer; if
+/// nobody answers, that's a no. bloatmap asks for itself because the password prompt can't say what it's for,
+/// and some computers are set up to skip it.
+pub fn after_a_yes(ask: std::sync::mpsc::Sender<RootAsk>, run: impl Fn(&[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>))
+    -> impl Fn(&[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>) {
+    move |ops| {
+        let (tx, answer) = std::sync::mpsc::channel();
+        let _ = ask.send((ops.to_vec(), tx));
+        if answer.recv() == Ok(true) { return run(ops); }
+        (0, Some(crate::ops::Fail { msg: DECLINED.into(), partial: false, denied: false }))
     }
-    Ok([tmpdir_arg()?, "APPIMAGE_EXTRACT_AND_RUN=1".into(), a.into()])
+}
+pub type RootAsk = (Vec<crate::ops::AsRoot>, std::sync::mpsc::Sender<bool>);
+
+#[test]
+fn nothing_runs_as_root_without_a_yes() {
+    let ops = [crate::ops::AsRoot::Delete("/t/a".into())];
+    for (answer, expected) in [(Some(true), 1), (Some(false), 0), (None, 0)] {
+        let (tx, asks) = std::sync::mpsc::channel::<RootAsk>();
+        let window = std::thread::spawn(move || { let (ops, yes) = asks.recv().unwrap(); if let Some(a) = answer { yes.send(a).unwrap(); } ops.len() });
+        let ran = std::cell::Cell::new(0);
+        let (n, e) = after_a_yes(tx, |_| { ran.set(ran.get() + 1); (1, None) })(&ops);
+        assert_eq!((window.join().unwrap(), n, ran.get()), (1, expected, expected), "{answer:?}");
+        assert_eq!(e.map(|e| e.msg), (expected == 0).then(|| DECLINED.to_string()));
+    }
+    // The window is gone altogether.
+    let (tx, asks) = std::sync::mpsc::channel();
+    drop(asks);
+    assert_eq!(after_a_yes(tx, |_| panic!("ran"))(&ops).0, 0);
 }
 
 /// Run file operations as root, in order, after one password (pkexec asks every time: it doesn't
@@ -203,7 +245,7 @@ pub fn as_root(ops: &[crate::ops::AsRoot]) -> (usize, Option<crate::ops::Fail>) 
     let run = || -> std::io::Result<std::process::Output> {
         let mut c = Command::new("pkexec");
         match APPIMAGE.get() {
-            Some(a) => { c.arg("env").args(appimage_args(a)?); }
+            Some(a) => { c.arg(ENV).args(appimage_args(a)?); }
             None => { c.arg(std::env::current_exe()?); }
         }
         unlock_too(&mut c);
@@ -226,7 +268,9 @@ fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8], n: usize) -> (usize,
     let or = |other: &'static str| if msg.is_empty() { other } else { &msg };
     let finished = said(DONE).min(n);
     match code {
-        Some(0) => (n, None),
+        Some(0) if finished == n => (n, None),
+        // It ended well without saying it did what was asked: whatever that was, it wasn't this bloatmap.
+        Some(0) => (finished, fail("root didn't say what it did, so it isn't known if anything was changed", true)),
         Some(2) if said(STARTED) > 0 => (finished, fail(or("refused"), false)),
         _ if said(STARTED) > 0 => (finished, fail(or("the operation as root stopped unexpectedly"), true)),
         Some(126) if msg.contains("dismissed") => (0, fail(DISMISSED, false)),
@@ -238,7 +282,11 @@ fn outcome(code: Option<i32>, stdout: &[u8], stderr: &[u8], n: usize) -> (usize,
 fn only_a_dismissed_password_counts_as_cancelled() {
     let o = |code, stdout: &str, stderr: &str| { let (k, e) = outcome(code, stdout.as_bytes(), stderr.as_bytes(), 3); (k, e.map(|e| (e.msg, e.partial))) };
     let (s, d) = (format!("{STARTED}\n"), format!("{DONE}\n"));
-    assert_eq!(o(Some(0), &s, ""), (3, None));
+    assert_eq!(o(Some(0), &format!("{s}{d}{d}{d}"), ""), (3, None));
+    for silent in ["", &s, "hello\n"] {
+        let (k, e) = o(Some(0), silent, "");
+        assert!(k == 0 && e.is_some_and(|(_, partial)| partial), "nobody said it was done: {silent:?}");
+    }
     assert_eq!(o(Some(126), "", "Error executing command as another user: Request dismissed\n"), (0, Some((DISMISSED.into(), false))));
     let (_, e) = o(Some(127), "", "Error executing command as another user: Not authorized\n\nThis incident has been reported.\n");
     assert_eq!(e, Some(("couldn't do it as root: Not authorized".into(), false)));
@@ -268,14 +316,14 @@ pub fn relaunch_as_root(path: &Path) -> std::io::Result<bool> {
     // From an AppImage, run the .AppImage file itself: its private mount is unreadable to root.
     let user = std::env::var("USER").unwrap_or_default();
     let mut c = Command::new("pkexec");
-    c.arg("env");
+    c.arg(ENV);
     for k in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "TERMINAL"] {
         if let Ok(v) = std::env::var(k) { c.arg(format!("{k}={v}")); }
     }
     c.arg(format!("BLOATMAP_REAL_USER={user}"));
     match APPIMAGE.get() {
         Some(a) => { c.args(appimage_args(a)?); } // root unpacks it instead of mounting
-        None => { c.arg(std::env::current_exe()?); }
+        None => { c.arg(for_env(std::env::current_exe()?.as_os_str())?); }
     }
     // Its stderr goes straight to ours: through a pipe, whatever it says after this window closes would be lost,
     // and programs it starts would inherit a broken one.

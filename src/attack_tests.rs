@@ -100,6 +100,54 @@ fn root_copy_of_a_users_setuid_program() {
     assert!(!(md.uid() == 0 && md.mode() & 0o6000 != 0), "made a root-owned setuid copy of alice's program");
 }
 
+/// A program that runs as root by itself: a move keeps that, a second copy doesn't get it, and from a drive where
+/// the system ignores it (a USB stick) it's gone for good.
+#[test] #[ignore]
+fn setuid_programs_dont_gain_power() {
+    throwaway_only();
+    let mode = |p: &str| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    std::fs::create_dir_all("/mnt/shared/plain").unwrap();
+    for (from, moves, want) in [("/mnt/stick/tool", false, 0o755), ("/mnt/stick/tool", true, 0o755), ("/mnt/small/su-tool", false, 0o755), ("/mnt/small/su-tool", true, 0o4755)] {
+        let r = if moves { move_into(Path::new(from), Path::new("/mnt/shared/plain")).map(|_| ()) } else { copy_into(Path::new(from), Path::new("/mnt/shared/plain")).map(|_| ()) };
+        show(&r);
+        let to = format!("/mnt/shared/plain/{}", from.rsplit('/').next().unwrap());
+        assert_eq!(mode(&to), want, "{from}, moved: {moves}: {:o}", mode(&to));
+        std::fs::remove_file(&to).unwrap();
+    }
+}
+
+/// Also as root, and also asked for by hand.
+#[test] #[ignore]
+fn system_and_home_folders_stay_put() {
+    throwaway_only();
+    std::fs::create_dir_all("/srv").unwrap();
+    // Ones nothing here needs, in case it does go through.
+    for p in ["/srv", "/home/mallory", "/home", "/var/spool"] {
+        let q = Path::new(p);
+        for (how, r) in [("trash", trash(q).map(|_| ())), ("rename", rename(q, "x").map(|_| ())), ("move", move_into(q, Path::new("/data")).map(|_| ())), ("delete", delete(q).map(|_| ())),
+            ("delete by hand", AsRoot::run_all(&[AsRoot::Delete(q.into())], || ())), ("move by hand", AsRoot::run_all(&[AsRoot::Move(q.into(), "/data".into())], || ()))] {
+            assert!(r.is_err_and(|e| e.msg.contains("not even as root") && !e.partial), "{how} {p}");
+            assert!(exists(p), "{how} {p}");
+        }
+    }
+    std::fs::write("/home/mallory/f", "f").unwrap();
+    delete(Path::new("/home/mallory/f")).map_err(|e| e.msg).expect("what's inside isn't protected");
+}
+
+/// A FAT stick mounted for everyone (as from /etc/fstab): files on it belong to root whoever makes them.
+#[test] #[ignore]
+fn copy_to_a_drive_where_nothing_is_yours() {
+    throwaway_only();
+    let (from, to) = (PathBuf::from(std::env::var("BM_DIR").unwrap()), PathBuf::from(std::env::var("BM_DEST").unwrap()));
+    std::fs::create_dir_all(from.join("d")).unwrap();
+    std::fs::write(from.join("d/f"), "contents").unwrap();
+    copy_into(&from.join("d"), &to).map_err(|e| e.msg).unwrap();
+    assert_ne!(std::fs::metadata(to.join("d/f")).unwrap().uid(), rustix::process::geteuid().as_raw(), "not the drive this is about");
+    assert_eq!(std::fs::read(to.join("d/f")).unwrap(), b"contents");
+    move_into(&from.join("d/f"), &to).map_err(|e| e.msg).unwrap();
+    assert!(!from.join("d/f").exists() && to.join("f").exists());
+}
+
 #[test] #[ignore]
 fn root_move_to_another_drive_keeps_the_owner() {
     throwaway_only();

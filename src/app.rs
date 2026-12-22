@@ -163,6 +163,8 @@ pub struct App {
     undo: Vec<(String, ops::Undo)>, // newest last; Ctrl+Z pops
     undo_new: bool, // whether the last operation put something on it (what root did isn't there)
     ask: Option<Ask>,
+    root_asks: (Sender<actions::RootAsk>, Receiver<actions::RootAsk>), // from the operation's thread, which waits for the answer
+    root_ask: Option<(actions::RootAsk, Instant)>, // the one on screen, and since when
     settings: Settings,
     saved: Settings, // what's on disk; saved again when `settings` differs
     windows: [bool; 3], // Preferences, Keyboard shortcuts, About
@@ -242,8 +244,8 @@ fn a_picked_folder_covers_what_is_in_it() {
 type OpResult = Result<(Vec<PathBuf>, Vec<(PathBuf, Tree)>, Option<ops::Undo>, Option<ops::Fail>), ops::Fail>;
 type Done = ops::Result<(ops::Change, Option<ops::Undo>, Option<ops::Fail>)>;
 // `label`: what an undo it returns is listed as (Ctrl+Z puts back what it couldn't undo under the old name).
-// `n`: how many items it's about.
-struct Op { done: String, fail: String, label: String, n: usize, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
+// `n`: how many items it's about. `root`: how many of them you let it do as root.
+struct Op { done: String, fail: String, label: String, n: usize, root: usize, involved: Vec<PathBuf>, rx: Receiver<OpResult> }
 
 /// How a key found its item: under the pointer on the map or in the folder list, or named by an open right-click menu.
 #[derive(Clone, Copy, PartialEq)]
@@ -299,13 +301,29 @@ pub(crate) fn batch(paths: &[PathBuf], is_root: bool, check: impl Fn(&Path) -> o
     }
 }
 
+/// Added to a success message, when `k` of `n` items were done as root.
+fn by_root(k: usize, n: usize) -> String {
+    match k { 0 => String::new(), k if k == n => " as root".into(), k => format!(" ({k} of {n} as root)") }
+}
+
+/// Whether trashing `n` items is asked about first. In a root window always, whatever root's own preferences say:
+/// there it could be part of the system.
+fn asks_before_trash(is_root: bool, setting: bool, n: usize) -> bool { is_root || setting || n > 1 }
+
+#[test]
+fn a_root_window_always_asks_before_trashing() {
+    assert!(asks_before_trash(true, false, 1) && asks_before_trash(false, true, 1) && asks_before_trash(false, false, 2));
+    assert!(!asks_before_trash(false, false, 1));
+}
+
 /// “name” for one item, "N items" for several.
 fn what(paths: &[PathBuf]) -> String { if paths.len() == 1 { format!("“{}”", disp(&paths[0])) } else { format!("{} items", paths.len()) } }
 
-/// The names in a dialog about several items, so you see what you're about to change.
-fn name_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
-    if paths.len() < 2 { return; }
-    let mut s: Vec<String> = paths.iter().take(6).map(|p| disp(p)).collect();
+/// The names in a dialog about several items, so you see what you're about to change. In a root window (`full`)
+/// where they are too, also of one: "lib" could be anyone's.
+fn name_list(ui: &mut egui::Ui, paths: &[PathBuf], full: bool) {
+    if paths.len() < 2 && !full { return; }
+    let mut s: Vec<String> = paths.iter().take(6).map(|p| if full { p.display().to_string() } else { disp(p) }).collect();
     if paths.len() > 6 { s.push(format!("and {} more", paths.len() - 6)); }
     ui.label(egui::RichText::new(s.join("\n")).weak());
 }
@@ -637,7 +655,7 @@ impl App {
             layout_view: [0.0; 4], last_view_change: Instant::now(), screen: [1600.0, 1000.0], rects: vec![], world: [1600.0, 1000.0],
             drawn: None, part: WHOLE, resize_since: None, focus: 0, view: [0.0, 0.0, 1600.0, 1000.0], anim: None,
             menu_target: None, toast: None, failures: vec![], update_rx: None, update: None, asked_all: false, frees: vec![], dupes: None, theme, theme_rx, pending_zoom: None, expanded: Default::default(), panel_focus: usize::MAX, goto: String::new(), goto_list: Default::default(), kind_totals: [0; KINDS.len()], skipped: [0; 4], hidden: 0, file_count: 0,
-            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
+            fs_line: String::new(), fs_network: false, places: (None, vec![]), places_rx: None, notes: channel(), row_focus: None, is_root: rustix::process::geteuid().is_root(), confirm_root: false, closing: false, relaunch: None, op: None, undo: vec![], undo_new: false, ask: None, root_asks: channel(), root_ask: None, panel_hover: None, panel_menu: None, panel_menu_open: false, del_lock: None, saved: settings.clone(), settings, windows: [false; 3], focus_goto: false, typing: false, keys: false, backups: { let c = cc.egui_ctx.clone(); backups::Lookup::new(move || c.request_repaint()) }, dest_check: Default::default(),
             selected: vec![], sel_version: 0, sel_anchor: None,
         };
         app.apply_settings(&cc.egui_ctx);
@@ -991,14 +1009,14 @@ impl App {
             ui.heading(format!("bloatmap {}", env!("CARGO_PKG_VERSION")));
             ui.label("See where your disk space went.");
             ui.add_space(6.0);
-            ui.hyperlink_to("github.com/j-cardell/bloatmap", "https://github.com/j-cardell/bloatmap");
+            if ui.link("github.com/j-cardell/bloatmap").clicked() { actions::open(Path::new("https://github.com/j-cardell/bloatmap"), self.note(ctx)); }
             ui.label(egui::RichText::new("MIT license. Bundles the Inter font (SIL Open Font License).").weak());
         });
         self.windows[2] = open;
     }
 
     /// Whether a dialog is waiting for an answer.
-    fn asking(&self) -> bool { self.ask.is_some() || self.confirm_root || self.closing }
+    fn asking(&self) -> bool { self.ask.is_some() || self.root_ask.is_some() || self.confirm_root || self.closing }
 
     fn busy(&self) -> bool { self.scan.is_some() || self.op.is_some() }
 
@@ -1023,7 +1041,7 @@ impl App {
             });
             let _ = tx.send(r);
         });
-        self.op = Some(Op { label: done.clone(), n: 1, done, fail, involved, rx });
+        self.op = Some(Op { label: done.clone(), n: 1, root: 0, done, fail, involved, rx });
     }
 
     /// `each` on every path in order, stopping at the first failure. Paths your own permissions stop
@@ -1037,7 +1055,8 @@ impl App {
         let mut involved = paths.clone();
         involved.extend(extra);
         if self.busy() { return self.wait(); }
-        self.spawn_op(done, fail, involved, move || batch(&paths, is_root, check, each, root, actions::as_root));
+        let as_root = actions::after_a_yes(self.root_asks.0.clone(), actions::as_root);
+        self.spawn_op(done, fail, involved, move || batch(&paths, is_root, check, each, root, as_root));
         if let Some(op) = &mut self.op { op.n = n; }
     }
 
@@ -1066,6 +1085,7 @@ impl App {
     }
 
     fn poll_op(&mut self, ctx: &egui::Context) {
+        if let Ok(q) = self.root_asks.1.try_recv() { self.root_ask = Some((q, Instant::now())); }
         let Some(op) = &self.op else { return };
         let r = match op.rx.try_recv() {
             Ok(r) => r,
@@ -1083,7 +1103,7 @@ impl App {
                     let label = if u.count() < op.n { format!("{} (only {} of {})", op.label, u.count(), op.n) } else { op.label.clone() };
                     self.undo.push((label, u));
                 }
-                match warn { None => self.done(op.done), Some(e) => self.failed(&op, e) }
+                match warn { None => self.done(op.done + &by_root(op.root, op.n)), Some(e) => self.failed(&op, e) }
                 match (&missed[..], &self.scan) {
                     ([], _) => {}
                     (&[i], None) if i != 0 => self.start_scan(self.full.path(i), Some(i)),
@@ -1096,8 +1116,8 @@ impl App {
 
     fn failed(&mut self, op: &Op, e: ops::Fail) {
         let msg = format!("{}: {}", op.fail, e.msg);
-        // Closing the password dialog was your choice: no need to keep that up.
-        if e.msg == actions::DISMISSED { self.toast(msg); } else { self.report(&msg); }
+        // Saying no or closing the password dialog was your choice: no need to keep that up.
+        if e.msg == actions::DISMISSED || e.msg == actions::DECLINED { self.toast(msg); } else { self.report(&msg); }
         // Something changed before it failed: the tree can't be trusted there, so look again.
         // One item (and maybe where it went): just that area. Several, possibly far apart: everything.
         if e.partial && op.involved.len() > 2 { self.start_scan(self.root.clone(), None); }
@@ -1119,13 +1139,13 @@ impl App {
             } else { e }), None);
     }
 
-    /// Run `f` as you; if file permissions stop it before anything changed, ask for the password and run `op` as root.
+    /// Run `f` as you; if file permissions stop it before anything changed, ask, and then run `op` as root.
     /// Done as root, it can't be undone with Ctrl+Z (that would need the password again).
     fn or_root(&self, op: ops::AsRoot, f: impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static)
         -> impl FnOnce() -> ops::Result<(ops::Change, Option<ops::Undo>)> + Send + 'static {
-        let is_root = self.is_root;
+        let (is_root, as_root) = (self.is_root, actions::after_a_yes(self.root_asks.0.clone(), actions::as_root));
         move || match f() {
-            Err(e) if e.denied && !is_root => match actions::as_root(std::slice::from_ref(&op)) {
+            Err(e) if e.denied && !is_root => match as_root(std::slice::from_ref(&op)) {
                 (_, None) => Ok((op.change(), None)),
                 (_, Some(e)) => Err(e),
             },
@@ -1153,7 +1173,7 @@ impl App {
         let Some(mut paths) = self.paths_of(items) else { return };
         paths.retain(|p| crate::trash::item(p).is_none()); // already in the trash
         if paths.is_empty() { return; }
-        if ask || self.settings.confirm_trash || paths.len() > 1 { if self.busy() { return self.wait(); } self.ask = Some(Ask::Trash { paths }); } else { self.trash_paths(paths); }
+        if ask || asks_before_trash(self.is_root, self.settings.confirm_trash, paths.len()) { if self.busy() { return self.wait(); } self.ask = Some(Ask::Trash { paths }); } else { self.trash_paths(paths); }
     }
 
     fn ask_move(&mut self, items: &[usize], copy: bool) {
@@ -1261,7 +1281,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(&work);
             ui.label("Quitting leaves it half done. What's being moved or copied stays where it was, but a copy that isn't finished stays behind too, as a hidden “.bloatmap-part” item.");
-            ui.label(egui::RichText::new("Anything running as root after your password goes on by itself.").weak());
+            if self.op.as_ref().is_some_and(|op| op.root > 0) { ui.label(egui::RichText::new("The part that runs as root goes on by itself.").weak()); }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let stay = ui.button("Keep going").clicked();
@@ -1286,6 +1306,44 @@ impl App {
         if let Some(op) = &mut self.op { op.label = label; }
     }
 
+    /// Your permissions weren't enough: before the password, say what would be done as root and to what. The
+    /// operation's thread waits for the answer.
+    fn root_dialog(&mut self, ctx: &egui::Context) {
+        if self.closing { return; } // one question at a time
+        let Some(((ops, _), since)) = &self.root_ask else { return };
+        let verb = ops[0].say().split(' ').next().unwrap_or_default().to_string();
+        let mut answer = None;
+        let resp = egui::Modal::new(egui::Id::unique("root-ask")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            let red = ink(ui.ctx(), RED);
+            ui.heading(format!("{verb} as root?"));
+            ui.add_space(6.0);
+            ui.label("Your own permissions aren't enough for this. As root, bloatmap would:");
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                const MOST: usize = 500;
+                for op in ops.iter().take(MOST) { ui.label(egui::RichText::new(op.say()).strong()); }
+                if ops.len() > MOST { ui.strong(format!("and {} more", ops.len() - MOST)); }
+            });
+            ui.add_space(4.0);
+            ui.colored_label(red, "Root can change system files, and Ctrl+Z can't undo this.");
+            ui.label(egui::RichText::new("Your system may ask for your password next.").weak());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() { answer = Some(false); }
+                // It comes up by itself, maybe right under a click meant for something else.
+                let ready = since.elapsed() > Duration::from_secs(1);
+                if !ready { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+                if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(format!("{verb} as root")).color(red))).clicked() { answer = Some(true); }
+            });
+        });
+        if answer.is_none() && resp.should_close() { answer = Some(false); }
+        if let Some(yes) = answer && let Some(((ops, tx), _)) = self.root_ask.take() {
+            if yes && let Some(op) = &mut self.op { op.root = ops.len(); }
+            let _ = tx.send(yes);
+        }
+    }
+
     fn ask_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut ask) = self.ask.take() else { return };
         let (mut keep, mut go, mut to_trash) = (true, false, false);
@@ -1293,6 +1351,7 @@ impl App {
         let resp = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
             ui.set_width(460.0);
             let mut enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if self.is_root { ui.colored_label(red, egui::RichText::new("AS ROOT").strong()); }
             match &mut ask {
                 Ask::Unlock { root, what, step, typed } => {
                     let name = disp(root);
@@ -1325,17 +1384,18 @@ impl App {
                 Ask::Trash { paths } => {
                     ui.heading(format!("Move {} to {}?", what(paths), self.the_trash()));
                     ui.add_space(6.0);
-                    name_list(ui, paths);
-                    if paths.len() == 1 { ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak()); }
+                    name_list(ui, paths, self.is_root);
+                    if paths.len() == 1 && !self.is_root { ui.label(egui::RichText::new("You can turn this question off in Preferences.").weak()); }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() { keep = false; }
-                        if ui.button(self.to_trash()).clicked() || enter { go = true; }
+                        if ui.button(self.to_trash()).clicked() || (enter && !self.is_root) { go = true; }
                     });
                 }
                 Ask::Rename { path, name } => {
                     ui.heading(format!("Rename “{}”", disp(path)));
                     ui.add_space(6.0);
+                    name_list(ui, std::slice::from_ref(path), self.is_root);
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     let ok = !name.is_empty() && !name.contains('/') && *name != disp(path);
@@ -1348,7 +1408,7 @@ impl App {
                 Ask::Move { paths, dest, copy } => {
                     ui.heading(format!("{} {} to", if *copy { "Copy" } else { "Move" }, what(paths)));
                     ui.add_space(6.0);
-                    name_list(ui, paths);
+                    name_list(ui, paths, self.is_root);
                     let r = ui.add(egui::TextEdit::singleline(dest).desired_width(f32::INFINITY).hint_text("Folder"));
                     if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
                     // Once per change of the text, not every frame: on a network share each look can be slow.
@@ -1380,7 +1440,7 @@ impl App {
                 Ask::Delete { paths, size } => {
                     ui.heading(format!("Delete {} permanently?", what(paths)));
                     ui.add_space(6.0);
-                    if let [p] = &paths[..] { ui.label(format!("{}  ·  {}", human(*size), tilde(p))); } else { ui.label(human(*size)); name_list(ui, paths); }
+                    if let ([p], false) = (&paths[..], self.is_root) { ui.label(format!("{}  ·  {}", human(*size), tilde(p))); } else { ui.label(human(*size)); name_list(ui, paths, self.is_root); }
                     ui.colored_label(red, "This can't be undone.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -2076,6 +2136,7 @@ impl App {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().extreme_bg_color)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.38);
+                if self.is_root { ui.colored_label(ink(ui.ctx(), RED), egui::RichText::new("ROOT").size(20.0).strong()); }
                 ui.add(egui::Spinner::new().size(28.0));
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(format!("Scanning {}", self.root.display())).size(20.0).strong());
@@ -2128,6 +2189,7 @@ impl eframe::App for App {
         self.poll_op(&ctx);
         self.poll_updates(&ctx);
         self.ask_dialog(&ctx);
+        self.root_dialog(&ctx);
         self.ask_closing(&ctx);
         self.windows(&ctx);
         if self.keys {
@@ -2233,22 +2295,25 @@ impl eframe::App for App {
             if resp.should_close() { self.confirm_root = false; }
         }
 
-        // Root mode paints the top bar red, so it's obvious at a glance which window can touch system files.
+        // Root mode paints the top bar red, so it's obvious at a glance which window can touch system files. An
+        // unlocked backup makes it orange: red means root and nothing else.
         let mut bar = egui::Frame::side_top_panel(ui.style());
         let unlocked = backups::unlocked();
-        if self.is_root || unlocked.is_some() { bar = bar.fill(Color32::from_rgb(150, 32, 32)); }
+        let (fill, dark, light) = if self.is_root { (Color32::from_rgb(150, 32, 32), Color32::from_rgb(80, 19, 19), Color32::from_rgb(180, 60, 60)) }
+            else { (Color32::from_rgb(158, 84, 14), Color32::from_rgb(84, 44, 8), Color32::from_rgb(186, 112, 40)) };
+        if self.is_root || unlocked.is_some() { bar = bar.fill(fill); }
         if unlocked.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(1)); } // countdown, and the lock coming back
         let esc = self.keys && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let unselect = esc && !self.selection().is_empty();
         if unselect { self.unselect(); }
         let mut clear_filter = esc && !unselect && !self.filter.is_all();
         egui::Panel::top("crumbs").frame(bar).show(ui, |ui| {
-            if self.is_root || unlocked.is_some() { // light on red, whatever the theme
+            if self.is_root || unlocked.is_some() { // light on dark, whatever the theme
                 let v = ui.visuals_mut();
                 (v.override_text_color, v.weak_text_color) = (Some(Color32::WHITE), Some(Color32::from_white_alpha(190)));
                 v.widgets.active.fg_stroke.color = Color32::WHITE;
-                (v.extreme_bg_color, v.window_fill) = (Color32::from_rgb(90, 20, 20), Color32::from_rgb(70, 18, 18));
-                for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { w.weak_bg_fill = Color32::from_rgb(180, 60, 60); }
+                (v.extreme_bg_color, v.window_fill) = (dark, dark);
+                for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] { w.weak_bg_fill = light; }
             }
             ui.add_space(4.0);
             egui::MenuBar::new().ui(ui, |ui| { // the bar takes the whole row, so the path and Go to box live inside it

@@ -37,6 +37,8 @@ if [ "${1:-}" = inside ]; then
     mkdir -p -m 700 /data/.Trash-0/files /data/.Trash-0/info; echo evil > /data/.Trash-0/files/y  # a drive trash
     printf '[Trash Info]\nPath=sub/../../data/rootdest/y-evil\n' > /data/.Trash-0/info/y.trashinfo
     echo ordinary > /root/ordinary; echo ordinary > /mnt/small/ordinary; mkdir /mnt/small/sub
+    mkdir -p /mnt/stick; mount -t tmpfs -o size=2M tmpfs /mnt/stick                       # a USB stick: setuid means nothing on it
+    cp /usr/bin/true /mnt/stick/tool; cp /usr/bin/true /mnt/small/su-tool; chmod 4755 /mnt/stick/tool /mnt/small/su-tool; mount -o remount,nosuid /mnt/stick
     mkdir -p /data/loop/a/sub; echo x > /data/loop/a/f; lay ln -s /data/loop/a/sub /data/loopdest
     echo plain > /data/plain
     t=/data/bk/timeshift/snapshots/2026-12-12_10-00-01; mkdir -p $t/localhost/etc; echo '{}' > $t/info.json; echo root > $t/localhost/etc/passwd
@@ -59,7 +61,7 @@ if [ "${1:-}" = inside ]; then
     }
     for t in delete_folder_with_a_drive_mounted_inside a_folder_with_a_drive_mounted_inside_stays_put delete_bind_mount_on_the_same_drive trash_bind_mount_on_the_same_drive \
              delete_a_mount_point_directly move_folder_with_a_drive_mounted_inside_to_another_drive move_to_a_drive_that_fills_up \
-             root_copy_of_a_users_setuid_program root_move_to_another_drive_keeps_the_owner root_trash_through_a_symlinked_trash_folder \
+             root_copy_of_a_users_setuid_program setuid_programs_dont_gain_power system_and_home_folders_stay_put root_move_to_another_drive_keeps_the_owner root_trash_through_a_symlinked_trash_folder \
              restore_from_a_folder_laid_out_like_a_trash restore_from_a_drive_trash_with_dot_dot \
              copy_a_folder_into_itself_through_a_symlink copy_a_folder_into_itself_through_a_second_mount rename_with_sneaky_names normal_trash_and_restore_still_work \
              copy_while_the_source_is_swapped_for_symlinks copy_while_the_destination_is_swapped_for_a_symlink \
