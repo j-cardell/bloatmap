@@ -24,6 +24,7 @@ pub struct Seen { kind: std::fs::FileType, size: u64, modified: i64 }
 
 impl Seen {
     fn of(p: &Path) -> std::io::Result<Seen> {
+        ask_the_drive(rustix::fs::CWD, p)?;
         let m = std::fs::symlink_metadata(p)?;
         Ok(Seen { kind: m.file_type(), size: if m.is_dir() { 0 } else { m.len() }, modified: m.mtime() })
     }
@@ -562,6 +563,17 @@ fn finish_move(from: &Path, to: &Path, copied: &Copied) -> Result<()> {
 #[derive(Default)]
 struct Rest { changed: Vec<PathBuf>, error: Option<(PathBuf, Error)> }
 
+/// Network shares remember how a file looked for up to a minute, and miss what another computer did to it
+/// meanwhile. This makes the next look at `p` a current one. Drives in this computer ignore it.
+fn ask_the_drive(dir: BorrowedFd, p: impl rustix::path::Arg + Copy) -> rustix::io::Result<()> {
+    use rustix::fs::{openat, statx, AtFlags, FileType, Mode, OFlags, StatxFlags};
+    // sshfs has a memory of its own, which only opening the file refreshes. Only a plain file: others can react to that.
+    if rustix::fs::statat(dir, p, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::RegularFile) {
+        let _ = openat(dir, p, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty());
+    }
+    statx(dir, p, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT | AtFlags::STATX_FORCE_SYNC, StatxFlags::BASIC_STATS).map(|_| ())
+}
+
 /// Remove `name` in `dir` as far as it's what was copied, through open folder handles. `at`: its path, for messages.
 fn remove_copied(dir: BorrowedFd, name: &OsStr, copied: &Copied, at: &Path, rest: &mut Rest) {
     use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir, Mode, OFlags};
@@ -572,7 +584,7 @@ fn remove_copied(dir: BorrowedFd, name: &OsStr, copied: &Copied, at: &Path, rest
         Err(e) => { rest.error.get_or_insert((at.into(), e.into())); }
     };
     match copied {
-        Copied::Item(was) => match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Copied::Item(was) => match ask_the_drive(dir, name).and_then(|()| statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)) {
             // shortcut: a change in the instant between this look and the removal is missed; Linux has no "remove if unchanged".
             Ok(st) if was.still(&Stamp::of(&st)) => check(unlinkat(dir, name, AtFlags::empty()), rest),
             Ok(_) => rest.changed.push(at.into()),
